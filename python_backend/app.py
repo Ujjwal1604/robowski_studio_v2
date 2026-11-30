@@ -1407,6 +1407,7 @@ ROBOWSKI_RELAY_TOKEN = (
     or _read_optional_config_file("relay_token.txt")
 )
 _RELAY_LOCK = threading.Lock()
+_RELAY_COND = threading.Condition(_RELAY_LOCK)
 _RELAY_STATE: Dict[str, Any] = {
     "status": None,
     "pushedAt": 0.0,
@@ -1416,6 +1417,7 @@ _RELAY_STATE: Dict[str, Any] = {
     "activeCommandId": None,
     "commands": {},          # id -> {"id", "command", "description", "state", "createdAt", "startedAt", "finishedAt", "result"}
     "waiters": {},           # command_id -> {"event": threading.Event, "result": dict | None}
+    "pollGen": 0,            # bumped on each new long-poll so stale polls exit immediately
 }
 
 
@@ -1997,6 +1999,7 @@ def _active_command_snapshot_locked() -> Optional[Dict[str, Any]]:
 
 class RelayPushPayload(BaseModel):
     status: Dict[str, Any]
+    waitSec: float = Field(default=0.0, ge=0.0, le=20.0)
 
 
 class RelayAckPayload(BaseModel):
@@ -2018,65 +2021,96 @@ class RelayCommandResultPayload(BaseModel):
 
 @app.post("/api/robot/relay/push")
 def api_robot_relay_push(payload: RelayPushPayload, request: Request) -> Dict[str, Any]:
-    """Receives periodic live status snapshots pushed by robot_pc_agent.py on the robot PC."""
+    """
+    Receives live status snapshots pushed by robot_pc_agent.py on the robot PC.
+    When waitSec > 0, holds the HTTP connection open (long-polling) and wakes up in
+    < 1 ms the instant a browser button queues a command or Software Stop.
+    """
     _verify_relay_token(request)
+    wait_sec = max(0.0, min(20.0, float(payload.waitSec or 0.0)))
     now = datetime.now(timezone.utc).timestamp()
-    now_iso = datetime.now(timezone.utc).isoformat()
     pending_out = None
     stop_out = None
     with _RELAY_LOCK:
         _RELAY_STATE["status"] = payload.status
         _RELAY_STATE["pushedAt"] = now
+        _RELAY_STATE["pollGen"] = int(_RELAY_STATE.get("pollGen", 0)) + 1
+        my_gen = _RELAY_STATE["pollGen"]
+        # Release any earlier parked long-poll thread so only one stays open
+        _RELAY_COND.notify_all()
+
+        if (
+            wait_sec > 0.0
+            and _RELAY_STATE.get("stopSignal") is None
+            and _RELAY_STATE.get("pendingCommand") is None
+        ):
+            deadline = time.monotonic() + wait_sec
+            while (
+                _RELAY_STATE.get("stopSignal") is None
+                and _RELAY_STATE.get("pendingCommand") is None
+                and _RELAY_STATE.get("pollGen") == my_gen
+            ):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                _RELAY_COND.wait(timeout=remaining)
+
+        now = datetime.now(timezone.utc).timestamp()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        _RELAY_STATE["pushedAt"] = now
         req_run = _RELAY_STATE["requestedRunPath"]
 
-        # Priority 1: high-priority signed stop signal (never contains PIN)
-        stop_sig = _RELAY_STATE.get("stopSignal")
-        if stop_sig is not None:
-            if now - float(stop_sig.get("createdAt", 0.0)) <= 60.0:
-                stop_out = {
-                    "id": stop_sig["id"],
-                    "command": stop_sig["command"],
-                    "params": stop_sig["params"],
-                    "issuedAt": stop_sig["issuedAt"],
-                    "signature": stop_sig["signature"],
-                }
-            _RELAY_STATE["stopSignal"] = None
-
-        # Priority 2: queued normal command (signed with HMAC, NEVER includes PIN)
-        pending = _RELAY_STATE["pendingCommand"]
-        if pending is not None:
-            cid = pending["id"]
-            if now - float(pending.get("createdAt", 0.0)) <= 60.0:
-                pending_out = {
-                    "id": cid,
-                    "command": pending["command"],
-                    "params": pending["params"],
-                    "issuedAt": pending["issuedAt"],
-                    "signature": pending["signature"],
-                }
-                rec = _RELAY_STATE["commands"].get(cid)
-                if isinstance(rec, dict) and rec.get("state") == "queued":
-                    rec["state"] = "running"
-                    rec["startedAt"] = now_iso
-            else:
-                rec = _RELAY_STATE["commands"].get(cid)
-                if isinstance(rec, dict) and rec.get("state") == "queued":
-                    rec["state"] = "failed"
-                    rec["finishedAt"] = now_iso
-                    rec["result"] = {
-                        "commandId": cid,
-                        "ok": False,
-                        "executed": False,
-                        "command": pending["command"],
-                        "humanMessage": "Queued command expired before the Robot PC picked it up.",
-                        "error": "Command expired",
+        # Only the active long-poll (or a non-waiting push) pops queued commands
+        if _RELAY_STATE.get("pollGen") == my_gen or wait_sec <= 0.0:
+            # Priority 1: high-priority signed stop signal (never contains PIN)
+            stop_sig = _RELAY_STATE.get("stopSignal")
+            if stop_sig is not None:
+                if now - float(stop_sig.get("createdAt", 0.0)) <= 60.0:
+                    stop_out = {
+                        "id": stop_sig["id"],
+                        "command": stop_sig["command"],
+                        "params": stop_sig["params"],
+                        "issuedAt": stop_sig["issuedAt"],
+                        "signature": stop_sig["signature"],
                     }
-                if _RELAY_STATE.get("activeCommandId") == cid:
-                    _RELAY_STATE["activeCommandId"] = None
-            _RELAY_STATE["pendingCommand"] = None
+                _RELAY_STATE["stopSignal"] = None
+
+            # Priority 2: queued normal command (signed with HMAC, NEVER includes PIN)
+            pending = _RELAY_STATE["pendingCommand"]
+            if pending is not None:
+                cid = pending["id"]
+                if now - float(pending.get("createdAt", 0.0)) <= 60.0:
+                    pending_out = {
+                        "id": cid,
+                        "command": pending["command"],
+                        "params": pending["params"],
+                        "issuedAt": pending["issuedAt"],
+                        "signature": pending["signature"],
+                    }
+                    rec = _RELAY_STATE["commands"].get(cid)
+                    if isinstance(rec, dict) and rec.get("state") == "queued":
+                        rec["state"] = "running"
+                        rec["startedAt"] = now_iso
+                else:
+                    rec = _RELAY_STATE["commands"].get(cid)
+                    if isinstance(rec, dict) and rec.get("state") == "queued":
+                        rec["state"] = "failed"
+                        rec["finishedAt"] = now_iso
+                        rec["result"] = {
+                            "commandId": cid,
+                            "ok": False,
+                            "executed": False,
+                            "command": pending["command"],
+                            "humanMessage": "Queued command expired before the Robot PC picked it up.",
+                            "error": "Command expired",
+                        }
+                    if _RELAY_STATE.get("activeCommandId") == cid:
+                        _RELAY_STATE["activeCommandId"] = None
+                _RELAY_STATE["pendingCommand"] = None
 
     return {
         "ok": True,
+        "longPollSupported": True,
         "requestedRunPath": req_run,
         "pendingCommand": pending_out,
         "stopSignal": stop_out,
@@ -2735,6 +2769,8 @@ def api_robot_command(req: RobotCommandRequest, request: Request) -> Dict[str, A
                 _RELAY_STATE["pendingCommand"] = signed_envelope
                 _RELAY_STATE["activeCommandId"] = cmd_id
             _RELAY_STATE["waiters"][cmd_id] = {"event": ev, "result": None}
+            # Wake the Robot PC's long-poll immediately (< 1 ms) so commands fire right away
+            _RELAY_COND.notify_all()
 
         wait_timeout = 8.0 if is_stop_cmd else (65.0 if cmd in _LONG_ROBOT_COMMANDS else 22.0)
         try:

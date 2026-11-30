@@ -23,16 +23,20 @@ import argparse
 import base64
 import copy
 import hmac
+import http.client
 import json
 import math
 import os
 import re
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -472,6 +476,8 @@ class RobotPcAgent:
         self._disk_scan_cache_mono: float = 0.0
         self._disk_scan_cache_req: Optional[str] = None
         self._disk_scan_cache: Optional[Dict[str, Any]] = None
+        self._http_local = threading.local()
+        self._ssl_ctx = ssl.create_default_context()
         self.hw: Dict[str, Any] = {
             "zm": None,
             "gt": None,
@@ -3879,32 +3885,97 @@ class RobotPcAgent:
     def _run_command_worker(self, cmd_id: str, cmd: str, params: Dict[str, Any]) -> None:
         self._active_cmd_id = cmd_id
         try:
-            self._post_json("/api/robot/relay/ack", {"commandId": cmd_id, "state": "running"}, timeout=5.0)
+            # Execute immediately — /relay/push already marked the command as running,
+            # so skipping a pre-execution /relay/ack HTTP round-trip saves 200-600 ms per click!
             res = self.execute_command(cmd_id, cmd, params, verified_relay=True)
+            # /relay/result already updates _RELAY_STATE["status"]["hardware"] and wakes the browser
             self._post_json("/api/robot/relay/result", res, timeout=10.0)
-            self._post_json("/api/robot/relay/push", {"status": self.collect_status()}, timeout=8.0)
         finally:
             if self._active_cmd_id == cmd_id:
                 self._active_cmd_id = None
 
+    def _close_thread_http_conn(self) -> None:
+        conn = getattr(self._http_local, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._http_local.conn = None
+            self._http_local.target = None
+
+    def _get_thread_http_conn(self, timeout: float) -> Tuple[http.client.HTTPConnection, str]:
+        parsed = urllib.parse.urlsplit(self.server_url)
+        scheme = (parsed.scheme or "http").lower()
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if scheme == "https" else 80)
+        base_path = (parsed.path or "").rstrip("/")
+        target_key = (scheme, host, port)
+
+        conn: Optional[http.client.HTTPConnection] = getattr(self._http_local, "conn", None)
+        if conn is not None and getattr(self._http_local, "target", None) == target_key:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                try:
+                    conn.sock.settimeout(timeout)
+                except OSError:
+                    self._close_thread_http_conn()
+                    conn = None
+        else:
+            self._close_thread_http_conn()
+            conn = None
+
+        if conn is None:
+            if scheme == "https":
+                conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_ctx)
+            else:
+                conn = http.client.HTTPConnection(host, port, timeout=timeout)
+            conn.connect()
+            if conn.sock is not None:
+                try:
+                    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+            self._http_local.conn = conn
+            self._http_local.target = target_key
+        return conn, base_path
+
     def _post_json(self, path: str, body: Dict[str, Any], timeout: float = 8.0) -> Optional[Dict[str, Any]]:
-        url = f"{self.server_url}{path}"
         data = json.dumps(body).encode("utf-8")
-        headers = {"Content-Type": "application/json", "User-Agent": "RobowskiPcAgent/1.1"}
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "RobowskiPcAgent/1.2",
+            "Connection": "keep-alive",
+        }
         if self.relay_token:
             headers["X-Robowski-Agent-Token"] = self.relay_token
-        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+
+        # Reuse a persistent Keep-Alive TCP/TLS socket per thread to avoid 200-600 ms
+        # handshake overhead on every command; retry once transparently if the peer closed an idle socket.
+        for attempt in range(2):
+            reused = getattr(self._http_local, "conn", None) is not None
+            try:
+                conn, base_path = self._get_thread_http_conn(timeout=timeout)
+                req_path = f"{base_path}{path}"
+                conn.request("POST", req_path, body=data, headers=headers)
+                resp = conn.getresponse()
                 raw = resp.read().decode("utf-8", errors="replace")
-                self._last_post_error = ""
-                return json.loads(raw) if raw else {}
-        except urllib.error.HTTPError as exc:
-            self._last_post_error = f"HTTP {exc.code} {exc.reason}"
-            return None
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-            self._last_post_error = str(exc)
-            return None
+                status = resp.status
+                will_close = resp.will_close
+                if will_close or status >= 500:
+                    self._close_thread_http_conn()
+                if 200 <= status < 300:
+                    self._last_post_error = ""
+                    return json.loads(raw) if raw else {}
+                self._last_post_error = f"HTTP {status} {resp.reason}"
+                return None
+            except (http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
+                self._close_thread_http_conn()
+                if attempt == 0 and reused and not isinstance(exc, ValueError):
+                    continue
+                self._last_post_error = str(exc)
+                return None
+        return None
 
     def run_forever(self) -> None:
         _, url_src = _read_config_text_file_with_source("server_url.txt", _config_search_dirs())
@@ -3939,7 +4010,7 @@ class RobotPcAgent:
         print(f"[Robowski Helper] Robot: {self.robot_name}")
         print(f"[Robowski Helper] Robowski main.py folder: {self._find_zeus_dir() or 'Not found yet (set ROBOWSKI_MAIN_FOLDER in .bat if using hardware buttons)'}")
         print(f"[Robowski Helper] Data folder: {self._data_dir() or 'Not set (log-tracking still works)'}")
-        print(f"[Robowski Helper] Sending status every {self.interval_sec:g}s (0.5s while moving) to: {self.server_url}")
+        print(f"[Robowski Helper] Instant command channel (long-poll + Keep-Alive) connected to: {self.server_url}")
         if self.enable_hardware:
             print("[Robowski Helper] Hardware buttons: SIGNED-RELAY PROTECTED (PIN verified on personal PC; commands HMAC-signed)")
         else:
@@ -3955,7 +4026,13 @@ class RobotPcAgent:
                     break
                 try:
                     status = self.collect_status()
-                    reply = self._post_json("/api/robot/relay/push", {"status": status})
+                    busy_now = self._is_worker_busy()
+                    lp_wait = 1.5 if busy_now else 8.0
+                    reply = self._post_json(
+                        "/api/robot/relay/push",
+                        {"status": status, "waitSec": lp_wait},
+                        timeout=lp_wait + 8.0,
+                    )
                     if reply is None:
                         if not was_offline:
                             reason = f" ({self._last_post_error})" if self._last_post_error else ""
@@ -4063,7 +4140,12 @@ class RobotPcAgent:
                             )
                             self._cmd_thread.start()
 
-                    # Fast 0.5s polling while moving so Software Stop arrives immediately
+                    # When the server supports long-polling, loop immediately with 0 ms sleep
+                    # so the next command or Software Stop arrives instantaneously over Keep-Alive.
+                    if reply.get("longPollSupported"):
+                        continue
+
+                    # Backwards-compatible fallback if connected to an older Personal PC backend
                     wait_sec = 0.5 if self._is_worker_busy() else self.interval_sec
                     steps = max(1, int(round(wait_sec / 0.5)))
                     for _ in range(steps):

@@ -1572,6 +1572,60 @@ with open({str(out_json)!r}, 'w') as f:
         )
         self.assertIn("Clear Alarm", alarm_msg)
 
+    def test_keep_alive_and_zero_ack_command_dispatch(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import json
+
+        seen_paths: list[str] = []
+
+        class _KeepAliveHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                seen_paths.append(self.path)
+                body = json.dumps({"ok": True, "longPollSupported": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = HTTPServer(("127.0.0.1", 0), _KeepAliveHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            agent = robot_pc_agent.RobotPcAgent(
+                server_url=f"http://127.0.0.1:{port}",
+                relay_token="tok",
+                simulate=True,
+            )
+            # 1. Two consecutive _post_json calls reuse the exact same HTTPConnection socket
+            r1 = agent._post_json("/api/robot/relay/push", {"status": {}, "waitSec": 0.0})
+            conn1 = getattr(agent._http_local, "conn", None)
+            r2 = agent._post_json("/api/robot/relay/push", {"status": {}, "waitSec": 0.0})
+            conn2 = getattr(agent._http_local, "conn", None)
+            self.assertIsNotNone(r1)
+            self.assertIsNotNone(r2)
+            self.assertIsNotNone(conn1)
+            self.assertIs(conn1, conn2)
+
+            # 2. _run_command_worker executes immediately with NO pre-execution /relay/ack or extra /relay/push
+            seen_paths.clear()
+            agent._run_command_worker("cmd-fast-1", "init_hardware", {})
+            self.assertEqual(seen_paths, ["/api/robot/relay/result"])
+            agent._close_thread_http_conn()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

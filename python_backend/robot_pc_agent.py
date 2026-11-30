@@ -255,11 +255,17 @@ class _SimZeus:
     def getZPosition(self) -> int:
         return int(self.pos)
 
+    def getErrorCode(self) -> str:
+        return "00"
+
 
 class _SimGantry:
     def __init__(self, zm: _SimZeus) -> None:
         self.zm = zm
         self.xy = [0.0, 0.0]
+        self.max_x = -440.0
+        self.max_y = -420.0
+        self.arm_position = "out"
 
     def _check_safe_xy(self, x: float, y: float, ensure_traverse_height: bool = False) -> None:
         if ensure_traverse_height:
@@ -296,6 +302,11 @@ class _SimGantry:
 
     def move_to_trash_bin(self) -> None:
         self.move_xy([-380.0, -160.0], ensure_traverse_height=True)
+        self.arm_position = "out"
+
+    def move_to_idle_position(self) -> None:
+        self.move_xy([-300.0, -390.0], ensure_traverse_height=True)
+        self.arm_position = "out"
 
     def get_xy(self) -> List[float]:
         return [self.xy[0], self.xy[1]]
@@ -305,7 +316,7 @@ class _SimPipetter:
     def __init__(self, zeus: _SimZeus, gantry: _SimGantry) -> None:
         self.zm = zeus
         self.gt = gantry
-        self.balance = None
+        self.balance = object()
 
     def pick_tip(self, tip_type: str) -> None:
         if self.zm.tip_on_zeus:
@@ -326,10 +337,23 @@ class _SimPipetter:
         self.gt.move_xy(container.xy, ensure_traverse_height=True)
 
     def move_to_idle_position(self) -> None:
-        self.gt.move_xy([-300.0, -390.0], ensure_traverse_height=True)
+        self.gt.move_to_idle_position()
 
     def move_to_balance(self) -> None:
         self.gt.move_xy([-335.0, -359.0], ensure_traverse_height=True)
+        self.gt.arm_position = "in_balance"
+
+    def open_balance_door(self) -> None:
+        pass
+
+    def close_balance_door(self) -> None:
+        pass
+
+    def balance_tare(self) -> None:
+        pass
+
+    def balance_stable_value(self) -> float:
+        return 0.000
 
     def transfer_liquid(self, transfer_event: Any, purpose: str = "reaction", use_calibration: bool = False) -> None:
         src = transfer_event.source_container
@@ -375,7 +399,7 @@ class RobotPcAgent:
     def __init__(
         self,
         server_url: str,
-        interval_sec: float = 5.0,
+        interval_sec: float = 1.0,
         enable_hardware: bool = False,
         repo_path: str = "",
         relay_token: str = "",
@@ -388,7 +412,7 @@ class RobotPcAgent:
             or os.environ.get("ROBOWSKI_BACKEND_URL", "").strip()
             or _read_optional_text_file("server_url.txt")
         )
-        self.interval_sec = max(2.0, float(interval_sec))
+        self.interval_sec = max(0.5, float(interval_sec))
         self.simulate = bool(
             simulate or os.environ.get("ROBOWSKI_SIMULATE", "0").strip().lower() in {"1", "true", "yes"}
         )
@@ -444,6 +468,9 @@ class RobotPcAgent:
         self._cmd_thread: Optional[threading.Thread] = None
         self._active_cmd_id: Optional[str] = None
         self._cached_deck_layout: Optional[List[Dict[str, Any]]] = None
+        self._disk_scan_cache_mono: float = 0.0
+        self._disk_scan_cache_req: Optional[str] = None
+        self._disk_scan_cache: Optional[Dict[str, Any]] = None
         self.hw: Dict[str, Any] = {
             "zm": None,
             "gt": None,
@@ -982,10 +1009,11 @@ class RobotPcAgent:
         pt = self.hw.get("pt")
         gt = self.hw.get("gt")
         zm = self.hw.get("zm")
+        # Close each port individually without calling pt.close_ports_and_zeus() (which crashes
+        # when is_balance_involved=False and calls zm.switchOff() shutting down Zeus before main.py).
+        # Closing gt.serial immediately also unblocks any hung send_to_xy_stage() readline loop.
         for fn in (
-            lambda: pt.close_ports_and_zeus() if pt is not None and hasattr(pt, "close_ports_and_zeus") else None,
             lambda: pt.balance.close() if pt is not None and getattr(pt, "balance", None) is not None else None,
-            lambda: gt.close_gantry() if gt is not None and hasattr(gt, "close_gantry") else None,
             lambda: gt.serial.close() if gt is not None and getattr(gt, "serial", None) is not None else None,
             lambda: zm.remoteFrameNotifier.stop() if zm is not None and getattr(zm, "remoteFrameNotifier", None) is not None else None,
             lambda: zm.CANBus.shutdown() if zm is not None and getattr(zm, "CANBus", None) is not None else None,
@@ -1002,6 +1030,7 @@ class RobotPcAgent:
                 "brb": None,
                 "connected": False,
                 "homed": False,
+                "busy": False,
                 "currentPosition": position_label,
                 "lastActivityMono": 0.0,
                 "lastError": None,
@@ -1066,33 +1095,64 @@ class RobotPcAgent:
     def collect_status(self) -> Dict[str, Any]:
         self._check_idle_auto_release()
         data_dir = self._data_dir()
-        roots = self._watch_roots()
-        log_file = self._find_log_file(data_dir)
-        tip_racks = self._read_tip_racks(data_dir)
+        now_mono = time.monotonic()
+        cache_valid = (
+            self._disk_scan_cache is not None
+            and self._disk_scan_cache_req == self.requested_run_path
+            and (now_mono - self._disk_scan_cache_mono) < 5.0
+        )
+        if cache_valid and self._disk_scan_cache is not None:
+            cached = self._disk_scan_cache
+            log_file = cached["log_file"]
+            tip_racks = cached["tip_racks"]
+            available_runs = cached["available_runs"]
+            active_run = cached["active_run"]
+            recent_activity = cached["recent_activity"]
+            last_updated_iso = cached["last_updated_iso"]
+            seconds_ago = cached["seconds_ago"]
+        else:
+            roots = self._watch_roots()
+            log_file = self._find_log_file(data_dir)
+            tip_racks = self._read_tip_racks(data_dir)
 
-        raw_tail = self._tail_log(log_file, max_lines=80) if log_file is not None else []
-        logged_xlsx = self._extract_logged_excel_path(raw_tail)
-        available_runs = self._list_recent_runs(roots, logged_xlsx)
+            raw_tail = self._tail_log(log_file, max_lines=80) if log_file is not None else []
+            logged_xlsx = self._extract_logged_excel_path(raw_tail)
+            available_runs = self._list_recent_runs(roots, logged_xlsx)
 
-        active_run: Optional[Dict[str, Any]] = None
-        target: Optional[Path] = None
-        if self.requested_run_path:
-            target = self._resolve_allowed_xlsx(roots, logged_xlsx, self.requested_run_path)
-        if target is None and logged_xlsx is not None:
-            target = logged_xlsx
-        if target is None and available_runs:
-            target = self._resolve_allowed_xlsx(roots, logged_xlsx, available_runs[0]["relativePath"])
-        if target is not None:
-            active_run = self._parse_run_xlsx(target, data_dir)
+            active_run = None
+            target: Optional[Path] = None
+            if self.requested_run_path:
+                target = self._resolve_allowed_xlsx(roots, logged_xlsx, self.requested_run_path)
+            if target is None and logged_xlsx is not None:
+                target = logged_xlsx
+            if target is None and available_runs:
+                target = self._resolve_allowed_xlsx(roots, logged_xlsx, available_runs[0]["relativePath"])
+            if target is not None:
+                active_run = self._parse_run_xlsx(target, data_dir)
 
-        recent_activity = [self._translate_log(ln) for ln in raw_tail[-25:]][::-1]
+            recent_activity = [self._translate_log(ln) for ln in raw_tail[-25:]][::-1]
 
-        last_updated_iso: Optional[str] = None
-        seconds_ago: Optional[int] = None
-        if log_file is not None:
-            mtime = log_file.stat().st_mtime
-            last_updated_iso = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
-            seconds_ago = max(0, int(datetime.now(timezone.utc).timestamp() - mtime))
+            last_updated_iso = None
+            seconds_ago = None
+            if log_file is not None:
+                try:
+                    mtime = log_file.stat().st_mtime
+                    last_updated_iso = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+                    seconds_ago = max(0, int(datetime.now(timezone.utc).timestamp() - mtime))
+                except OSError:
+                    pass
+
+            self._disk_scan_cache = {
+                "log_file": log_file,
+                "tip_racks": tip_racks,
+                "available_runs": available_runs,
+                "active_run": active_run,
+                "recent_activity": recent_activity,
+                "last_updated_iso": last_updated_iso,
+                "seconds_ago": seconds_ago,
+            }
+            self._disk_scan_cache_req = self.requested_run_path
+            self._disk_scan_cache_mono = now_mono
 
         state = "idle"
         headline = f"{self.robot_name} is idle and ready"
@@ -1400,10 +1460,34 @@ class RobotPcAgent:
                 "This usually means start_robot_helper_windows.bat picked the wrong Python environment. "
                 "Right-click start_robot_helper_windows.bat -> Edit, and paste the Conda/venv python.exe you use to run main.py into PYTHON_EXE=."
             ) from exc
+        except (ValueError, KeyError, FileNotFoundError) as exc:
+            raise RuntimeError(
+                f"Robowski configuration error while loading breadboard/pipetter: {exc}. "
+                "Check that Windows environment variables PIPETTER_NAME (e.g. 'Robowski#2' or 'Roboski#1') "
+                "and ROBOCHEM_DATA_PATH are set for this user account."
+            ) from exc
 
+        # Match main.py initiate_hardware() 1-to-1: Zeus and Arduino/GRBL MUST have
+        # their 3-second boot waits after opening CAN/COM5 or GRBL drops $H during DTR reset
+        # and pipetter.py's send_to_xy_stage() hangs forever waiting for 'ok'.
         zm = zeus.ZeusModule(id=1)
+        time.sleep(3)
         gt = pipetter.Gantry(zeus=zm)
+        time.sleep(3)
+        try:
+            ser = getattr(gt, "serial", None)
+            if ser is not None:
+                if hasattr(ser, "reset_input_buffer"):
+                    ser.reset_input_buffer()
+                # Wake GRBL banner & verify port is responsive before any blocking send_to_xy_stage
+                ser.write(b"\r\n\r\n")
+                time.sleep(0.3)
+                if hasattr(ser, "reset_input_buffer"):
+                    ser.reset_input_buffer()
+        except Exception:
+            pass
         pt = pipetter.Pipetter(zeus=zm, gantry=gt)
+        time.sleep(1)
         self.hw.update(
             {
                 "zm": zm,
@@ -1436,11 +1520,136 @@ class RobotPcAgent:
                 "Cannot home while a pipette tip is attached! "
                 "Click 'Drop Tip' first (or remove the tip manually), then click 'Connect & Home'."
             )
+        try:
+            ser = getattr(gt, "serial", None)
+            if ser is not None and hasattr(ser, "reset_input_buffer"):
+                ser.reset_input_buffer()
+        except Exception:
+            pass
         gt.home_xy()
         self.hw["homed"] = True
         self.hw["currentPosition"] = "Home (0, 0)"
         self.hw["currentXY"] = [0.0, 0.0]
         self.hw["currentZ"] = int(getattr(zm, "pos", None) or getattr(zm, "ZeusTraversePosition", 880))
+
+    def _assert_tip_available(self, tip_type: str, data_dir: Optional[Path] = None, min_needed: int = 1) -> None:
+        """
+        Pre-checks tip_rack.json BEFORE calling pt.pick_tip() / pt.change_tip().
+        pipetter.py calls input('ERROR: The tip rack is empty...') when remaining == 0,
+        which blocks forever under pythonw.exe (headless background mode).
+        """
+        if self.simulate:
+            return
+        racks = self._read_tip_racks(data_dir if data_dir is not None else self._data_dir())
+        for rack in racks:
+            if rack.get("tipType") == tip_type:
+                rem = int(rack.get("remaining", 0))
+                tot = int(rack.get("total", 96))
+                if rem < min_needed:
+                    lbl = tip_type.replace("ul", " µL")
+                    raise RuntimeError(
+                        f"The {lbl} tip rack has only {rem}/{tot} tip(s) left in tip_rack.json "
+                        f"(need {min_needed}). Refill the physical {lbl} tip box on the deck and click "
+                        f"'Reload Tip Rack' before picking tips."
+                    )
+                return
+
+    @staticmethod
+    def _tip_currently_attached(zm: Any) -> bool:
+        if bool(getattr(zm, "tip_on_zeus", "") or ""):
+            return True
+        if hasattr(zm, "getTipPresenceStatus"):
+            try:
+                return bool(zm.getTipPresenceStatus())
+            except Exception:
+                pass
+        return False
+
+    def _safe_pick_tip(self, zm: Any, pt: Any, tip_type: str, data_dir: Optional[Path] = None) -> None:
+        if self._tip_currently_attached(zm):
+            raise RuntimeError(
+                "A pipette tip is already attached on Zeus! "
+                "Click 'Drop Tip' or 'Change Tip' instead so the arm does not double-pick into the rack."
+            )
+        self._assert_tip_available(tip_type, data_dir=data_dir)
+        pt.pick_tip(tip_type)
+        self._disk_scan_cache_mono = 0.0
+
+    def _safe_change_tip(self, zm: Any, pt: Any, tip_type: str, data_dir: Optional[Path] = None) -> None:
+        # Check availability BEFORE discarding the existing tip if rack is already empty
+        self._assert_tip_available(tip_type, data_dir=data_dir)
+        # If the physical tip sensor sees a tip even though zm.tip_on_zeus is blank (left over from an earlier run),
+        # explicitly discard it first because pipetter.py's change_tip() only checks zm.tip_on_zeus != ''.
+        if not (getattr(zm, "tip_on_zeus", "") or "") and self._tip_currently_attached(zm):
+            pt.discard_tip()
+        pt.change_tip(tip_type)
+        self._disk_scan_cache_mono = 0.0
+
+    @staticmethod
+    def _route_out_of_instrument_zone(gt: Any) -> None:
+        """
+        pipetter.py's move_xy() calls input('Moving between Balance and Nanodrop...') and
+        references a nonexistent self.idle_xy attribute if moving directly between balance
+        and NanoDrop. Always park out to idle first when arm_position != 'out'.
+        """
+        pos_zone = str(getattr(gt, "arm_position", "out") or "out").strip().lower()
+        if pos_zone != "out" and hasattr(gt, "move_to_idle_position"):
+            gt.move_to_idle_position()
+
+    def _ensure_balance(self, pt: Any) -> None:
+        """
+        robot_pc_agent connects Pipetter with is_balance_involved=False so hoods without a balance
+        (like Roboski#1) connect cleanly. Open the balance serial port lazily on demand when a
+        balance command is actually clicked.
+        """
+        if self.simulate:
+            return
+        if getattr(pt, "balance", None) is not None:
+            return
+        try:
+            import serial  # type: ignore
+            import config as robowski_cfg  # type: ignore
+        except Exception as exc:
+            raise RuntimeError(f"Could not load pyserial/config for balance control: {exc}") from exc
+
+        cfg_dict = getattr(robowski_cfg, "config", None)
+        port = None
+        if isinstance(cfg_dict, dict):
+            port = cfg_dict.get("balance_port") or (cfg_dict.get("balance") or {}).get("port")
+        if not port:
+            raise RuntimeError(
+                f"No analytical balance serial port is configured for {self.robot_name} in config.py."
+            )
+        try:
+            pt.balance = serial.Serial(port=str(port), baudrate=9600, timeout=1)
+            time.sleep(0.5)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Could not open analytical balance on {port}: {exc}. "
+                "Check the balance USB/RS-232 cable and verify no other script is using that port."
+            ) from exc
+
+    def _check_xy_soft_limits(self, gt: Any, dx: float, dy: float) -> None:
+        """
+        pipetter.py's move_xy_rel() skips soft-limit bounds checks. Verify the target stays inside
+        [gt.max_x, 0] x [gt.max_y, 0] so an extra jog click never slams a physical limit switch.
+        """
+        cur_xy = self._read_gantry_xy(gt)
+        if cur_xy is None:
+            return
+        max_x = getattr(gt, "max_x", None)
+        max_y = getattr(gt, "max_y", None)
+        if not isinstance(max_x, (int, float)) or not isinstance(max_y, (int, float)):
+            return
+        tx = round(float(cur_xy[0]) + dx, 3)
+        ty = round(float(cur_xy[1]) + dy, 3)
+        lo_x, hi_x = min(float(max_x), 0.0), max(float(max_x), 0.0)
+        lo_y, hi_y = min(float(max_y), 0.0), max(float(max_y), 0.0)
+        if not (lo_x <= tx <= hi_x) or not (lo_y <= ty <= hi_y):
+            raise RuntimeError(
+                f"Jog blocked to prevent hitting a limit switch: target X={tx:.1f} mm, Y={ty:.1f} mm "
+                f"is outside gantry travel limits (X: {lo_x:.0f}..{hi_x:.0f} mm, Y: {lo_y:.0f}..{hi_y:.0f} mm)."
+            )
 
     def _is_script_running(self) -> bool:
         sr = self.hw.get("scriptRun")
@@ -1744,7 +1953,8 @@ class RobotPcAgent:
     def trigger_emergency_stop(self, cmd_id: str = "") -> Dict[str, Any]:
         """
         Pre-emptive software stop: signals all running loops immediately, terminates
-        any active Robowski script subprocess, and calls zm.setEmergencyStop(1)
+        any active Robowski script subprocess, sends GRBL feed-hold + soft-reset to
+        the XY gantry, calls zm.setEmergencyStop(1), and breaks any hung serial read
         without waiting for the worker thread or hardware lock.
         Does NOT replace a physical E-stop switch on the hardware.
         """
@@ -1754,32 +1964,58 @@ class RobotPcAgent:
         self._native_dilution_pause.clear()
         script_stopped, script_stop_msg = self._stop_script_process("Halted by Software Stop")
         zm = self.hw.get("zm")
+        gt = self.hw.get("gt")
         hw_stopped = False
+        gantry_stopped = False
         stop_err: Optional[str] = None
+
+        # 1. Halt XY gantry immediately (GRBL feed-hold '!' + Ctrl-X soft reset '\x18')
+        if gt is not None:
+            ser = getattr(gt, "serial", None)
+            if ser is not None:
+                try:
+                    ser.write(b"!")
+                    time.sleep(0.05)
+                    ser.write(b"\x18")
+                    gantry_stopped = True
+                except Exception:
+                    pass
+                # If a worker command is stuck in send_to_xy_stage()'s infinite readline loop,
+                # closing the serial port forces it to unwind and release _hw_lock immediately.
+                if self._cmd_thread is not None and self._cmd_thread.is_alive():
+                    try:
+                        ser.close()
+                    except Exception:
+                        pass
+
+        # 2. Halt Zeus pipetter Z/dosing drive
         if zm is not None and hasattr(zm, "setEmergencyStop"):
             try:
                 zm.setEmergencyStop(1)
                 hw_stopped = True
             except Exception as exc:
                 stop_err = str(exc)
+
         job = self.hw.get("plateTransfer")
         if isinstance(job, dict) and job.get("active"):
             job["message"] = "Software Stop triggered — halting transfer immediately."
         nd_job = self.hw.get("nativeDilution")
         if isinstance(nd_job, dict) and nd_job.get("active"):
             nd_job["message"] = "Software Stop triggered — halting native dilution immediately."
+        self.hw["busy"] = False
+        self.hw["homed"] = False
         self.hw["lastCommand"] = "emergency_stop"
         self.hw["lastCommandAt"] = datetime.now(timezone.utc).isoformat()
         if stop_err:
-            msg = f"Software Stop flag set, but Zeus reported: {stop_err}. Use the physical E-stop if the arm is still moving."
-        elif script_stopped and hw_stopped:
-            msg = f"{script_stop_msg} Also sent Software Stop to Zeus pipetter."
+            msg = f"Software Stop sent (gantry halted: {gantry_stopped}), but Zeus reported: {stop_err}. Use the physical E-stop if still moving."
+        elif script_stopped and (hw_stopped or gantry_stopped):
+            msg = f"{script_stop_msg} Also sent Software Stop to Zeus & gantry. Click 'Clear Alarm' (or power-cycle Zeus) before resuming."
         elif script_stopped:
             msg = f"{script_stop_msg} Check the physical E-stop if the arm is mid-move."
-        elif hw_stopped:
-            msg = "Software Stop sent immediately to Zeus pipetter (and all queued moves halted)."
+        elif hw_stopped or gantry_stopped:
+            msg = "Software Stop sent to Zeus & XY gantry. Click 'Clear Alarm' or 'Release for main.py' (or power-cycle Zeus if latched) before resuming."
         else:
-            msg = "Software Stop flag set (Zeus was not connected)."
+            msg = "Software Stop flag set (hardware was not connected)."
         return {
             "commandId": cmd_id,
             "ok": stop_err is None,
@@ -1787,6 +2023,29 @@ class RobotPcAgent:
             "command": "emergency_stop",
             "humanMessage": msg,
             "error": stop_err,
+            "hardware": self._hardware_snapshot(),
+        }
+
+    def force_disconnect_hardware(self, cmd_id: str = "") -> Dict[str, Any]:
+        """
+        Pre-emptive port release ('Release for main.py'): never waits for _hw_lock
+        or a hung worker thread so you can ALWAYS free COM5 / Kvaser CAN / NanoDrop
+        for main.py immediately.
+        """
+        self._emergency_stop_flag.set()
+        self._plate_transfer_stop.set()
+        self._native_dilution_stop.set()
+        self._native_dilution_pause.clear()
+        self._stop_script_process("Released ports for main.py")
+        self._disconnect_hardware("Disconnected (USB free for main.py)")
+        self.hw["lastCommand"] = "disconnect_hardware"
+        self.hw["lastCommandAt"] = datetime.now(timezone.utc).isoformat()
+        return {
+            "commandId": cmd_id,
+            "ok": True,
+            "executed": True,
+            "command": "disconnect_hardware",
+            "humanMessage": "Released robot USB, CAN & NanoDrop ports — you can now run main.py, diluter.py, or measure_spectrum.py normally.",
             "hardware": self._hardware_snapshot(),
         }
 
@@ -1825,6 +2084,8 @@ class RobotPcAgent:
                 f"NanoDrop Arduino ({clean_id} on {port_hint}) did not connect. "
                 "Check the USB cable and make sure measure_spectrum.py isn't already using that port."
             )
+        # Allow Arduino UNO/Nano DTR auto-reset to finish before sending lid/valve bytes
+        time.sleep(2.0)
         self.hw["nd"] = nd
         self.hw["nanodropConnected"] = True
         self.hw["nanodropId"] = clean_id
@@ -1912,9 +2173,11 @@ class RobotPcAgent:
                 }
             self._pin_limiter.record_success("direct")
 
-        # Software stop pre-empts EVERYTHING immediately without waiting for any lock
+        # Software stop and port release pre-empt EVERYTHING immediately without waiting for any lock
         if cmd == "emergency_stop":
             return self.trigger_emergency_stop(cmd_id)
+        if cmd == "disconnect_hardware":
+            return self.force_disconnect_hardware(cmd_id)
 
         # Handle plate transfer graceful stop immediately even while transfer worker is active
         if cmd == "plate_transfer_stop":
@@ -2420,12 +2683,19 @@ class RobotPcAgent:
                     self.hw["currentZ"] = int(getattr(zm, "pos", None) or getattr(zm, "ZeusTraversePosition", 880))
                     msg = "Raised pipette head to safe travel height."
                 elif cmd == "kill_alarm":
+                    # Clear both Zeus E-stop latch (AW) and GRBL gantry alarm ($X)
+                    if hasattr(zm, "setEmergencyStop"):
+                        try:
+                            zm.setEmergencyStop(0)
+                        except Exception:
+                            pass
                     gt.kill_alarm()
-                    msg = "Cleared gantry alarm lock."
+                    msg = "Cleared Zeus E-stop latch and gantry alarm lock."
                 elif cmd == "pick_tip":
                     tt = str(params["tip_type"])
-                    pt.pick_tip(tt)
+                    self._safe_pick_tip(zm, pt, tt, data_dir=data_dir)
                     self.hw["currentTip"] = tt
+                    result_data["tipRacks"] = self._read_tip_racks(data_dir)
                     msg = f"Picked up a fresh {tt.replace('ul', ' µL')} tip."
                 elif cmd == "discard_tip":
                     pt.discard_tip()
@@ -2434,8 +2704,9 @@ class RobotPcAgent:
                     msg = "Dropped pipette tip into the waste bin."
                 elif cmd == "change_tip":
                     tt = str(params["tip_type"])
-                    pt.change_tip(tt)
+                    self._safe_change_tip(zm, pt, tt, data_dir=data_dir)
                     self.hw["currentTip"] = tt
+                    result_data["tipRacks"] = self._read_tip_racks(data_dir)
                     msg = f"Switched to a fresh {tt.replace('ul', ' µL')} tip."
                 elif cmd == "check_tip_status":
                     present = bool(zm.getTipPresenceStatus())
@@ -2444,11 +2715,15 @@ class RobotPcAgent:
                 elif cmd == "reload_tip_rack":
                     tt = str(params["tip_type"])
                     brb.load_new_tip_rack(tt)
+                    self._disk_scan_cache_mono = 0.0
+                    result_data["tipRacks"] = self._read_tip_racks(data_dir)
                     msg = f"Reset {tt.replace('ul', ' µL')} tip rack to full (96/96)."
                 elif cmd == "mark_tips_used":
                     tt = str(params["tip_type"])
                     cnt = int(params["count"])
                     brb.mark_next_n_tip_as_used(tt, cnt)
+                    self._disk_scan_cache_mono = 0.0
+                    result_data["tipRacks"] = self._read_tip_racks(data_dir)
                     msg = f"Skipped {cnt} used tip(s) in {tt.replace('ul', ' µL')} rack."
                 elif cmd == "move_to_container":
                     pl = int(params["plate_id"])
@@ -2519,6 +2794,8 @@ class RobotPcAgent:
                     self._read_gantry_xy(gt)
                     msg = "Moved arm over the tip waste bin."
                 elif cmd == "move_to_balance":
+                    self._ensure_balance(pt)
+                    self._route_out_of_instrument_zone(gt)
                     pt.move_to_balance()
                     self.hw["currentPosition"] = "Balance cuvette"
                     self._read_gantry_xy(gt)
@@ -2526,6 +2803,7 @@ class RobotPcAgent:
                 elif cmd == "move_to_nanodrop":
                     if not hasattr(brb, "nanodrop_pedestal"):
                         raise RuntimeError("nanodrop_pedestal is not configured in breadboard.py.")
+                    self._route_out_of_instrument_zone(gt)
                     gt.move_xy(brb.nanodrop_pedestal.xy, ensure_traverse_height=True)
                     try:
                         self.hw["currentXY"] = [
@@ -2565,10 +2843,10 @@ class RobotPcAgent:
 
                     if pick_tip:
                         cur_tip = getattr(zm, "tip_on_zeus", "") or ""
-                        if not cur_tip:
-                            pt.pick_tip(tip_type)
+                        if not cur_tip and not self._tip_currently_attached(zm):
+                            self._safe_pick_tip(zm, pt, tip_type, data_dir=data_dir)
                         elif cur_tip != tip_type:
-                            pt.change_tip(tip_type)
+                            self._safe_change_tip(zm, pt, tip_type, data_dir=data_dir)
                         self.hw["currentTip"] = tip_type
                     elif not (getattr(zm, "tip_on_zeus", "") or ""):
                         raise RuntimeError("No pipette tip attached. Enable 'Pick fresh tip' or pick a tip first.")
@@ -2739,10 +3017,10 @@ class RobotPcAgent:
                                     job_state["message"] = "Stopped before first well."
                                     return
                                 cur_tip = getattr(zm, "tip_on_zeus", "") or ""
-                                if not cur_tip:
-                                    pt.pick_tip(tip_type)
+                                if not cur_tip and not self._tip_currently_attached(zm):
+                                    self._safe_pick_tip(zm, pt, tip_type, data_dir=data_dir)
                                 elif cur_tip != tip_type:
-                                    pt.change_tip(tip_type)
+                                    self._safe_change_tip(zm, pt, tip_type, data_dir=data_dir)
                                 self.hw["currentTip"] = tip_type
 
                             for idx_i, pair in enumerate(pairs):
@@ -2765,11 +3043,10 @@ class RobotPcAgent:
                                 self.hw["lastActivityMono"] = time.monotonic()
 
                                 if change_tip_each:
-                                    cur_tip = getattr(zm, "tip_on_zeus", "") or ""
-                                    if cur_tip:
-                                        pt.change_tip(tip_type)
+                                    if self._tip_currently_attached(zm):
+                                        self._safe_change_tip(zm, pt, tip_type, data_dir=data_dir)
                                     else:
-                                        pt.pick_tip(tip_type)
+                                        self._safe_pick_tip(zm, pt, tip_type, data_dir=data_dir)
                                     self.hw["currentTip"] = tip_type
 
                                 if self._emergency_stop_flag.is_set():
@@ -3017,16 +3294,17 @@ class RobotPcAgent:
 
                     def _ensure_tip(tip_type: str, force_new: bool = False) -> None:
                         cur_tip = getattr(zm, "tip_on_zeus", "") or ""
+                        attached = self._tip_currently_attached(zm)
                         if force_new:
-                            if cur_tip:
-                                pt.change_tip(tip_type)
+                            if attached:
+                                self._safe_change_tip(zm, pt, tip_type, data_dir=data_dir)
                             else:
-                                pt.pick_tip(tip_type)
+                                self._safe_pick_tip(zm, pt, tip_type, data_dir=data_dir)
                         else:
-                            if not cur_tip:
-                                pt.pick_tip(tip_type)
+                            if not attached:
+                                self._safe_pick_tip(zm, pt, tip_type, data_dir=data_dir)
                             elif cur_tip != tip_type:
-                                pt.change_tip(tip_type)
+                                self._safe_change_tip(zm, pt, tip_type, data_dir=data_dir)
                         self.hw["currentTip"] = tip_type
 
                     def _do_pass(
@@ -3443,6 +3721,7 @@ class RobotPcAgent:
                 elif cmd == "move_xy_rel":
                     dx = float(params["dx"])
                     dy = float(params["dy"])
+                    self._check_xy_soft_limits(gt, dx, dy)
                     gt.move_xy_rel((dx, dy))
                     cur_xy = self.hw.get("currentXY")
                     if isinstance(cur_xy, list) and len(cur_xy) == 2:
@@ -3452,15 +3731,19 @@ class RobotPcAgent:
                     self.hw["currentPosition"] = f"Jogged ({dx:+.1f}, {dy:+.1f}) mm"
                     msg = f"Moved arm by X {dx:+.1f} mm, Y {dy:+.1f} mm."
                 elif cmd == "move_z":
-                    z = int(params["z"])
+                    min_z = int(getattr(zm, "minZPosition", 500) or 500)
+                    max_z = min(2200, int(getattr(zm, "maxZPosition", 2200) or 2200))
+                    z = max(min_z, min(max_z, int(params["z"])))
                     zm.move_z(z)
                     self.hw["currentZ"] = z
                     result_data["zPosition"] = z
                     msg = f"Moved pipette height to z = {z} ({z / 10:.1f} mm)."
                 elif cmd == "move_z_rel":
                     dz = int(params["dz"])
+                    min_z = int(getattr(zm, "minZPosition", 500) or 500)
+                    max_z = min(2200, int(getattr(zm, "maxZPosition", 2200) or 2200))
                     cur_z = int(getattr(zm, "pos", None) or self.hw.get("currentZ") or getattr(zm, "ZeusTraversePosition", 880))
-                    new_z = max(500, min(2200, cur_z + dz))
+                    new_z = max(min_z, min(max_z, cur_z + dz))
                     zm.move_z(new_z)
                     self.hw["currentZ"] = new_z
                     result_data["zPosition"] = new_z
@@ -3470,7 +3753,10 @@ class RobotPcAgent:
                     pl = int(params["plate_id"])
                     ct = int(params["container_id"])
                     c = brb.plate_list[pl].containers[ct]
+                    # check_volume_in_container uses a fresh 300ul tip (and may pick a 2nd on retry)
+                    self._assert_tip_available("300ul", data_dir=data_dir, min_needed=1)
                     res = pt.check_volume_in_container(c)
+                    self._disk_scan_cache_mono = 0.0
                     surf = res[0] if isinstance(res, tuple) and len(res) >= 1 else getattr(c, "liquid_surface_height", None)
                     true_ul = (
                         round(max(0.0, ((float(c.bottomPosition) - float(surf)) / 10.0) * float(c.area)), 1)
@@ -3479,6 +3765,7 @@ class RobotPcAgent:
                     )
                     result_data["surfaceHeightZ"] = surf
                     result_data["volumeUl"] = true_ul
+                    result_data["tipRacks"] = self._read_tip_racks(data_dir)
                     self.hw["currentTip"] = "300ul"
                     if not surf:
                         msg = f"No liquid detected in plate{pl} pos {ct} (bottle may be empty or non-conductive solvent)."
@@ -3486,24 +3773,39 @@ class RobotPcAgent:
                         ml_str = f" (~{round(true_ul / 1000.0, 2)} mL)" if true_ul is not None else ""
                         msg = f"Measured plate{pl} pos {ct}: height z={surf}{ml_str}."
                 elif cmd == "balance_door_open":
+                    self._ensure_balance(pt)
                     pt.open_balance_door()
                     msg = "Opened balance door."
                 elif cmd == "balance_door_close":
+                    self._ensure_balance(pt)
                     pt.close_balance_door()
                     msg = "Closed balance door."
                 elif cmd == "balance_tare":
+                    self._ensure_balance(pt)
                     pt.balance_tare()
                     msg = "Tared balance to 0.000 g."
                 elif cmd == "balance_read":
+                    self._ensure_balance(pt)
                     w = pt.balance_stable_value()
                     result_data["weightGrams"] = w
                     msg = f"Balance weight: {w} g."
                 elif cmd == "read_instrument_status":
-                    z_pos = zm.getAbsoluteZPosition()
-                    if isinstance(z_pos, (int, float)):
-                        self.hw["currentZ"] = int(z_pos)
-                    tip_on = bool(zm.getTipPresenceStatus())
-                    err_code = zm.getErrorCode()
+                    z_pos: Any = self.hw.get("currentZ")
+                    try:
+                        zp = zm.getAbsoluteZPosition()
+                        if isinstance(zp, (int, float)):
+                            z_pos = int(zp)
+                            self.hw["currentZ"] = z_pos
+                    except Exception:
+                        z_pos = getattr(zm, "pos", None) or self.hw.get("currentZ")
+                    tip_on = bool(zm.getTipPresenceStatus()) if hasattr(zm, "getTipPresenceStatus") else bool(getattr(zm, "tip_on_zeus", ""))
+                    err_code = zm.getErrorCode() if hasattr(zm, "getErrorCode") else None
+                    # zeus.py's getErrorCode() sends RE and returns None; read zm.r.received_msg after brief settle
+                    if err_code is None and hasattr(zm, "r"):
+                        time.sleep(0.25)
+                        raw_msg = str(getattr(zm.r, "received_msg", "") or "").strip()
+                        if raw_msg:
+                            err_code = raw_msg
                     result_data = {"zPosition": z_pos, "tipPresent": tip_on, "errorCode": err_code}
                     msg = f"Zeus Z={z_pos}, tip {'attached' if tip_on else 'none'}, error={err_code or 'none'}."
                 else:
@@ -3620,7 +3922,7 @@ class RobotPcAgent:
         print(f"[Robowski Helper] Robot: {self.robot_name}")
         print(f"[Robowski Helper] Robowski main.py folder: {self._find_zeus_dir() or 'Not found yet (set ROBOWSKI_MAIN_FOLDER in .bat if using hardware buttons)'}")
         print(f"[Robowski Helper] Data folder: {self._data_dir() or 'Not set (log-tracking still works)'}")
-        print(f"[Robowski Helper] Sending status every {self.interval_sec:.0f}s (0.5s while moving) to: {self.server_url}")
+        print(f"[Robowski Helper] Sending status every {self.interval_sec:g}s (0.5s while moving) to: {self.server_url}")
         if self.enable_hardware:
             print("[Robowski Helper] Hardware buttons: SIGNED-RELAY PROTECTED (PIN verified on personal PC; commands HMAC-signed)")
         else:
@@ -3683,6 +3985,9 @@ class RobotPcAgent:
                         elif s_cmd == "emergency_stop":
                             res = self.trigger_emergency_stop(s_id)
                             self._post_json("/api/robot/relay/result", res, timeout=8.0)
+                        elif s_cmd == "disconnect_hardware":
+                            res = self.force_disconnect_hardware(s_id)
+                            self._post_json("/api/robot/relay/result", res, timeout=8.0)
                         else:
                             res = self.execute_command(
                                 s_id,
@@ -3715,6 +4020,9 @@ class RobotPcAgent:
                             )
                         elif p_cmd == "emergency_stop":
                             res = self.trigger_emergency_stop(p_id)
+                            self._post_json("/api/robot/relay/result", res, timeout=8.0)
+                        elif p_cmd == "disconnect_hardware":
+                            res = self.force_disconnect_hardware(p_id)
                             self._post_json("/api/robot/relay/result", res, timeout=8.0)
                         elif self._cmd_thread is not None and self._cmd_thread.is_alive():
                             self._post_json(
@@ -3790,7 +4098,7 @@ def _setup_background_log(force_log: bool = False) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Robowski Studio tiny Robot PC background helper")
     parser.add_argument("--server", default=DEFAULT_BACKEND_URL, help="Your personal PC Robowski backend URL (or save in server_url.txt)")
-    parser.add_argument("--interval", type=float, default=5.0, help="Seconds between idle status updates (default: 5)")
+    parser.add_argument("--interval", type=float, default=1.0, help="Seconds between idle status updates (default: 1.0)")
     parser.add_argument(
         "--enable-hardware",
         action="store_true",

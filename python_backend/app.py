@@ -1262,6 +1262,10 @@ _FALLBACK_LIQUID_CLASS: Dict[tuple[str, str], int] = {
 }
 
 _LONG_ROBOT_COMMANDS = {
+    "init_hardware",
+    "home_xy",
+    "check_liquid_level",
+    "balance_read",
     "nanodrop_wash_cycle",
     "nanodrop_flush",
     "nanodrop_dry",
@@ -2521,8 +2525,20 @@ def _connect_local_robot_hardware_only() -> None:
     import zeus  # type: ignore
 
     zm = zeus.ZeusModule(id=1)
+    time.sleep(3)
     gt = pipetter.Gantry(zeus=zm)
+    time.sleep(3)
+    try:
+        ser = getattr(gt, "serial", None)
+        if ser is not None and hasattr(ser, "reset_input_buffer"):
+            ser.reset_input_buffer()
+            ser.write(b"\r\n\r\n")
+            time.sleep(0.3)
+            ser.reset_input_buffer()
+    except Exception:
+        pass
     pt = pipetter.Pipetter(zeus=zm, gantry=gt)
+    time.sleep(1)
     _ROBOT_HW.update(
         {
             "zm": zm,
@@ -2643,7 +2659,15 @@ def api_robot_command(req: RobotCommandRequest, request: Request) -> Dict[str, A
         issued_at = round(now, 3)
         signature = sign_relay_command(relay_tok, cmd_id, cmd, clean, issued_at)
         ev = threading.Event()
-        is_stop_cmd = cmd in {"emergency_stop", "plate_transfer_stop", "stop_robowski_script"}
+        is_stop_cmd = cmd in {
+            "emergency_stop",
+            "disconnect_hardware",
+            "plate_transfer_stop",
+            "native_dilute_stop",
+            "native_dilute_pause",
+            "native_dilute_resume",
+            "stop_robowski_script",
+        }
 
         with _RELAY_LOCK:
             if not is_stop_cmd:
@@ -2655,7 +2679,7 @@ def api_robot_command(req: RobotCommandRequest, request: Request) -> Dict[str, A
                 ):
                     raise HTTPException(
                         status_code=409,
-                        detail="Another robot command is currently queued or running. Wait for it to finish, cancel it, or click Software Stop.",
+                        detail="Another robot command is currently queued or running. Wait for it to finish, click 'Release for main.py', or click Software Stop.",
                     )
 
             signed_envelope = {
@@ -2682,6 +2706,16 @@ def api_robot_command(req: RobotCommandRequest, request: Request) -> Dict[str, A
             if is_stop_cmd:
                 # High-priority channel bypasses normal queue and busy checks
                 _RELAY_STATE["stopSignal"] = signed_envelope
+                if cmd in {"emergency_stop", "disconnect_hardware"}:
+                    # Unblock any wedged previous command in the relay queue immediately
+                    _RELAY_STATE["pendingCommand"] = None
+                    prev_id = _RELAY_STATE.get("activeCommandId")
+                    if prev_id and prev_id != cmd_id:
+                        prev_rec = _RELAY_STATE["commands"].get(prev_id)
+                        if isinstance(prev_rec, dict) and prev_rec.get("state") in {"queued", "running"}:
+                            prev_rec["state"] = "stopped"
+                            prev_rec["finishedAt"] = now_iso
+                        _RELAY_STATE["activeCommandId"] = None
             else:
                 _RELAY_STATE["pendingCommand"] = signed_envelope
                 _RELAY_STATE["activeCommandId"] = cmd_id

@@ -1454,6 +1454,94 @@ with open({str(out_json)!r}, 'w') as f:
             )
             self.assertFalse(agent_ro.enable_hardware)
 
+    def test_hardware_audit_guards_and_fast_polling(self) -> None:
+        import json
+        import tempfile
+        from types import SimpleNamespace
+
+        # 1. Default idle polling interval is now 1.0s (down from 5.0s) with 0.5s minimum floor
+        with mock.patch.object(robot_pc_agent, "_read_optional_text_file", return_value=""):
+            agent_fast = robot_pc_agent.RobotPcAgent(
+                server_url="https://lab-pc.ts.net",
+                relay_token="tok",
+            )
+            self.assertEqual(agent_fast.interval_sec, 1.0)
+            agent_half = robot_pc_agent.RobotPcAgent(
+                server_url="https://lab-pc.ts.net",
+                interval_sec=0.5,
+                relay_token="tok",
+            )
+            self.assertEqual(agent_half.interval_sec, 0.5)
+
+        # 2. Empty tip rack blocks BEFORE pt.pick_tip() so pipetter.py never hangs on input()
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            pdir = data_dir / "pipetter_files"
+            pdir.mkdir(parents=True)
+            (pdir / "tip_rack.json").write_text(
+                json.dumps(
+                    {
+                        "300ul": {"tips": [{"exists": False}, {"exists": False}]},
+                        "1000ul": {"tips": [{"exists": True}]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            agent = robot_pc_agent.RobotPcAgent(
+                server_url="https://lab-pc.ts.net",
+                relay_token="tok",
+                simulate=False,
+            )
+            fake_zm = SimpleNamespace(tip_on_zeus="", getTipPresenceStatus=lambda: False)
+            pick_called = {"count": 0}
+            fake_pt = SimpleNamespace(
+                pick_tip=lambda tt: pick_called.__setitem__("count", pick_called["count"] + 1)
+            )
+            with self.assertRaises(RuntimeError) as ctx_empty:
+                agent._safe_pick_tip(fake_zm, fake_pt, "300ul", data_dir=data_dir)
+            self.assertEqual(pick_called["count"], 0)
+            self.assertIn("Reload Tip Rack", str(ctx_empty.exception))
+
+            # 3. Double tip-pick is blocked when physical tip sensor reports a tip attached
+            fake_zm_tip = SimpleNamespace(tip_on_zeus="", getTipPresenceStatus=lambda: True)
+            with self.assertRaises(RuntimeError) as ctx_dbl:
+                agent._safe_pick_tip(fake_zm_tip, fake_pt, "1000ul", data_dir=data_dir)
+            self.assertEqual(pick_called["count"], 0)
+            self.assertIn("already attached", str(ctx_dbl.exception))
+
+        # 4. Out-of-bounds XY jog is blocked before hitting limit switches
+        agent_sim = robot_pc_agent.RobotPcAgent(
+            server_url="https://lab-pc.ts.net",
+            relay_token="tok",
+            simulate=True,
+        )
+        gt = robot_pc_agent._SimGantry(robot_pc_agent._SimZeus())
+        gt.xy = [-5.0, -5.0]
+        agent_sim.hw["currentXY"] = [-5.0, -5.0]
+        with self.assertRaises(RuntimeError) as ctx_jog:
+            agent_sim._check_xy_soft_limits(gt, +10.0, 0.0)
+        self.assertIn("limit switch", str(ctx_jog.exception))
+        # Valid inward jog passes
+        agent_sim._check_xy_soft_limits(gt, -10.0, -10.0)
+
+        # 5. Routing out of balance zone moves to idle first before moving to NanoDrop
+        routed = {"idle": 0}
+        fake_gt_zone = SimpleNamespace(
+            arm_position="in_balance",
+            move_to_idle_position=lambda: routed.__setitem__("idle", routed["idle"] + 1),
+        )
+        agent_sim._route_out_of_instrument_zone(fake_gt_zone)
+        self.assertEqual(routed["idle"], 1)
+
+        # 6. read_instrument_status reads zm.r.received_msg when real zeus.py getErrorCode() returns None
+        agent_sim.execute_command("init-1", "init_hardware", {}, verified_relay=True)
+        zm_sim = agent_sim.hw["zm"]
+        zm_sim.r = SimpleNamespace(received_msg="REid0001er00")
+        with mock.patch.object(zm_sim, "getErrorCode", return_value=None):
+            res_stat = agent_sim.execute_command("stat-1", "read_instrument_status", {}, verified_relay=True)
+            self.assertTrue(res_stat["ok"])
+            self.assertEqual(res_stat["data"]["errorCode"], "REid0001er00")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -94,7 +94,8 @@ describe('Triplet Plate Mode', () => {
     expect(run.blockingIssues).toBe(0);
 
     const sheets = workbookSheets(run, { ...payload, state: st });
-    expect(sheets.length).toBe(6);
+    expect(sheets.length).toBe(7);
+    expect(sheets.map((s) => s.name)).toContain('stock_solutions_dilution');
 
     // 1. Full import with robowski_meta
     const importedWithMeta = robotSheetsToRun(sheets, 'triplet_run.xlsx');

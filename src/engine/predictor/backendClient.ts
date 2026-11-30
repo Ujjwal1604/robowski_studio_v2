@@ -643,8 +643,83 @@ export interface RobotPlateTransferState {
   error?: string | null;
 }
 
+export interface RobotScriptRunState {
+  active: boolean;
+  state: 'running' | 'completed' | 'stopped' | 'error';
+  script: 'main_auto_liquid_height' | 'main' | 'diluter' | 'measure_spectrum';
+  scriptFile: string;
+  excelFileName?: string;
+  excelPath?: string;
+  pid?: number | null;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  exitCode?: number | null;
+  message: string;
+  error?: string | null;
+  logTail: string[];
+}
+
+export interface RobotNativeDilutionStageProgress {
+  index: number;
+  label: string;
+  srcPlate: number;
+  dstPlate: number;
+  solvent: string;
+  aliquotUl: number;
+  solventUl: number;
+  preDiluteSourceUl: number;
+  stageFactor: number;
+  cumulativeFactor: number;
+  state: 'pending' | 'running' | 'completed' | 'paused' | 'stopped' | 'error';
+  completedWells: number;
+  totalWells: number;
+  phase?: 'pre_dilute' | 'solvent' | 'transfer' | 'done';
+}
+
+export interface RobotNativeDilutionState {
+  active: boolean;
+  state: 'running' | 'paused' | 'completed' | 'stopped' | 'error';
+  totalStages: number;
+  currentStageIndex: number;
+  currentPhase?: 'pre_dilute' | 'solvent' | 'transfer' | 'done';
+  currentWell: number | null;
+  failedWell?: number | null;
+  failedStageIndex?: number | null;
+  wells: number[];
+  totalOps: number;
+  completedOps: number;
+  stages: RobotNativeDilutionStageProgress[];
+  /** Per-well status for the active/last stage: wellIdx -> 'pending' | 'solvent' | 'transfer' | 'done' | 'failed' */
+  wellStatuses?: Record<number, 'pending' | 'solvent' | 'transfer' | 'done' | 'failed'>;
+  resumePoint?: {
+    stageIndex: number;
+    phase: 'pre_dilute' | 'solvent' | 'transfer';
+    wellOffset: number;
+  } | null;
+  logTail: string[];
+  excelLogPath?: string | null;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  message: string;
+  error?: string | null;
+}
+
+export interface RobotDeckPlateInfo {
+  plateId: number;
+  containerName: string;
+  kind: 'vial' | 'well' | 'bottle' | 'jar' | 'tube' | 'other';
+  kindLabel: string;
+  slotCount: number;
+  maxSlot: number;
+  bottomPosition: number;
+  areaMm2: number;
+  volumeMaxUl: number;
+  label: string;
+}
+
 export interface RobotHardwareState {
   controlEnabled: boolean;
+  simulated?: boolean;
   pinProtected?: boolean;
   relayTokenConfigured?: boolean;
   connected: boolean;
@@ -663,7 +738,12 @@ export interface RobotHardwareState {
   idleReleaseSeconds?: number;
   idleSecondsRemaining?: number | null;
   plateTransfer?: RobotPlateTransferState | null;
+  nativeDilution?: RobotNativeDilutionState | null;
+  scriptRun?: RobotScriptRunState | null;
+  defaultSaveFolder?: string | null;
   platePresets?: RobotPlatePreset[];
+  deckLayout?: RobotDeckPlateInfo[];
+  deckLayoutLive?: boolean;
 }
 
 export interface RobotActiveCommandState {

@@ -22,7 +22,7 @@ export const EXPERIMENT_PRESETS: ExperimentPreset[] = [
     buildState: () => ({
       name: 'suzuki-miyaura-screen',
       mode: 'concentration',
-      hood: 'left',
+      hood: 'right',
       vialVolume: 500,
       threshold: 50,
       dilutionFactor: 5,
@@ -86,7 +86,7 @@ export const EXPERIMENT_PRESETS: ExperimentPreset[] = [
     buildState: () => ({
       name: 'photoredox-cn-coupling',
       mode: 'concentration',
-      hood: 'left',
+      hood: 'right',
       vialVolume: 500,
       threshold: 50,
       dilutionFactor: 5,
@@ -150,7 +150,7 @@ export const EXPERIMENT_PRESETS: ExperimentPreset[] = [
     buildState: () => ({
       name: 'stoichiometry-screen',
       mode: 'equivalence',
-      hood: 'left',
+      hood: 'right',
       vialVolume: 800,
       threshold: 50,
       dilutionFactor: 5,

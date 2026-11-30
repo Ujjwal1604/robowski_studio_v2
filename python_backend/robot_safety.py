@@ -8,6 +8,7 @@ Imported by both `app.py` (Personal Lab PC backend) and `robot_pc_agent.py`
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -16,7 +17,8 @@ import re
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 ALLOWED_COMMANDS = frozenset(
     {
@@ -44,6 +46,10 @@ ALLOWED_COMMANDS = frozenset(
         "single_transfer",
         "plate_transfer_start",
         "plate_transfer_stop",
+        "native_dilute_start",
+        "native_dilute_pause",
+        "native_dilute_resume",
+        "native_dilute_stop",
         "save_plate_preset",
         "delete_plate_preset",
         "move_to_plate_well",
@@ -62,6 +68,8 @@ ALLOWED_COMMANDS = frozenset(
         "nanodrop_dry",
         "nanodrop_wash_cycle",
         "nanodrop_close_all",
+        "run_robowski_script",
+        "stop_robowski_script",
     }
 )
 
@@ -84,6 +92,9 @@ COMMANDS_ALLOWED_WITHOUT_HOMING = frozenset(
         "save_plate_preset",
         "delete_plate_preset",
         "plate_transfer_stop",
+        "native_dilute_pause",
+        "native_dilute_resume",
+        "native_dilute_stop",
         "nanodrop_connect",
         "nanodrop_disconnect",
         "nanodrop_lid_open",
@@ -93,7 +104,198 @@ COMMANDS_ALLOWED_WITHOUT_HOMING = frozenset(
         "nanodrop_dry",
         "nanodrop_wash_cycle",
         "nanodrop_close_all",
+        "run_robowski_script",
+        "stop_robowski_script",
     }
+)
+
+ALLOWED_ROBOWSKI_SCRIPTS = frozenset(
+    {
+        "main_auto_liquid_height",
+        "main",
+        "diluter",
+        "measure_spectrum",
+    }
+)
+
+_SAFE_XLSX_FILENAME_RE = re.compile(r"^[a-zA-Z0-9._-]{1,120}\.xlsx$", re.IGNORECASE)
+_MAX_UPLOAD_XLSX_BYTES = 6 * 1024 * 1024  # 6 MB decoded limit
+_WINDOWS_PROTECTED_PREFIXES = (
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "system volume information",
+    "$recycle.bin",
+)
+_POSIX_PROTECTED_PREFIXES = (
+    "/etc",
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/lib",
+    "/lib64",
+    "/boot",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/system",
+)
+
+
+def is_protected_system_path(raw_path: str) -> bool:
+    """Blocks UNC network paths and OS system directories on Windows/macOS/Linux."""
+    s = (raw_path or "").strip()
+    if not s:
+        return False
+    if s.startswith("\\\\") or s.startswith("//"):
+        return True
+    norm = s.replace("\\", "/")
+    # Windows drive path e.g. C:/Windows/...
+    if len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha():
+        rest = norm[2:].lstrip("/").lower()
+        first_seg = rest.split("/", 1)[0] if rest else ""
+        if first_seg in _WINDOWS_PROTECTED_PREFIXES:
+            return True
+        return False
+    low = norm.lower().rstrip("/")
+    for pref in _POSIX_PROTECTED_PREFIXES:
+        if low == pref or low.startswith(pref + "/"):
+            return True
+    return False
+
+
+_CONFIG_KEY_PREFIX_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_ -]{0,40}\s*=\s*(.+)$")
+
+
+def _decode_config_bytes(raw: bytes) -> str:
+    """Decodes UTF-16LE/BE (Windows PowerShell `>`), UTF-8 with BOM (Notepad), or UTF-8/cp1252."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    # Heuristic for BOM-less UTF-16LE created by some Windows editors
+    if len(raw) >= 4 and raw.count(b"\x00") >= len(raw) // 4:
+        try:
+            return raw.decode("utf-16-le")
+        except UnicodeDecodeError:
+            pass
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
+
+
+def _clean_config_line(line: str) -> str:
+    clean = line.strip().strip("\ufeff").strip()
+    if not clean or clean.startswith("#"):
+        return ""
+    # Strip surrounding straight or curly quotes
+    clean = clean.strip('"\'\u201c\u201d\u2018\u2019').strip()
+    # Allow users writing KEY=VALUE (e.g. server_url=https://... or PIN=123456)
+    # without breaking bare URLs that contain ?query=params
+    if "://" not in clean.split("=", 1)[0]:
+        m = _CONFIG_KEY_PREFIX_RE.match(clean)
+        if m:
+            lhs = clean.split("=", 1)[0].strip().lower().replace(" ", "_")
+            known_keys = {
+                "server_url", "backend_url", "url", "robowski_backend_url",
+                "relay_token", "token", "robowski_relay_token",
+                "robot_pin", "pin", "control_pin", "robowski_control_pin",
+                "robowski_folder", "robowski_main_folder", "robowski_repo_path",
+                "main_folder", "folder", "path", "save_folder",
+            }
+            if lhs in known_keys:
+                clean = m.group(1).strip().strip('"\'\u201c\u201d\u2018\u2019').strip()
+    return clean
+
+
+def read_config_text_file_with_source(
+    filename: str,
+    search_dirs: Iterable[Path],
+) -> Tuple[str, Optional[Path]]:
+    """
+    Robustly reads a single-value config text file across Windows/macOS/Linux.
+    Handles Windows hidden-extension double suffixes (`server_url.txt.txt`),
+    missing `.txt` extensions (`server_url`), case differences, UTF-16LE from
+    PowerShell redirection, UTF-8 BOM from Notepad, quotes, and `KEY=VALUE` lines.
+    """
+    base_name = (filename or "").strip()
+    if not base_name:
+        return ("", None)
+    stem = base_name[:-4] if base_name.lower().endswith(".txt") else base_name
+    candidate_names = [base_name]
+    if not base_name.lower().endswith(".txt.txt"):
+        candidate_names.append(f"{base_name}.txt")
+    if stem and stem.lower() != base_name.lower():
+        candidate_names.append(stem)
+    want_lower = [c.lower() for c in candidate_names]
+
+    seen_dirs: set[str] = set()
+    for raw_dir in search_dirs:
+        try:
+            d = Path(raw_dir).resolve()
+        except OSError:
+            continue
+        key = str(d)
+        if key in seen_dirs or not d.exists() or not d.is_dir():
+            continue
+        seen_dirs.add(key)
+
+        # Direct exact match first (fast path)
+        matched_file: Optional[Path] = None
+        for cname in candidate_names:
+            p = d / cname
+            if p.exists() and p.is_file():
+                matched_file = p
+                break
+
+        # Case-insensitive fallback (e.g. Server_URL.txt or RELAY_TOKEN.TXT.txt)
+        if matched_file is None:
+            try:
+                by_lower = {e.name.lower(): e for e in d.iterdir() if e.is_file()}
+                for w in want_lower:
+                    if w in by_lower:
+                        matched_file = by_lower[w]
+                        break
+            except OSError:
+                continue
+
+        if matched_file is None:
+            continue
+
+        try:
+            text = _decode_config_bytes(matched_file.read_bytes())
+        except OSError:
+            continue
+        for line in text.splitlines():
+            val = _clean_config_line(line)
+            if val:
+                return (val, matched_file)
+    return ("", None)
+
+
+def read_config_text_file(filename: str, search_dirs: Iterable[Path]) -> str:
+    val, _src = read_config_text_file_with_source(filename, search_dirs)
+    return val
+
+
+_EVENT_ID_KEYS = (
+    "A_start_alpha",
+    "A_end_alpha",
+    "A_start_beta",
+    "A_end_beta",
+    "A_start_gamma",
+    "A_end_gamma",
+    "B_start_alpha",
+    "B_end_alpha",
+    "B_start_beta",
+    "B_end_beta",
+    "B_start_gamma",
+    "B_end_gamma",
 )
 
 ALLOWED_SOLVENTS = frozenset(
@@ -301,7 +503,165 @@ def apply_custom_xy_to_container(container: Any, xy: Tuple[float, float]) -> Any
     return container
 
 
-def validate_robot_command_params(cmd: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def _classify_container_kind(container_name: str, slot_count: int) -> Tuple[str, str]:
+    nm = (container_name or "").strip().lower()
+    if "vial" in nm:
+        return ("vial", "Vials")
+    if "well" in nm:
+        return ("well", "Wells")
+    if "bottle" in nm:
+        return ("bottle", "Bottles")
+    if "jar" in nm:
+        return ("jar", "Jars")
+    if "tube" in nm:
+        return ("tube", "Tubes")
+    if slot_count >= 60:
+        return ("well", "Wells")
+    if slot_count >= 30:
+        return ("vial", "Vials")
+    if slot_count >= 12:
+        return ("tube", "Tubes")
+    if slot_count >= 4:
+        return ("bottle", "Bottles")
+    if slot_count >= 1:
+        return ("jar", "Jars")
+    return ("other", "Slots")
+
+
+def _build_deck_plate_entry(
+    plate_id: int,
+    container_name: str,
+    slot_count: int,
+    bottom_position: int = 2190,
+    area_mm2: float = 75.0,
+    volume_max_ul: float = 2000.0,
+) -> Dict[str, Any]:
+    count = max(0, int(slot_count))
+    max_slot = max(0, count - 1)
+    kind, kind_label = _classify_container_kind(container_name, count)
+    label = f"plate{plate_id} ({kind_label} 0–{max_slot})" if count > 0 else f"plate{plate_id} (Removed)"
+    return {
+        "plateId": int(plate_id),
+        "containerName": str(container_name or kind),
+        "kind": kind,
+        "kindLabel": kind_label,
+        "slotCount": count,
+        "maxSlot": max_slot,
+        "bottomPosition": int(bottom_position),
+        "areaMm2": round(float(area_mm2), 2),
+        "volumeMaxUl": round(float(volume_max_ul), 1),
+        "label": label,
+    }
+
+
+def introspect_deck_layout(brb: Any) -> List[Dict[str, Any]]:
+    """
+    Introspects the live `breadboard.plate_list` on whichever Robot PC is connected
+    (Roboski#1, Robowski#2, or any custom deck) so the UI and safety validator
+    automatically match the real containers and slot counts on that machine.
+    """
+    plate_list = getattr(brb, "plate_list", None)
+    if not isinstance(plate_list, (list, tuple)) or not plate_list:
+        return []
+    out: List[Dict[str, Any]] = []
+    for idx, plate in enumerate(plate_list):
+        containers = getattr(plate, "containers", None) or []
+        slot_count = len(containers)
+        first = containers[0] if slot_count > 0 else None
+        cname = str(getattr(first, "name", "") or "").strip() if first is not None else ""
+        bottom_pos = int(
+            getattr(first, "bottomPosition", getattr(first, "bottom_z", 2190)) or 2190
+        ) if first is not None else 2190
+        area = float(getattr(first, "area", 75.0) or 75.0) if first is not None else 75.0
+        vol_max = float(getattr(first, "volume_max", 2000.0) or 2000.0) if first is not None else 2000.0
+        out.append(_build_deck_plate_entry(idx, cname, slot_count, bottom_pos, area, vol_max))
+    return out
+
+
+def default_deck_layout_for_robot(robot_name: str = "Robowski#2") -> List[Dict[str, Any]]:
+    """
+    Fallback breadboard layout used only before live `breadboard.py` is imported.
+    Live hardware always overrides this via `introspect_deck_layout(brb)`.
+    """
+    rn = (robot_name or "").strip().lower()
+    is_robo1 = ("#1" in rn) or ("roboski1" in rn) or ("robowski1" in rn)
+    if is_robo1:
+        # Roboski#1 (Left hood): plate0-2 vials, plate3 removed, plate4 jars, plate5-6 bottles, plate7 jars
+        return [
+            _build_deck_plate_entry(0, "vial_2ml", 54, 2190, 75.0, 2000.0),
+            _build_deck_plate_entry(1, "vial_2ml", 54, 2190, 75.0, 2000.0),
+            _build_deck_plate_entry(2, "vial_2ml", 54, 2190, 75.0, 2000.0),
+            {
+                "plateId": 3,
+                "containerName": "removed",
+                "kind": "other",
+                "kindLabel": "Removed",
+                "slotCount": 0,
+                "maxSlot": 0,
+                "bottomPosition": 2190,
+                "areaMm2": 0.0,
+                "volumeMaxUl": 0.0,
+                "label": "plate3 (Removed)",
+            },
+            _build_deck_plate_entry(4, "jar_100ml", 2, 2120, 2122.0, 100000.0),
+            _build_deck_plate_entry(5, "bottle_20ml", 8, 2180, 475.1, 40000.0),
+            _build_deck_plate_entry(6, "bottle_20ml", 8, 2180, 475.1, 40000.0),
+            _build_deck_plate_entry(7, "jar_100ml", 2, 2120, 2122.0, 100000.0),
+        ]
+    # Robowski#2 default (config/roboski2/brb.json)
+    return [
+        _build_deck_plate_entry(0, "vial_2ml", 54, 2190, 75.0, 2000.0),
+        _build_deck_plate_entry(1, "vial_2ml", 54, 2190, 75.0, 2000.0),
+        _build_deck_plate_entry(2, "vial_2ml", 54, 2190, 75.0, 2000.0),
+        _build_deck_plate_entry(3, "bottle_20ml", 8, 2180, 475.1, 40000.0),
+        _build_deck_plate_entry(4, "bottle_20ml", 8, 2180, 475.1, 40000.0),
+        _build_deck_plate_entry(5, "bottle_20ml", 8, 2180, 475.1, 40000.0),
+        _build_deck_plate_entry(6, "jar_100ml", 2, 2120, 2122.0, 100000.0),
+        _build_deck_plate_entry(7, "jar_100ml", 2, 2120, 2122.0, 100000.0),
+    ]
+
+
+def _deck_plate_info(plate_id: int, deck_layout: Optional[List[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
+    if not deck_layout:
+        return None
+    for entry in deck_layout:
+        if isinstance(entry, dict) and int(entry.get("plateId", -1)) == plate_id:
+            return entry
+    return None
+
+
+def _max_plate_id(deck_layout: Optional[List[Dict[str, Any]]]) -> int:
+    if deck_layout:
+        ids = [int(e.get("plateId", 0)) for e in deck_layout if isinstance(e, dict)]
+        if ids:
+            return max(ids)
+    return 7
+
+
+def _max_slot_for_plate(plate_id: int, deck_layout: Optional[List[Dict[str, Any]]]) -> int:
+    info = _deck_plate_info(plate_id, deck_layout)
+    if info is not None:
+        return max(0, int(info.get("maxSlot", int(info.get("slotCount", 1)) - 1)))
+    return 53 if plate_id <= 2 else (7 if plate_id <= 5 else 1)
+
+
+def _vial_like_plate_ids(deck_layout: Optional[List[Dict[str, Any]]]) -> set[int]:
+    if deck_layout:
+        out = {
+            int(e["plateId"])
+            for e in deck_layout
+            if isinstance(e, dict) and str(e.get("kind", "")).lower() in {"vial", "well"}
+        }
+        if out:
+            return out
+    return {0, 1, 2}
+
+
+def validate_robot_command_params(
+    cmd: str,
+    params: Optional[Dict[str, Any]] = None,
+    deck_layout: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     """
     Shared strict parameter validator used by both `app.py` and `robot_pc_agent.py`.
     Raises ValueError on any invalid, out-of-range, or unsupported parameter.
@@ -310,6 +670,8 @@ def validate_robot_command_params(cmd: str, params: Optional[Dict[str, Any]] = N
         raise ValueError(f"Unknown or unsupported robot command: '{cmd}'")
     p = params if isinstance(params, dict) else {}
     clean: Dict[str, Any] = {}
+    max_plate = _max_plate_id(deck_layout)
+    vial_plates = _vial_like_plate_ids(deck_layout)
 
     if cmd in {"pick_tip", "change_tip", "reload_tip_rack", "mark_tips_used"}:
         tt = str(p.get("tip_type", "300ul")).strip()
@@ -332,9 +694,12 @@ def validate_robot_command_params(cmd: str, params: Optional[Dict[str, Any]] = N
             container_id = int(p.get("container_id", 0))
         except Exception as exc:
             raise ValueError("plate_id and container_id must be integers") from exc
-        if not (0 <= plate_id <= 7):
-            raise ValueError("plate_id must be between 0 and 7")
-        max_c = 53 if plate_id <= 2 else (7 if plate_id <= 5 else 1)
+        if not (0 <= plate_id <= max_plate):
+            raise ValueError(f"plate_id must be between 0 and {max_plate}")
+        p_info = _deck_plate_info(plate_id, deck_layout)
+        if p_info is not None and int(p_info.get("slotCount", 0)) <= 0:
+            raise ValueError(f"plate{plate_id} is currently removed/empty on this robot.")
+        max_c = _max_slot_for_plate(plate_id, deck_layout)
         if not (0 <= container_id <= max_c):
             raise ValueError(f"container_id for plate{plate_id} must be between 0 and {max_c}")
         clean["plate_id"] = plate_id
@@ -381,14 +746,20 @@ def validate_robot_command_params(cmd: str, params: Optional[Dict[str, Any]] = N
             dst_z = int(p.get("dst_z", 2100))
         except Exception as exc:
             raise ValueError("Invalid numeric transfer parameters.") from exc
-        if not (0 <= src_plate <= 7 and 0 <= dst_plate <= 7):
-            raise ValueError("Source and destination plates must be between 0 and 7.")
+        if not (0 <= src_plate <= max_plate and 0 <= dst_plate <= max_plate):
+            raise ValueError(f"Source and destination plates must be between 0 and {max_plate}.")
         src_preset_id = str(p.get("src_preset_id", "default_54")).strip() or "default_54"
         dst_preset_id = str(p.get("dst_preset_id", "default_54")).strip() or "default_54"
         if not _PRESET_ID_RE.match(src_preset_id) or not _PRESET_ID_RE.match(dst_preset_id):
             raise ValueError("Invalid plate preset ID.")
-        src_max = (383 if src_preset_id != "default_54" else 53) if src_plate <= 2 else (7 if src_plate <= 5 else 1)
-        dst_max = (383 if dst_preset_id != "default_54" else 53) if dst_plate <= 2 else (7 if dst_plate <= 5 else 1)
+        src_info = _deck_plate_info(src_plate, deck_layout)
+        dst_info = _deck_plate_info(dst_plate, deck_layout)
+        if src_info is not None and int(src_info.get("slotCount", 0)) <= 0:
+            raise ValueError(f"Source plate{src_plate} is currently removed/empty on this robot.")
+        if dst_info is not None and int(dst_info.get("slotCount", 0)) <= 0:
+            raise ValueError(f"Destination plate{dst_plate} is currently removed/empty on this robot.")
+        src_max = 383 if (src_plate in vial_plates and src_preset_id != "default_54") else _max_slot_for_plate(src_plate, deck_layout)
+        dst_max = 383 if (dst_plate in vial_plates and dst_preset_id != "default_54") else _max_slot_for_plate(dst_plate, deck_layout)
         if not (0 <= src_slot <= src_max and 0 <= dst_slot <= dst_max):
             raise ValueError("Source or destination slot is out of range for that plate.")
         if not (880 <= src_z <= 2190 and 880 <= dst_z <= 2190):
@@ -425,8 +796,9 @@ def validate_robot_command_params(cmd: str, params: Optional[Dict[str, Any]] = N
             dst_z = int(p.get("dst_z", 2100))
         except Exception as exc:
             raise ValueError("Invalid numeric plate transfer parameters.") from exc
-        if src_plate not in {0, 1, 2} or dst_plate not in {0, 1, 2}:
-            raise ValueError("Plate-to-plate transfer uses plates 0, 1, or 2.")
+        if src_plate not in vial_plates or dst_plate not in vial_plates:
+            allowed_str = ", ".join(str(x) for x in sorted(vial_plates))
+            raise ValueError(f"Plate-to-plate transfer uses reaction/well plates ({allowed_str}).")
         if src_plate == dst_plate:
             raise ValueError("Source plate and destination plate must be different.")
         src_preset_id = str(p.get("src_preset_id", "default_54")).strip() or "default_54"
@@ -583,6 +955,451 @@ def validate_robot_command_params(cmd: str, params: Optional[Dict[str, Any]] = N
         if nd_id not in {"nd_2000c", "nd_2000"}:
             raise ValueError("nd_id must be nd_2000c or nd_2000.")
         clean["nd_id"] = nd_id
+
+    if cmd == "run_robowski_script":
+        script = str(p.get("script", "")).strip()
+        if script not in ALLOWED_ROBOWSKI_SCRIPTS:
+            raise ValueError(
+                "script must be one of: main_auto_liquid_height, main, diluter, measure_spectrum."
+            )
+        clean["script"] = script
+
+        match_uuid = bool(p.get("match_uuid", True))
+        needs_excel = script != "measure_spectrum" or match_uuid
+        excel_source = str(p.get("excel_source", "existing" if needs_excel else "none")).strip().lower()
+        if excel_source not in {"existing", "robot_path", "upload", "none"}:
+            raise ValueError("excel_source must be existing, robot_path, upload, or none.")
+        if needs_excel and excel_source == "none":
+            raise ValueError("An Excel (.xlsx) run file is required for this script.")
+        clean["excel_source"] = excel_source
+
+        if excel_source == "existing":
+            rel = str(p.get("excel_rel_path", "")).strip()
+            if not rel or len(rel) > 300 or "\x00" in rel:
+                raise ValueError("Choose a valid Excel (.xlsx) file from the Robot PC.")
+            norm_parts = rel.replace("\\", "/").split("/")
+            if any(part == ".." for part in norm_parts) or not rel.lower().endswith(".xlsx"):
+                raise ValueError("Invalid Excel path — must be a safe .xlsx file inside the Robot PC run folder.")
+            clean["excel_rel_path"] = rel
+        elif excel_source == "robot_path":
+            full_p = str(p.get("excel_full_path", "")).strip().strip('"').strip("'")
+            if not full_p or len(full_p) > 400 or "\x00" in full_p:
+                raise ValueError("Enter a valid Excel (.xlsx) file path on the Robot PC.")
+            norm_parts = full_p.replace("\\", "/").split("/")
+            if any(part == ".." for part in norm_parts) or not full_p.lower().endswith(".xlsx"):
+                raise ValueError("Path must point directly to an .xlsx file (no '..' segments).")
+            if is_protected_system_path(full_p):
+                raise ValueError("Cannot open files inside system folders or network UNC paths.")
+            clean["excel_full_path"] = full_p
+        elif excel_source == "upload":
+            fname = str(p.get("excel_filename", "robowski_run.xlsx")).strip()
+            if not _SAFE_XLSX_FILENAME_RE.match(fname):
+                raise ValueError(
+                    "Invalid Excel filename. Use letters, numbers, underscores, hyphens, or dots ending in .xlsx."
+                )
+            b64 = str(p.get("excel_base64", "")).strip()
+            if not b64 or len(b64) > 8_500_000:
+                raise ValueError("Uploaded Excel file is missing or exceeds the 6 MB safety limit.")
+            try:
+                raw_bytes = base64.b64decode(b64, validate=True)
+            except Exception as exc:
+                raise ValueError("Uploaded Excel payload is not valid base64.") from exc
+            if len(raw_bytes) == 0 or len(raw_bytes) > _MAX_UPLOAD_XLSX_BYTES:
+                raise ValueError("Uploaded Excel file must be between 1 byte and 6 MB.")
+            if not raw_bytes.startswith(b"PK\x03\x04"):
+                raise ValueError("Uploaded file is not a valid OpenXML .xlsx workbook.")
+            clean["excel_filename"] = fname
+            clean["excel_base64"] = b64
+            save_dir = str(p.get("save_dir", "")).strip().strip('"').strip("'")
+            if save_dir:
+                if len(save_dir) > 350 or "\x00" in save_dir:
+                    raise ValueError("Invalid save folder path.")
+                if any(part == ".." for part in save_dir.replace("\\", "/").split("/")):
+                    raise ValueError("Save folder path cannot contain '..' segments.")
+                if is_protected_system_path(save_dir):
+                    raise ValueError("Cannot save recipes inside system folders or network UNC paths.")
+                clean["save_dir"] = save_dir
+
+        def _parse_int_csv(raw_val: Any, label: str, max_count: int = 12, max_val: int = 999999, allow_empty: bool = False) -> str:
+            s = str(raw_val if raw_val is not None else "").strip()
+            if not s:
+                if allow_empty:
+                    return ""
+                raise ValueError(f"{label} cannot be empty.")
+            parts = [tok.strip() for tok in s.split(",") if tok.strip() != ""]
+            if not parts or len(parts) > max_count:
+                raise ValueError(f"{label} must contain 1–{max_count} comma-separated integers.")
+            nums: List[str] = []
+            for tok in parts:
+                try:
+                    iv = int(tok)
+                except Exception as exc:
+                    raise ValueError(f"{label} must contain whole numbers separated by commas.") from exc
+                if not (0 <= iv <= max_val):
+                    raise ValueError(f"{label} values must be between 0 and {max_val}.")
+                nums.append(str(iv))
+            return ",".join(nums)
+
+        if script in {"main_auto_liquid_height", "main"}:
+            clean["plate_barcodes"] = _parse_int_csv(p.get("plate_barcodes", "1"), "Plate barcode(s)")
+            clean["plate_dilution"] = _parse_int_csv(
+                p.get("plate_dilution", "0"), "Dilution barcode(s)", allow_empty=False
+            )
+            try:
+                temp = float(p.get("reaction_temperature", 26))
+            except Exception as exc:
+                raise ValueError("Reaction temperature must be a number.") from exc
+            if not math.isfinite(temp) or not (-20.0 <= temp <= 150.0):
+                raise ValueError("Reaction temperature must be between -20 and 150 °C.")
+            clean["reaction_temperature"] = round(temp, 2)
+            clean["continue_previous"] = bool(p.get("continue_previous", False))
+            clean["rerun_completed"] = bool(p.get("rerun_completed", False))
+
+            if script == "main_auto_liquid_height":
+                src = str(p.get("initial_level_source", "volume")).strip()
+                if src not in {"volume", "liquid_surface_height"}:
+                    raise ValueError("initial_level_source must be 'volume' or 'liquid_surface_height'.")
+                clean["initial_level_source"] = src
+                clean["abort_on_volume_warning"] = bool(p.get("abort_on_volume_warning", False))
+            else:
+                clean["check_liquid_height"] = bool(p.get("check_liquid_height", False))
+                clean["enable_time_delay"] = bool(p.get("enable_time_delay", False))
+                raw_delays = p.get("substance_delays")
+                delays_clean: Dict[str, float] = {}
+                if isinstance(raw_delays, dict):
+                    if len(raw_delays) > 40:
+                        raise ValueError("Too many substance delay entries (max 40).")
+                    for k, v in raw_delays.items():
+                        ks = str(k).strip()[:64]
+                        if not ks:
+                            continue
+                        try:
+                            fv = float(v)
+                        except Exception as exc:
+                            raise ValueError(f"Delay for '{ks}' must be a number (minutes).") from exc
+                        if not math.isfinite(fv) or not (0.0 <= fv <= 1440.0):
+                            raise ValueError(f"Delay for '{ks}' must be between 0 and 1440 minutes.")
+                        delays_clean[ks] = round(fv, 2)
+                clean["substance_delays"] = delays_clean
+                pm = str(p.get("pipetting_method", "by_solvent")).strip()
+                if pm not in {"by_solvent", "by_vial"}:
+                    raise ValueError("pipetting_method must be 'by_solvent' or 'by_vial'.")
+                clean["pipetting_method"] = pm
+
+        elif script == "diluter":
+            try:
+                crude_v = int(round(float(p.get("crude_volume_ul", 500))))
+                src_pb = int(p.get("source_plate_barcode", 1))
+                dst_pb0 = int(p.get("dest_barcode_0", 2))
+                dst_pb1 = int(p.get("dest_barcode_1", 0))
+            except Exception as exc:
+                raise ValueError("Diluter crude volume and plate barcodes must be whole numbers.") from exc
+            if not (1 <= crude_v <= 5000):
+                raise ValueError("Crude volume must be between 1 and 5000 µL.")
+            if not (0 <= src_pb <= 999999 and 0 <= dst_pb0 <= 999999 and 0 <= dst_pb1 <= 999999):
+                raise ValueError("Plate barcodes must be between 0 and 999999.")
+            raw_vols = p.get("dilution_volumes", [0, 0, 0, 0, 0, 0])
+            if not isinstance(raw_vols, list) or len(raw_vols) != 6:
+                raise ValueError("dilution_volumes must be a list of 6 integer volumes (µL).")
+            vols_clean: List[int] = []
+            for idx_v, rv in enumerate(raw_vols):
+                try:
+                    iv = int(round(float(rv)))
+                except Exception as exc:
+                    raise ValueError(f"Dilution volume #{idx_v + 1} must be an integer.") from exc
+                if not (0 <= iv <= 5000):
+                    raise ValueError(f"Dilution volume #{idx_v + 1} must be between 0 and 5000 µL.")
+                vols_clean.append(iv)
+            raw_ev = p.get("event_ids") if isinstance(p.get("event_ids"), dict) else {}
+            ev_clean: Dict[str, int] = {}
+            for k in _EVENT_ID_KEYS:
+                default_v = 0 if "start" in k else 53
+                try:
+                    ev_val = int(raw_ev.get(k, default_v))
+                except Exception as exc:
+                    raise ValueError(f"Event ID '{k}' must be an integer.") from exc
+                if not (0 <= ev_val <= 500):
+                    raise ValueError(f"Event ID '{k}' must be between 0 and 500.")
+                ev_clean[k] = ev_val
+            raw_dil_rows = p.get("dilution_sheet_rows")
+            dil_rows_clean: List[Dict[str, Any]] = []
+            if raw_dil_rows is not None:
+                if not isinstance(raw_dil_rows, list) or not (1 <= len(raw_dil_rows) <= 4):
+                    raise ValueError("dilution_sheet_rows must contain 1–4 stock rows.")
+                allowed_dil_subs = {"reaction_crude", "diluting_solvent_0", "diluting_solvent_1"}
+                seen_dil_subs: set[str] = set()
+                for row_item in raw_dil_rows:
+                    if not isinstance(row_item, dict):
+                        raise ValueError("Each dilution sheet row must be an object.")
+                    sub_name = str(row_item.get("substance", "")).strip()
+                    if sub_name not in allowed_dil_subs:
+                        raise ValueError(
+                            f"Invalid dilution substance '{sub_name}'. Must be reaction_crude, diluting_solvent_0, or diluting_solvent_1."
+                        )
+                    if sub_name in seen_dil_subs:
+                        raise ValueError(f"Duplicate dilution sheet row for '{sub_name}'.")
+                    seen_dil_subs.add(sub_name)
+                    try:
+                        b_plate = int(row_item.get("breadboard_plate_id", 6))
+                        c_id = int(row_item.get("container_id", 0))
+                        dens = float(row_item.get("density", 1.0))
+                        vol_ul_row = float(row_item.get("volume", 80000))
+                        surf_h = int(round(float(row_item.get("liquid_surface_height", 1743))))
+                    except Exception as exc:
+                        raise ValueError(f"Invalid numeric values in dilution row '{sub_name}'.") from exc
+                    if not (0 <= b_plate <= max_plate):
+                        raise ValueError(f"breadboard_plate_id for '{sub_name}' must be between 0 and {max_plate}.")
+                    max_c_row = _max_slot_for_plate(b_plate, deck_layout)
+                    if not (0 <= c_id <= max_c_row):
+                        raise ValueError(
+                            f"container_id for '{sub_name}' on plate{b_plate} must be between 0 and {max_c_row}."
+                        )
+                    solv_row = validate_solvent(row_item.get("solvent", "ethanol"))
+                    if not math.isfinite(dens) or not (0.2 <= dens <= 5.0):
+                        raise ValueError(f"density for '{sub_name}' must be between 0.2 and 5.0 g/mL.")
+                    if not math.isfinite(vol_ul_row) or not (0.0 <= vol_ul_row <= 500000.0):
+                        raise ValueError(f"volume for '{sub_name}' must be between 0 and 500000 µL.")
+                    if not (500 <= surf_h <= 2200):
+                        raise ValueError(f"liquid_surface_height for '{sub_name}' must be between 500 and 2200.")
+                    pmode = str(row_item.get("pipetting_mode", "empty")).strip() or "empty"
+                    if pmode not in {"empty", "surface", "jet"}:
+                        raise ValueError(f"pipetting_mode for '{sub_name}' must be empty, surface, or jet.")
+                    dil_rows_clean.append(
+                        {
+                            "substance": sub_name,
+                            "breadboard_plate_id": b_plate,
+                            "container_id": c_id,
+                            "solvent": solv_row,
+                            "density": round(dens, 4),
+                            "volume": int(round(vol_ul_row)),
+                            "liquid_surface_height": surf_h,
+                            "pipetting_mode": pmode,
+                        }
+                    )
+                if "diluting_solvent_0" not in seen_dil_subs or "diluting_solvent_1" not in seen_dil_subs:
+                    raise ValueError(
+                        "stock_solutions_dilution requires both diluting_solvent_0 and diluting_solvent_1 rows."
+                    )
+
+            clean.update(
+                {
+                    "crude_volume_ul": crude_v,
+                    "source_plate_barcode": src_pb,
+                    "dest_barcode_0": dst_pb0,
+                    "dest_barcode_1": dst_pb1,
+                    "dilution_volumes": vols_clean,
+                    "event_ids": ev_clean,
+                    "check_liquid_height": bool(p.get("check_liquid_height", False)),
+                    "update_dilution_sheet": bool(p.get("update_dilution_sheet", bool(dil_rows_clean))),
+                    **({"dilution_sheet_rows": dil_rows_clean} if dil_rows_clean else {}),
+                }
+            )
+
+        elif script == "measure_spectrum":
+            if not bool(p.get("blanking_confirmed", False)):
+                raise ValueError(
+                    "Confirm that the NanoDrop 2000c software is open on the Robot PC screen and blanking is done before starting measure_spectrum.py."
+                )
+            try:
+                pb = int(p.get("plate_barcode", 1))
+                start_id = int(p.get("start_id", 0))
+                end_id = int(p.get("end_id", 53))
+            except Exception as exc:
+                raise ValueError("Plate barcode, start_id, and end_id must be whole numbers.") from exc
+            if not (0 <= pb <= 999999):
+                raise ValueError("Plate barcode must be between 0 and 999999.")
+            if not (0 <= start_id <= 383 and 0 <= end_id <= 383 and start_id <= end_id):
+                raise ValueError("Well IDs must satisfy 0 ≤ start_id ≤ end_id ≤ 383.")
+            only_csv = _parse_int_csv(
+                p.get("only_do_ids", ""), "Only-do well IDs", max_count=100, max_val=383, allow_empty=True
+            )
+            clean.update(
+                {
+                    "match_uuid": match_uuid,
+                    "plate_barcode": pb,
+                    "wash_pedestal": bool(p.get("wash_pedestal", True)),
+                    "blanking_confirmed": True,
+                    "start_id": start_id,
+                    "end_id": end_id,
+                    "only_do_ids": only_csv,
+                }
+            )
+
+    if cmd == "native_dilute_start":
+        try:
+            crude_ul = float(p.get("crude_volume_ul", 500.0))
+        except Exception as exc:
+            raise ValueError("crude_volume_ul must be a number.") from exc
+        if not math.isfinite(crude_ul) or not (10.0 <= crude_ul <= 2000.0):
+            raise ValueError("crude_volume_ul must be between 10 and 2000 µL.")
+
+        raw_wells = p.get("wells")
+        if raw_wells is None:
+            wells_clean = list(range(54))
+        elif isinstance(raw_wells, list):
+            wells_set = set()
+            for w in raw_wells:
+                try:
+                    wi = int(w)
+                except Exception as exc:
+                    raise ValueError("Well indices must be integers.") from exc
+                if not (0 <= wi <= 383):
+                    raise ValueError("Well indices must be between 0 and 383.")
+                wells_set.add(wi)
+            wells_clean = sorted(wells_set)
+        else:
+            raise ValueError("wells must be a list of integer well indices.")
+        if not wells_clean or len(wells_clean) > 384:
+            raise ValueError("Select between 1 and 384 wells to dilute.")
+
+        raw_stages = p.get("stages")
+        if not isinstance(raw_stages, list) or not (1 <= len(raw_stages) <= 4):
+            raise ValueError("Native dilution requires between 1 and 4 stages.")
+
+        stages_clean: List[Dict[str, Any]] = []
+        for s_idx, raw_s in enumerate(raw_stages):
+            if not isinstance(raw_s, dict):
+                raise ValueError(f"Stage {s_idx + 1} must be an object.")
+            label = str(raw_s.get("label", f"Stage {s_idx + 1}")).strip()[:60] or f"Stage {s_idx + 1}"
+            try:
+                src_plate = int(raw_s.get("src_plate", 0))
+                dst_plate = int(raw_s.get("dst_plate", 1))
+                aliquot_ul = float(raw_s.get("aliquot_ul", 50.0))
+                solvent_ul = float(raw_s.get("solvent_ul", 950.0))
+                pre_dilute_ul = float(raw_s.get("pre_dilute_source_ul", 0.0))
+                source_plate = int(raw_s.get("source_plate", 6))
+                source_pos = int(raw_s.get("source_pos", 0))
+                source_fill_ml = float(raw_s.get("source_fill_ml", 80.0))
+                mix_cycles = int(raw_s.get("mix_cycles", 3))
+            except Exception as exc:
+                raise ValueError(f"Stage {s_idx + 1} contains invalid numeric parameters.") from exc
+
+            if src_plate not in vial_plates or dst_plate not in vial_plates:
+                allowed_str = ", ".join(str(x) for x in sorted(vial_plates))
+                raise ValueError(f"Stage {s_idx + 1}: src_plate and dst_plate must be one of {allowed_str}.")
+            if src_plate == dst_plate:
+                raise ValueError(f"Stage {s_idx + 1}: Source and destination plates must be different.")
+
+            src_preset_id = str(raw_s.get("src_preset_id", "default_54")).strip() or "default_54"
+            dst_preset_id = str(raw_s.get("dst_preset_id", "default_54")).strip() or "default_54"
+            if not _PRESET_ID_RE.match(src_preset_id) or not _PRESET_ID_RE.match(dst_preset_id):
+                raise ValueError(f"Stage {s_idx + 1}: Invalid plate preset ID.")
+
+            for field_name, val in (
+                ("aliquot_ul", aliquot_ul),
+                ("solvent_ul", solvent_ul),
+                ("pre_dilute_source_ul", pre_dilute_ul),
+                ("source_fill_ml", source_fill_ml),
+            ):
+                if not math.isfinite(val):
+                    raise ValueError(f"Stage {s_idx + 1}: {field_name} must be finite.")
+
+            if not (1.0 <= aliquot_ul <= 1900.0):
+                raise ValueError(f"Stage {s_idx + 1}: aliquot_ul must be between 1 and 1900 µL.")
+            if not (0.0 <= solvent_ul <= 1950.0):
+                raise ValueError(f"Stage {s_idx + 1}: solvent_ul must be between 0 and 1950 µL.")
+            if not (0.0 <= pre_dilute_ul <= 1900.0):
+                raise ValueError(f"Stage {s_idx + 1}: pre_dilute_source_ul must be between 0 and 1900 µL.")
+            if aliquot_ul + solvent_ul > 2000.0:
+                raise ValueError(
+                    f"Stage {s_idx + 1}: Destination vial total ({aliquot_ul + solvent_ul:.0f} µL) exceeds 2000 µL vial capacity."
+                )
+
+            solvent = validate_solvent(raw_s.get("solvent", "ethanol"))
+            raw_sample_solv = str(raw_s.get("sample_solvent", "") or "").strip()
+            sample_solvent = validate_solvent(raw_sample_solv) if raw_sample_solv else solvent
+
+            source_kind = str(raw_s.get("source_kind", "jar")).strip().lower()
+            if source_kind not in {"jar", "bottle"}:
+                raise ValueError(f"Stage {s_idx + 1}: source_kind must be 'jar' or 'bottle'.")
+            source_plate_info = _deck_plate_info(source_plate, deck_layout)
+            if source_kind == "jar":
+                if source_plate_info is not None:
+                    if source_plate_info.get("kind") != "jar" or not (0 <= source_pos <= int(source_plate_info.get("maxSlot", 1))):
+                        raise ValueError(
+                            f"Stage {s_idx + 1}: 100 mL jar must be on a jar plate within its valid slots (plate{source_plate} is {source_plate_info.get('label')})."
+                        )
+                elif source_plate not in {6, 7} or not (0 <= source_pos <= 1):
+                    raise ValueError(f"Stage {s_idx + 1}: 100 mL jar must be on plate6/plate7 pos 0–1.")
+                if not (5.0 <= source_fill_ml <= 105.0):
+                    raise ValueError(f"Stage {s_idx + 1}: Jar fill volume must be between 5 and 105 mL.")
+            else:
+                if source_plate_info is not None:
+                    if source_plate_info.get("kind") != "bottle" or not (0 <= source_pos <= int(source_plate_info.get("maxSlot", 7))):
+                        raise ValueError(
+                            f"Stage {s_idx + 1}: 20 mL bottle must be on a bottle plate within its valid slots (plate{source_plate} is {source_plate_info.get('label')})."
+                        )
+                elif source_plate not in {3, 4, 5} or not (0 <= source_pos <= 7):
+                    raise ValueError(f"Stage {s_idx + 1}: 20 mL bottle must be on plate3–5 pos 0–7.")
+                if not (1.0 <= source_fill_ml <= 22.0):
+                    raise ValueError(f"Stage {s_idx + 1}: Bottle fill volume must be between 1 and 22 mL.")
+
+            dispense_order = str(raw_s.get("dispense_order", "solvent_first")).strip().lower()
+            if dispense_order not in {"solvent_first", "sample_first"}:
+                raise ValueError(f"Stage {s_idx + 1}: dispense_order must be 'solvent_first' or 'sample_first'.")
+            if not (0 <= mix_cycles <= 8):
+                raise ValueError(f"Stage {s_idx + 1}: mix_cycles must be between 0 and 8.")
+
+            stages_clean.append(
+                {
+                    "label": label,
+                    "src_plate": src_plate,
+                    "dst_plate": dst_plate,
+                    "src_preset_id": src_preset_id,
+                    "dst_preset_id": dst_preset_id,
+                    "aliquot_ul": round(aliquot_ul, 2),
+                    "solvent_ul": round(solvent_ul, 2),
+                    "pre_dilute_source_ul": round(pre_dilute_ul, 2),
+                    "solvent": solvent,
+                    "sample_solvent": sample_solvent,
+                    "source_kind": source_kind,
+                    "source_plate": source_plate,
+                    "source_pos": source_pos,
+                    "source_fill_ml": round(source_fill_ml, 2),
+                    "dispense_order": dispense_order,
+                    "prewet": bool(raw_s.get("prewet", True)),
+                    "mix_after": bool(raw_s.get("mix_after", True)),
+                    "mix_cycles": mix_cycles,
+                    "fresh_tip_per_vial": bool(raw_s.get("fresh_tip_per_vial", True)),
+                }
+            )
+
+        raw_resume = p.get("resume_from")
+        resume_clean: Optional[Dict[str, Any]] = None
+        if isinstance(raw_resume, dict):
+            try:
+                r_stage = int(raw_resume.get("stage_index", 0))
+                r_offset = int(raw_resume.get("well_offset", 0))
+            except Exception as exc:
+                raise ValueError("Invalid resume_from indices.") from exc
+            r_phase = str(raw_resume.get("phase", "solvent")).strip().lower()
+            if not (0 <= r_stage < len(stages_clean)):
+                raise ValueError("resume_from.stage_index is out of range.")
+            if r_phase not in {"pre_dilute", "solvent", "transfer"}:
+                raise ValueError("resume_from.phase must be pre_dilute, solvent, or transfer.")
+            if not (0 <= r_offset < len(wells_clean)):
+                raise ValueError("resume_from.well_offset is out of range.")
+            resume_clean = {"stage_index": r_stage, "phase": r_phase, "well_offset": r_offset}
+
+        log_excel_path = str(p.get("log_excel_path", "") or "").strip().strip('"').strip("'")
+        if log_excel_path:
+            if len(log_excel_path) > 400 or "\x00" in log_excel_path:
+                raise ValueError("Invalid Excel log path.")
+            if any(part == ".." for part in log_excel_path.replace("\\", "/").split("/")) or not log_excel_path.lower().endswith(".xlsx"):
+                raise ValueError("Excel log path must point to a safe .xlsx file.")
+            if is_protected_system_path(log_excel_path):
+                raise ValueError("Cannot write dilution logs inside system folders or UNC paths.")
+
+        clean.update(
+            {
+                "crude_volume_ul": round(crude_ul, 2),
+                "wells": wells_clean,
+                "stages": stages_clean,
+                "drop_tip_at_end": bool(p.get("drop_tip_at_end", True)),
+                **({"resume_from": resume_clean} if resume_clean else {}),
+                **({"log_excel_path": log_excel_path} if log_excel_path else {}),
+            }
+        )
 
     return clean
 

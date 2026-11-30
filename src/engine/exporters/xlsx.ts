@@ -253,17 +253,73 @@ export function workbookSheets(run: RunResult, data?: any): Array<{ name: string
     ['tri_setup_json', triData ? JSON.stringify(triData) : ''],
   ];
 
+  const dilCfg = data?.diluter || data?.state?.diluter || null;
+  const dilSolvent0 = String(dilCfg?.solvent0 || run.reactionSolvent || 'ethanol');
+  const dilSolvent1 = String(dilCfg?.solvent1 || dilSolvent0);
+  const dilJar0Plate = Number(dilCfg?.solvent0JarPlate ?? 6);
+  const dilJar0Pos = Number(dilCfg?.solvent0JarPos ?? 0);
+  const dilJar1Plate = Number(dilCfg?.solvent1JarPlate ?? 6);
+  const dilJar1Pos = Number(dilCfg?.solvent1JarPos ?? (dilJar0Plate === 6 && dilJar0Pos === 0 ? 1 : 0));
+  const dilJar0Ul = Math.round(Number(data?.diluterJar0Ml ?? dilCfg?.jar0FillMl ?? 80) * 1000);
+  const dilJar1Ul = Math.round(Number(data?.diluterJar1Ml ?? dilCfg?.jar1FillMl ?? 80) * 1000);
+  const dilCrudeUl = Math.round(Number(dilCfg?.crudeVolumeUl ?? run.vialVolume ?? 500));
+  const rxnSolvent = run.reactionSolvent || 'ethanol';
+
+  const dilutionStockRows = [
+    [
+      'substance',
+      'breadboard_plate_id',
+      'container_id',
+      'solvent',
+      'density',
+      'volume',
+      'liquid_surface_height',
+      'pipetting_mode',
+    ],
+    [
+      'reaction_crude',
+      0,
+      0,
+      rxnSolvent,
+      SOLVENT_DENSITIES[rxnSolvent] || 1,
+      dilCrudeUl,
+      surfaceHeight('vial', dilCrudeUl),
+      'empty',
+    ],
+    [
+      'diluting_solvent_0',
+      dilJar0Plate,
+      dilJar0Pos,
+      dilSolvent0,
+      SOLVENT_DENSITIES[dilSolvent0] || 1,
+      dilJar0Ul,
+      surfaceHeight('jar', dilJar0Ul),
+      'empty',
+    ],
+    [
+      'diluting_solvent_1',
+      dilJar1Plate,
+      dilJar1Pos,
+      dilSolvent1,
+      SOLVENT_DENSITIES[dilSolvent1] || 1,
+      dilJar1Ul,
+      surfaceHeight('jar', dilJar1Ul),
+      'empty',
+    ],
+  ];
+
   const names = [
     'reactions_with_run_info',
     'stock_solutions',
     'stock_solution_concentration',
+    'stock_solutions_dilution',
     'description',
     'version',
     'robowski_meta',
   ];
   return names.map((n, i) => ({
     name: n,
-    rows: [reactionRows, stockRows, concRows, descRows, verRows, metaRows][i],
+    rows: [reactionRows, stockRows, concRows, dilutionStockRows, descRows, verRows, metaRows][i],
   }));
 }
 

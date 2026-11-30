@@ -59,8 +59,8 @@ export const ROBOT_PROFILES: Record<RobotProfileId, RobotProfile> = {
   roboski2: {
     id: 'roboski2',
     pipetterName: 'Robowski#2',
-    label: 'Robowski#2 (Left hood)',
-    hood: 'left',
+    label: 'Robowski#2 (Right hood)',
+    hood: 'right',
     arduinoPort: 'COM5',
     balancePort: 'COM4',
     trashXy: [-380, -160],
@@ -74,8 +74,8 @@ export const ROBOT_PROFILES: Record<RobotProfileId, RobotProfile> = {
   roboski1: {
     id: 'roboski1',
     pipetterName: 'Roboski#1',
-    label: 'Roboski#1 (Right hood)',
-    hood: 'right',
+    label: 'Roboski#1 (Left hood)',
+    hood: 'left',
     arduinoPort: 'COM5',
     balancePort: 'COM6',
     trashXy: [-400, -160],
@@ -84,12 +84,12 @@ export const ROBOT_PROFILES: Record<RobotProfileId, RobotProfile> = {
     tipPickZ: 1500,
     tipDepositZ: 1600,
     corruptedLiquidClasses: [0],
-    notes: 'Legacy pipetter (config/roboski1). Liquid class 0 (water/DMSO 50 µL empty) is corrupted on Zeus and must map to class 21.',
+    notes: 'Left-hood pipetter (config/roboski1). Plates 0–2 hold 54-vial racks, plate 3 is removed, plate 4 holds 2 jars, plates 5–6 hold 20/40 mL bottles. Liquid class 0 (water/DMSO 50 µL empty) is corrupted on Zeus and must map to class 21.',
   },
 };
 
 export function robotProfileForHood(hood: 'left' | 'right'): RobotProfile {
-  return hood === 'right' ? ROBOT_PROFILES.roboski1 : ROBOT_PROFILES.roboski2;
+  return hood === 'left' ? ROBOT_PROFILES.roboski1 : ROBOT_PROFILES.roboski2;
 }
 
 export const SUPPORTED_SOLVENTS = [
@@ -224,9 +224,9 @@ export function seededShuffle<T>(arr: T[], seed: number): T[] {
  * - plate6, plate7: 2-slot jar_100ml (1x2)
  */
 export function defaultPlates(hood: 'left' | 'right'): DeckConfig {
-  return hood === 'left'
+  return hood === 'right'
     ? { solventPlate: 6, solventKind: 'jar', solventPos: 0, stockPlates: [3, 4, 5] }
-    : { solventPlate: 3, solventKind: 'bottle', solventPos: 0, stockPlates: [3, 4, 5] };
+    : { solventPlate: 4, solventKind: 'jar', solventPos: 0, stockPlates: [5, 6] };
 }
 
 export function benchNum(x: any, d = 4): string | number {

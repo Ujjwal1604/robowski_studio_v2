@@ -95,8 +95,8 @@ export const Header: React.FC = () => {
               className={state.hood === h ? 'on' : ''}
               title={
                 h === 'left'
-                  ? 'Robowski#2 (Left hood · 100 mL jar on plate6, bottles on plate3–5)'
-                  : 'Roboski#1 (Right hood · 20/40 mL bottles on plate3–5)'
+                  ? 'Roboski#1 (Left hood · plate0–2 vials, plate3 removed, plate4 jars, plate5–6 bottles)'
+                  : 'Robowski#2 (Right hood · plate0–2 vials, plate3–5 bottles, plate6–7 jars)'
               }
             >
               <span
@@ -105,7 +105,7 @@ export const Header: React.FC = () => {
                   background: state.hood === h ? '#1F9D6B' : '#AEB5AC',
                 }}
               />
-              {h === 'left' ? 'Robowski#2 (Left)' : 'Roboski#1 (Right)'}
+              {h === 'left' ? 'Roboski#1 (Left)' : 'Robowski#2 (Right)'}
             </button>
           ))}
         </div>

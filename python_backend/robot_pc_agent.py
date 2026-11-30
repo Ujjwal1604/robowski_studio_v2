@@ -20,13 +20,16 @@ How it finds your active Excel run:
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import hmac
 import json
 import math
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -53,8 +56,13 @@ from robot_safety import (  # noqa: E402
     PinRateLimiter,
     apply_custom_xy_to_container as _apply_custom_xy_to_container,
     compute_preset_well_xy as _compute_preset_well_xy,
+    default_deck_layout_for_robot as _default_deck_layout_for_robot,
     format_well_name as _format_well_name,
+    introspect_deck_layout as _introspect_deck_layout,
+    is_protected_system_path as _is_protected_system_path,
     normalize_plate_preset as _normalize_plate_preset,
+    read_config_text_file as _read_config_text_file_shared,
+    read_config_text_file_with_source as _read_config_text_file_with_source,
     resolve_and_validate_tip_and_volume,
     validate_robot_command_params,
     validate_solvent,
@@ -62,25 +70,38 @@ from robot_safety import (  # noqa: E402
 )
 
 
+def _config_search_dirs() -> List[Path]:
+    return [SCRIPT_DIR, Path.cwd(), SCRIPT_DIR.parent]
+
+
 def _read_optional_text_file(filename: str) -> str:
-    p = SCRIPT_DIR / filename
-    if not p.exists() or not p.is_file():
-        return ""
-    try:
-        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-            clean = line.strip()
-            if clean and not clean.startswith("#"):
-                return clean
-    except OSError:
-        return ""
-    return ""
+    return _read_config_text_file_shared(filename, _config_search_dirs())
 
 
-DEFAULT_BACKEND_URL = (
+def _normalize_server_url(raw: str) -> str:
+    url = (raw or "").strip().strip('"').strip("'").strip().rstrip("/")
+    if not url:
+        return ""
+    if "://" not in url:
+        low = url.lower()
+        is_local = (
+            low.startswith("localhost")
+            or low.startswith("127.")
+            or low.startswith("10.")
+            or low.startswith("192.168.")
+            or re.match(r"^172\.(1[6-9]|2\d|3[0-1])\.", low) is not None
+        )
+        url = f"{'http' if is_local else 'https'}://{url}"
+    return url.rstrip("/")
+
+
+DEFAULT_BACKEND_URL = _normalize_server_url(
     os.environ.get("ROBOWSKI_BACKEND_URL", "").strip()
     or _read_optional_text_file("server_url.txt")
-).strip().rstrip("/")
+)
 
+_VIAL_BOTTOM_Z = 2190.0
+_VIAL_AREA_MM2 = (11.0 ** 2) * 3.14 / 4.0  # 95.033 mm^2 (breadboard.py)
 _BOTTLE_BOTTOM_Z = 2180.0
 _BOTTLE_AREA_MM2 = (24.6 ** 2) * 3.14 / 4.0  # 475.0506 mm^2 (breadboard.py)
 _JAR_BOTTOM_Z = 2120.0
@@ -111,8 +132,8 @@ def _read_optional_folder_list(filename: str) -> List[Path]:
         return []
     folders: List[Path] = []
     try:
-        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-            clean = line.strip().strip('"').strip("'")
+        for line in p.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            clean = line.strip().strip('"').strip("'").strip()
             if not clean or clean.startswith("#"):
                 continue
             cand = Path(clean).expanduser()
@@ -124,35 +145,79 @@ def _read_optional_folder_list(filename: str) -> List[Path]:
 
 
 class _SimContainer:
-    def __init__(self, x: float, y: float, bottom_z: int = 2180) -> None:
+    def __init__(
+        self,
+        x: float,
+        y: float,
+        bottom_z: int = 2180,
+        name: str = "bottle_20ml",
+        area: float = 475.1,
+        volume_max: float = 40000.0,
+    ) -> None:
+        self.name = name
         self.xy = [round(x, 3), round(y, 3)]
         self.x = self.xy[0]
         self.y = self.xy[1]
         self.liquid_surface_height = 1900
         self.bottom_z = bottom_z
+        self.bottomPosition = bottom_z
+        self.area = area
+        self.volume_max = volume_max
         self.containerGeometryTableIndex = 1
 
 
 class _SimPlate:
-    def __init__(self, count: int, origin_x: float, origin_y: float, cols: int, pitch: float, bottom_z: int) -> None:
+    def __init__(
+        self,
+        count: int,
+        origin_x: float,
+        origin_y: float,
+        cols: int,
+        pitch: float,
+        bottom_z: int,
+        name: str = "vial_2ml",
+        area: float = 75.0,
+        volume_max: float = 2000.0,
+    ) -> None:
         self.containers = [
-            _SimContainer(origin_x + (i % cols) * pitch, origin_y - (i // cols) * pitch, bottom_z=bottom_z)
+            _SimContainer(
+                origin_x + (i % cols) * pitch,
+                origin_y - (i // cols) * pitch,
+                bottom_z=bottom_z,
+                name=name,
+                area=area,
+                volume_max=volume_max,
+            )
             for i in range(count)
         ]
 
 
 class _SimBreadboard:
-    def __init__(self) -> None:
-        self.plate_list = [
-            _SimPlate(54, -264.0, -325.0, 9, 12.2, 2190),
-            _SimPlate(54, -129.0, -325.0, 9, 12.2, 2190),
-            _SimPlate(54, -264.0, -225.0, 9, 12.2, 2190),
-            _SimPlate(8, -124.0, -240.0, 4, 29.0, 2180),
-            _SimPlate(8, -259.0, -140.0, 4, 29.0, 2180),
-            _SimPlate(8, -124.0, -140.0, 4, 29.0, 2180),
-            _SimPlate(2, -240.0, -61.0, 2, 48.0, 2120),
-            _SimPlate(2, -105.0, -61.0, 2, 48.0, 2120),
-        ]
+    def __init__(self, robot_name: str = "Robowski#2") -> None:
+        rn = (robot_name or "").strip().lower()
+        is_robo1 = ("#1" in rn) or ("roboski1" in rn) or ("robowski1" in rn)
+        if is_robo1:
+            self.plate_list = [
+                _SimPlate(54, -104.0, -235.5, 9, 12.2, 2190, "vial_2ml", 75.0, 2000.0),
+                _SimPlate(54, -255.5, -235.0, 9, 12.2, 2190, "vial_2ml", 75.0, 2000.0),
+                _SimPlate(54, -404.5, -234.5, 9, 12.2, 2190, "vial_2ml", 75.0, 2000.0),
+                _SimPlate(0, -400.0, -232.0, 1, 1.0, 2190, "removed", 0.0, 0.0),
+                _SimPlate(2, -92.0, -151.0, 2, 48.0, 2120, "jar_100ml", 2122.0, 100000.0),
+                _SimPlate(8, -246.0, -153.0, 4, 29.0, 2180, "bottle_20ml", 475.1, 40000.0),
+                _SimPlate(8, -385.0, -165.0, 4, 29.0, 2180, "bottle_20ml", 475.1, 40000.0),
+                _SimPlate(2, -276.0, -156.0, 2, 48.0, 2120, "jar_100ml", 2122.0, 100000.0),
+            ]
+        else:
+            self.plate_list = [
+                _SimPlate(54, -264.0, -325.0, 9, 12.2, 2190, "vial_2ml", 75.0, 2000.0),
+                _SimPlate(54, -129.0, -325.0, 9, 12.2, 2190, "vial_2ml", 75.0, 2000.0),
+                _SimPlate(54, -264.0, -225.0, 9, 12.2, 2190, "vial_2ml", 75.0, 2000.0),
+                _SimPlate(8, -124.0, -240.0, 4, 29.0, 2180, "bottle_20ml", 475.1, 40000.0),
+                _SimPlate(8, -259.0, -140.0, 4, 29.0, 2180, "bottle_20ml", 475.1, 40000.0),
+                _SimPlate(8, -124.0, -140.0, 4, 29.0, 2180, "bottle_20ml", 475.1, 40000.0),
+                _SimPlate(2, -240.0, -61.0, 2, 48.0, 2120, "jar_100ml", 2122.0, 100000.0),
+                _SimPlate(2, -105.0, -61.0, 2, 48.0, 2120, "jar_100ml", 2122.0, 100000.0),
+            ]
         self.trash = _SimContainer(-380.0, -160.0)
         self.balance_location = _SimContainer(-335.0, -359.0)
         self.nanodrop_pedestal = _SimContainer(-335.0, -314.0)
@@ -316,8 +381,13 @@ class RobotPcAgent:
         relay_token: str = "",
         control_pin: str = "",
         simulate: bool = False,
+        read_only: bool = False,
     ) -> None:
-        self.server_url = (server_url or "").strip().rstrip("/")
+        self.server_url = _normalize_server_url(
+            (server_url or "").strip()
+            or os.environ.get("ROBOWSKI_BACKEND_URL", "").strip()
+            or _read_optional_text_file("server_url.txt")
+        )
         self.interval_sec = max(2.0, float(interval_sec))
         self.simulate = bool(
             simulate or os.environ.get("ROBOWSKI_SIMULATE", "0").strip().lower() in {"1", "true", "yes"}
@@ -334,14 +404,22 @@ class RobotPcAgent:
         )
         # Never allow unauthenticated live hardware control: requires either a relay_token
         # (for signed commands verified by the personal PC's PIN) or a local control_pin.
+        # Once relay_token or control_pin is configured, unlock hardware control automatically
+        # unless --read-only is explicitly requested.
         has_auth = bool(self.control_pin or self.relay_token)
-        self.enable_hardware = bool((enable_hardware or self.control_pin or self.simulate) and has_auth)
+        self.enable_hardware = bool(
+            not read_only
+            and has_auth
+            and (enable_hardware or self.relay_token or self.control_pin or self.simulate)
+        )
         self.repo_path = (
             repo_path.strip()
             or os.environ.get("ROBOWSKI_MAIN_FOLDER", "").strip()
             or os.environ.get("ROBOWSKI_REPO_PATH", "").strip()
             or _read_optional_text_file("robowski_folder.txt")
             or _read_optional_text_file("robowski_repo.txt")
+            or _read_optional_text_file("main_folder.txt")
+            or _read_optional_text_file("main_location.txt")
         ).strip('"').strip("'")
         self._zeus_dir_checked = False
         self._cached_zeus_dir: Optional[Path] = None
@@ -357,8 +435,15 @@ class RobotPcAgent:
         self._emergency_stop_flag = threading.Event()
         self._plate_transfer_stop = threading.Event()
         self._plate_transfer_thread: Optional[threading.Thread] = None
+        self._native_dilution_stop = threading.Event()
+        self._native_dilution_pause = threading.Event()
+        self._native_dilution_thread: Optional[threading.Thread] = None
+        self._script_lock = threading.Lock()
+        self._script_proc: Optional[subprocess.Popen[str]] = None
+        self._script_thread: Optional[threading.Thread] = None
         self._cmd_thread: Optional[threading.Thread] = None
         self._active_cmd_id: Optional[str] = None
+        self._cached_deck_layout: Optional[List[Dict[str, Any]]] = None
         self.hw: Dict[str, Any] = {
             "zm": None,
             "gt": None,
@@ -380,7 +465,20 @@ class RobotPcAgent:
             "lastActivityMono": 0.0,
             "lastError": None,
             "plateTransfer": None,
+            "nativeDilution": None,
+            "scriptRun": None,
         }
+
+    def _get_deck_layout(self) -> List[Dict[str, Any]]:
+        brb = self.hw.get("brb")
+        if brb is not None:
+            live = _introspect_deck_layout(brb)
+            if live:
+                self._cached_deck_layout = live
+                return live
+        if self._cached_deck_layout:
+            return self._cached_deck_layout
+        return _default_deck_layout_for_robot(self.robot_name)
 
     def _presets_file(self) -> Path:
         return SCRIPT_DIR / "custom_plates.json"
@@ -417,8 +515,15 @@ class RobotPcAgent:
     def _resolve_plate_container(
         self, brb: Any, plate_id: int, slot_id: int, preset_id: str = ""
     ) -> Tuple[Any, str, int, int, str]:
+        plate_list = getattr(brb, "plate_list", None) or []
+        if not (0 <= plate_id < len(plate_list)):
+            raise RuntimeError(f"plate{plate_id} does not exist on this breadboard (0–{max(0, len(plate_list) - 1)}).")
+        containers = getattr(plate_list[plate_id], "containers", None) or []
+        if not containers:
+            raise RuntimeError(f"plate{plate_id} has no containers defined in breadboard.py.")
+
         pid = (preset_id or "").strip()
-        if plate_id <= 2 and pid and pid != "default_54":
+        if pid and pid != "default_54":
             preset = self._get_preset_by_id(pid)
             if preset is None:
                 raise RuntimeError(f"Plate preset '{pid}' was not found on the Robot PC.")
@@ -429,17 +534,20 @@ class RobotPcAgent:
             rows = int(preset["rows"])
             cols = int(preset["cols"])
             xy = _compute_preset_well_xy(preset, slot_id)
-            c = copy.deepcopy(brb.plate_list[plate_id].containers[0])
+            c = copy.deepcopy(containers[0])
             _apply_custom_xy_to_container(c, xy)
             return (c, f"{_format_well_name(slot_id, cols)} (#{slot_id})", rows, cols, str(preset["name"]))
 
-        max_c = 53 if plate_id <= 2 else (7 if plate_id <= 5 else 1)
+        slot_count = len(containers)
+        max_c = slot_count - 1
         if not (0 <= slot_id <= max_c):
             raise RuntimeError(f"Slot {slot_id} is out of range for plate{plate_id} (0–{max_c}).")
-        c = copy.deepcopy(brb.plate_list[plate_id].containers[slot_id])
-        if plate_id <= 2:
+        c = copy.deepcopy(containers[slot_id])
+        if slot_count == 54:
             return (c, f"{_format_well_name(slot_id, 9)} (#{slot_id})", 6, 9, "54-vial (6×9)")
-        return (c, f"pos {slot_id}", 1, max_c + 1, f"plate{plate_id}")
+        if slot_count == 96:
+            return (c, f"{_format_well_name(slot_id, 12)} (#{slot_id})", 8, 12, "96-well (8×12)")
+        return (c, f"pos {slot_id}", 1, slot_count, f"plate{plate_id}")
 
     def _read_gantry_xy(self, gt: Any) -> Optional[List[float]]:
         if gt is not None:
@@ -922,6 +1030,10 @@ class RobotPcAgent:
             idle_rem = max(0, int(round(self.idle_release_sec - elapsed)))
         pt_job = self.hw.get("plateTransfer")
         pt_snap = copy.deepcopy(pt_job) if isinstance(pt_job, dict) else None
+        nd_job = self.hw.get("nativeDilution")
+        nd_snap = copy.deepcopy(nd_job) if isinstance(nd_job, dict) else None
+        sr_job = self.hw.get("scriptRun")
+        sr_snap = copy.deepcopy(sr_job) if isinstance(sr_job, dict) else None
         return {
             "controlEnabled": self.enable_hardware,
             "simulated": self.simulate,
@@ -943,7 +1055,12 @@ class RobotPcAgent:
             "idleReleaseSeconds": self.idle_release_sec,
             "idleSecondsRemaining": idle_rem,
             "plateTransfer": pt_snap,
+            "nativeDilution": nd_snap,
+            "scriptRun": sr_snap,
+            "defaultSaveFolder": str(self._default_save_dir()),
             "platePresets": self._load_plate_presets(),
+            "deckLayout": self._get_deck_layout(),
+            "deckLayoutLive": self.hw.get("brb") is not None,
         }
 
     def collect_status(self) -> Dict[str, Any]:
@@ -981,10 +1098,16 @@ class RobotPcAgent:
         headline = f"{self.robot_name} is idle and ready"
         detail = "No active pipetting job detected right now."
 
+        sr_job = self.hw.get("scriptRun")
+        sr_active = isinstance(sr_job, dict) and bool(sr_job.get("active"))
         if data_dir is None and log_file is None and not self.enable_hardware:
             state = "not_configured"
             headline = "ROBOCHEM_DATA_PATH was not found on this PC"
             detail = "Check that ROBOCHEM_DATA_PATH is set in Windows on the robot PC."
+        elif sr_active and isinstance(sr_job, dict):
+            state = "running"
+            headline = f"{self.robot_name} is running {sr_job.get('scriptFile', 'script')}"
+            detail = str(sr_job.get("message") or "Robowski script is executing on the Robot PC.")
         elif self.hw["busy"]:
             state = "running"
             headline = f"{self.robot_name} is moving ({self.hw['lastCommand'] or 'command'})"
@@ -1051,73 +1174,35 @@ class RobotPcAgent:
     @staticmethod
     def _is_zeus_dir(folder: Path) -> bool:
         try:
-            return folder.is_dir() and (folder / "pipetter.py").is_file() and (folder / "zeus.py").is_file()
+            if not folder.is_dir():
+                return False
+            has_pipetter = (folder / "pipetter.py").is_file()
+            has_zeus = (folder / "zeus.py").is_file()
+            has_breadboard = (folder / "breadboard.py").is_file()
+            return has_pipetter and (has_zeus or has_breadboard)
         except OSError:
             return False
 
+    def _effective_repo_path(self) -> str:
+        return (
+            self.repo_path
+            or os.environ.get("ROBOWSKI_MAIN_FOLDER", "").strip()
+            or os.environ.get("ROBOWSKI_REPO_PATH", "").strip()
+            or _read_optional_text_file("robowski_folder.txt")
+            or _read_optional_text_file("robowski_repo.txt")
+            or _read_optional_text_file("main_folder.txt")
+            or _read_optional_text_file("main_location.txt")
+        ).strip().strip('"').strip("'").strip()
+
     def _find_zeus_dir(self) -> Optional[Path]:
-        if self._zeus_dir_checked:
+        if self._cached_zeus_dir is not None and self._is_zeus_dir(self._cached_zeus_dir):
             return self._cached_zeus_dir
-        self._zeus_dir_checked = True
 
-        candidates: List[Path] = []
-        if self.repo_path:
-            p = Path(self.repo_path).expanduser()
-            # Handle pasting the full path to main.py / pipetter.py OR its folder
-            if p.suffix.lower() == ".py":
-                p = p.parent
-            candidates.extend([p, p / "zeus-pipetter", p.parent / "zeus-pipetter"])
-
-        # Check next to this script or its parent
-        candidates.extend(
-            [
-                SCRIPT_DIR / "zeus-pipetter",
-                SCRIPT_DIR.parent / "zeus-pipetter",
-                SCRIPT_DIR,
-            ]
-        )
-
-        # Check near ROBOCHEM_DATA_PATH if set
-        data_dir = self._data_dir()
-        if data_dir is not None:
-            candidates.extend(
-                [
-                    data_dir / "zeus-pipetter",
-                    data_dir.parent / "zeus-pipetter",
-                    data_dir.parent / "robowski" / "zeus-pipetter",
-                ]
-            )
-
-        for c in candidates:
-            if self._is_zeus_dir(c):
-                self._cached_zeus_dir = c.resolve()
-                return self._cached_zeus_dir
-
-        # Fast shallow auto-search in common user folders so the helper can live anywhere
         skip_names = {
             ".git", ".hg", ".svn", "__pycache__", "node_modules", ".venv", "venv",
             "appdata", "windows", "program files", "program files (x86)", "programdata",
             "$recycle.bin", "system volume information", "anaconda3", "miniconda3", "conda",
         }
-        home = Path.home()
-        search_roots: List[Path] = [
-            home / "Desktop",
-            home / "Documents",
-            home / "PycharmProjects",
-            home / "Projects",
-            home / "GitHub",
-            home / "source" / "repos",
-            home / "Downloads",
-            home / "OneDrive" / "Desktop",
-            home / "OneDrive" / "Documents",
-            home,
-        ]
-        if os.name == "nt":
-            for drive in ("C:/", "D:/", "E:/"):
-                dp = Path(drive)
-                if dp.exists():
-                    search_roots.append(dp)
-
         visited: set[str] = set()
 
         def _scan(root: Path, depth: int) -> Optional[Path]:
@@ -1155,6 +1240,73 @@ class RobotPcAgent:
                     return found
             return None
 
+        candidates: List[Path] = []
+        configured_repo = self._effective_repo_path()
+        if configured_repo:
+            p = Path(configured_repo).expanduser()
+            # Handle pasting the full path to main.py / pipetter.py OR its folder
+            if p.suffix.lower() == ".py" or (p.exists() and p.is_file()):
+                p = p.parent
+            candidates.extend([p, p / "zeus-pipetter", p / "robowski" / "zeus-pipetter", p.parent / "zeus-pipetter"])
+            for c in candidates:
+                if self._is_zeus_dir(c):
+                    self._cached_zeus_dir = c.resolve()
+                    return self._cached_zeus_dir
+            # Deep scan inside the user-specified folder (up to 4 levels) and its parent (2 levels)
+            if p.exists() and p.is_dir():
+                found_in_repo = _scan(p, 4)
+                if found_in_repo is not None:
+                    self._cached_zeus_dir = found_in_repo
+                    return self._cached_zeus_dir
+                if p.parent != p and p.parent.exists():
+                    found_in_parent = _scan(p.parent, 2)
+                    if found_in_parent is not None:
+                        self._cached_zeus_dir = found_in_parent
+                        return self._cached_zeus_dir
+
+        # Check next to this script or its parent
+        local_candidates: List[Path] = [
+            SCRIPT_DIR / "zeus-pipetter",
+            SCRIPT_DIR.parent / "zeus-pipetter",
+            SCRIPT_DIR,
+        ]
+
+        # Check near ROBOCHEM_DATA_PATH if set
+        data_dir = self._data_dir()
+        if data_dir is not None:
+            local_candidates.extend(
+                [
+                    data_dir / "zeus-pipetter",
+                    data_dir.parent / "zeus-pipetter",
+                    data_dir.parent / "robowski" / "zeus-pipetter",
+                ]
+            )
+
+        for c in local_candidates:
+            if self._is_zeus_dir(c):
+                self._cached_zeus_dir = c.resolve()
+                return self._cached_zeus_dir
+
+        # Fast shallow auto-search in common user folders so the helper can live anywhere
+        home = Path.home()
+        search_roots: List[Path] = [
+            home / "Desktop",
+            home / "Documents",
+            home / "PycharmProjects",
+            home / "Projects",
+            home / "GitHub",
+            home / "source" / "repos",
+            home / "Downloads",
+            home / "OneDrive" / "Desktop",
+            home / "OneDrive" / "Documents",
+            home,
+        ]
+        if os.name == "nt":
+            for drive in ("C:/", "D:/", "E:/"):
+                dp = Path(drive)
+                if dp.exists():
+                    search_roots.append(dp)
+
         for root in search_roots:
             if not root.exists() or not root.is_dir():
                 continue
@@ -1174,7 +1326,7 @@ class RobotPcAgent:
         if self.hw["connected"] and self.hw["pt"] is not None:
             return
         if self.simulate:
-            brb = _SimBreadboard()
+            brb = _SimBreadboard(self.robot_name)
             zm = _SimZeus()
             gt = _SimGantry(zm=zm)
             pt = _SimPipetter(zeus=zm, gantry=gt)
@@ -1194,28 +1346,59 @@ class RobotPcAgent:
                 }
             )
             return
+
+        configured_repo = self._effective_repo_path()
         zeus_dir = self._find_zeus_dir()
-        if zeus_dir is not None:
-            if str(zeus_dir) not in sys.path:
-                sys.path.insert(0, str(zeus_dir))
-            if zeus_dir.name.lower() == "zeus-pipetter" and str(zeus_dir.parent) not in sys.path:
-                sys.path.insert(0, str(zeus_dir.parent))
-            work_dir = zeus_dir
-            if not (zeus_dir / "config").is_dir() and (zeus_dir.parent / "config").is_dir():
-                work_dir = zeus_dir.parent
-            try:
-                os.chdir(str(work_dir))
-            except OSError:
-                pass
+        if zeus_dir is None:
+            if configured_repo:
+                p = Path(configured_repo).expanduser()
+                if not p.exists():
+                    raise RuntimeError(
+                        f"The folder set in ROBOWSKI_MAIN_FOLDER / robowski_folder.txt does not exist on this PC: '{configured_repo}'. "
+                        "Check for typos or paste the exact folder containing pipetter.py and zeus.py."
+                    )
+                raise RuntimeError(
+                    f"Checked '{configured_repo}' (and its subfolders) but did not find pipetter.py + zeus.py there. "
+                    "Make sure ROBOWSKI_MAIN_FOLDER / robowski_folder.txt points to the folder that contains pipetter.py and zeus.py (usually zeus-pipetter)."
+                )
+            raise RuntimeError(
+                "Could not find Robowski's pipetter.py / zeus.py folder automatically. "
+                "Right-click start_robot_helper_windows.bat -> Edit, and paste the folder path of pipetter.py / main.py "
+                "into ROBOWSKI_MAIN_FOLDER= (or save that folder path in robowski_folder.txt next to this script)."
+            )
+
+        # Add zeus_dir, its parent, and configured_repo to sys.path so sibling/package imports resolve cleanly
+        paths_to_add = [str(zeus_dir)]
+        if str(zeus_dir.parent) not in paths_to_add:
+            paths_to_add.append(str(zeus_dir.parent))
+        if configured_repo:
+            cp = Path(configured_repo).expanduser()
+            if cp.is_file():
+                cp = cp.parent
+            if cp.is_dir() and str(cp.resolve()) not in paths_to_add:
+                paths_to_add.append(str(cp.resolve()))
+        for path_str in reversed(paths_to_add):
+            if path_str not in sys.path:
+                sys.path.insert(0, path_str)
+
+        work_dir = zeus_dir
+        if not (zeus_dir / "config").is_dir() and (zeus_dir.parent / "config").is_dir():
+            work_dir = zeus_dir.parent
+        try:
+            os.chdir(str(work_dir))
+        except OSError:
+            pass
+
         try:
             import breadboard as brb  # type: ignore
             import pipetter  # type: ignore
             import zeus  # type: ignore
         except ImportError as exc:
+            missing = getattr(exc, "name", None) or str(exc)
             raise RuntimeError(
-                "Could not find Robowski's main.py / pipetter.py folder automatically. "
-                "Right-click start_robot_helper_windows.bat -> Edit, and paste the folder path of main.py "
-                "into ROBOWSKI_MAIN_FOLDER= (or save that folder path in robowski_folder.txt next to this script)."
+                f"Found Robowski code at '{zeus_dir}', but Python ({sys.executable}) could not import '{missing}' ({exc}). "
+                "This usually means start_robot_helper_windows.bat picked the wrong Python environment. "
+                "Right-click start_robot_helper_windows.bat -> Edit, and paste the Conda/venv python.exe you use to run main.py into PYTHON_EXE=."
             ) from exc
 
         zm = zeus.ZeusModule(id=1)
@@ -1259,14 +1442,317 @@ class RobotPcAgent:
         self.hw["currentXY"] = [0.0, 0.0]
         self.hw["currentZ"] = int(getattr(zm, "pos", None) or getattr(zm, "ZeusTraversePosition", 880))
 
+    def _is_script_running(self) -> bool:
+        sr = self.hw.get("scriptRun")
+        return isinstance(sr, dict) and bool(sr.get("active"))
+
+    def _stop_script_process(self, reason: str = "Stopped by user") -> Tuple[bool, str]:
+        with self._script_lock:
+            proc = self._script_proc
+            sr = self.hw.get("scriptRun")
+            was_running = bool(
+                (proc is not None and proc.poll() is None)
+                or (isinstance(sr, dict) and sr.get("active"))
+            )
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+            if isinstance(sr, dict) and sr.get("active"):
+                sr["active"] = False
+                sr["state"] = "stopped"
+                sr["finishedAt"] = datetime.now(timezone.utc).isoformat()
+                sr["message"] = reason
+                log_tail = sr.get("logTail")
+                if isinstance(log_tail, list):
+                    log_tail.append(f"[Robowski Helper] {reason}")
+                    if len(log_tail) > 120:
+                        del log_tail[:-120]
+            self._script_proc = None
+            pt_active = isinstance(self.hw.get("plateTransfer"), dict) and bool(self.hw["plateTransfer"].get("active"))
+            nd_active = self._is_native_dilution_active()
+            if not pt_active and not nd_active:
+                self.hw["busy"] = False
+            if was_running:
+                script_name = sr.get("scriptFile", "script") if isinstance(sr, dict) else "script"
+                return (True, f"Stopped {script_name} immediately ({reason}).")
+            return (False, "No Robowski script is currently running.")
+
+    def _default_save_dir(self) -> Path:
+        raw_env = os.environ.get("ROBOWSKI_SAVE_FOLDER", "").strip().strip('"').strip("'")
+        raw_txt = _read_optional_text_file("save_folder.txt")
+        configured = raw_env or raw_txt
+        if configured and not _is_protected_system_path(configured):
+            try:
+                p = Path(configured).expanduser().resolve()
+                if not _is_protected_system_path(str(p)):
+                    return p
+            except OSError:
+                pass
+        data_dir = self._data_dir()
+        roots = self._watch_roots()
+        base_root = data_dir or (roots[0] if roots else (SCRIPT_DIR / "uploaded_runs"))
+        return (base_root / "robowski_studio_runs").resolve()
+
+    def _prepare_script_excel_path(self, params: Dict[str, Any]) -> str:
+        excel_source = str(params.get("excel_source") or "none").strip().lower()
+        if excel_source == "none":
+            return ""
+        data_dir = self._data_dir()
+        roots = self._watch_roots()
+        log_file = self._find_log_file(data_dir)
+        raw_tail = self._tail_log(log_file, max_lines=80) if log_file is not None else []
+        logged_xlsx = self._extract_logged_excel_path(raw_tail)
+
+        if excel_source == "existing":
+            rel_path = str(params.get("excel_rel_path") or "").strip()
+            resolved = self._resolve_allowed_xlsx(roots, logged_xlsx, rel_path)
+            if resolved is None:
+                raise RuntimeError(
+                    f"Excel file '{rel_path}' was not found inside your Robot PC run folders. "
+                    "Refresh the file list, paste the full file path, or upload an .xlsx directly."
+                )
+            return str(resolved)
+
+        if excel_source == "robot_path":
+            raw_full = str(params.get("excel_full_path") or "").strip().strip('"').strip("'")
+            if _is_protected_system_path(raw_full):
+                raise RuntimeError("Cannot open files inside OS system folders or UNC network paths.")
+            cand = Path(raw_full).expanduser()
+            try:
+                resolved = cand.resolve()
+            except OSError as exc:
+                raise RuntimeError(f"Could not access Excel path '{raw_full}': {exc}") from exc
+            if _is_protected_system_path(str(resolved)):
+                raise RuntimeError("Cannot open files inside OS system folders or UNC network paths.")
+            if not resolved.exists() or not resolved.is_file() or resolved.suffix.lower() != ".xlsx":
+                raise RuntimeError(f"Excel file not found on Robot PC: '{raw_full}'. Check the exact file path.")
+            try:
+                with resolved.open("rb") as fp:
+                    hdr = fp.read(4)
+            except OSError as exc:
+                raise RuntimeError(f"Could not read Excel file '{resolved}': {exc}") from exc
+            if hdr != b"PK\x03\x04":
+                raise RuntimeError(f"'{resolved.name}' is not a valid OpenXML .xlsx workbook.")
+            return str(resolved)
+
+        if excel_source == "upload":
+            fname = str(params.get("excel_filename") or "robowski_run.xlsx").strip()
+            b64 = str(params.get("excel_base64") or "").strip()
+            raw_bytes = base64.b64decode(b64, validate=True)
+
+            default_dir = self._default_save_dir()
+            raw_save = str(params.get("save_dir") or "").strip().strip('"').strip("'")
+            if raw_save:
+                if _is_protected_system_path(raw_save):
+                    raise RuntimeError("Cannot save recipes inside OS system folders or UNC network paths.")
+                save_cand = Path(raw_save).expanduser()
+                if save_cand.is_absolute():
+                    upload_dir = save_cand.resolve()
+                    if _is_protected_system_path(str(upload_dir)):
+                        raise RuntimeError("Cannot save recipes inside OS system folders or UNC network paths.")
+                else:
+                    upload_dir = (default_dir / save_cand).resolve()
+                    if not (str(upload_dir) == str(default_dir) or str(upload_dir).startswith(str(default_dir) + os.sep)):
+                        raise RuntimeError("Relative save subfolder must stay inside the default save folder.")
+            else:
+                upload_dir = default_dir
+
+            upload_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            stem = Path(fname).stem[:80]
+            safe_name = f"{stem}_{stamp}.xlsx"
+            dest = (upload_dir / safe_name).resolve()
+            if not str(dest).startswith(str(upload_dir) + os.sep):
+                raise RuntimeError("Invalid upload destination path.")
+            dest.write_bytes(raw_bytes)
+            return str(dest)
+
+        raise RuntimeError(f"Unsupported excel_source '{excel_source}'.")
+
+    def _write_dilution_sheet_to_xlsx(self, xlsx_path: str, rows: List[Dict[str, Any]]) -> str:
+        """
+        Writes or replaces the `stock_solutions_dilution` sheet inside `xlsx_path`
+        while preserving every other worksheet intact. Matches the exact 8-column
+        schema read by `zeus-pipetter/planner.py` (`assign_stock_solutions_to_containers_and_check_volume_new`).
+        """
+        if openpyxl is None:
+            raise RuntimeError(
+                "openpyxl is required to update the stock_solutions_dilution sheet inside the Excel workbook."
+            )
+        target = Path(xlsx_path).expanduser().resolve()
+        if not target.exists() or not target.is_file():
+            raise RuntimeError(f"Excel file not found when updating stock_solutions_dilution: '{target}'.")
+
+        headers = [
+            "substance",
+            "breadboard_plate_id",
+            "container_id",
+            "solvent",
+            "density",
+            "volume",
+            "liquid_surface_height",
+            "pipetting_mode",
+        ]
+        wb = openpyxl.load_workbook(target)
+        try:
+            sheet_name = "stock_solutions_dilution"
+            if sheet_name in wb.sheetnames:
+                idx = wb.sheetnames.index(sheet_name)
+                del wb[sheet_name]
+                ws = wb.create_sheet(title=sheet_name, index=idx)
+            else:
+                ws = wb.create_sheet(title=sheet_name)
+
+            ws.append(headers)
+            summary_parts: List[str] = []
+            for r in rows:
+                ws.append(
+                    [
+                        r["substance"],
+                        int(r["breadboard_plate_id"]),
+                        int(r["container_id"]),
+                        r["solvent"],
+                        float(r["density"]),
+                        int(r["volume"]),
+                        int(r["liquid_surface_height"]),
+                        r["pipetting_mode"],
+                    ]
+                )
+                if r["substance"].startswith("diluting_solvent"):
+                    summary_parts.append(
+                        f"{r['substance']}={r['solvent']}@plate{r['breadboard_plate_id']}:{r['container_id']} ({round(int(r['volume']) / 1000.0, 1)} mL, Z={r['liquid_surface_height']})"
+                    )
+
+            tmp_dest = target.with_name(f".{target.stem}_dil_tmp_{os.getpid()}.xlsx")
+            try:
+                wb.save(tmp_dest)
+                os.replace(tmp_dest, target)
+            except OSError:
+                try:
+                    tmp_dest.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                wb.save(target)
+            return ", ".join(summary_parts) if summary_parts else f"{len(rows)} row(s)"
+        finally:
+            wb.close()
+
+    def _is_native_dilution_active(self) -> bool:
+        nd_job = self.hw.get("nativeDilution")
+        return isinstance(nd_job, dict) and bool(nd_job.get("active"))
+
+    @staticmethod
+    def _calc_surface_z(kind: str, vol_ul: float) -> int:
+        if kind == "jar":
+            bottom, area = _JAR_BOTTOM_Z, _JAR_AREA_MM2
+        elif kind == "bottle":
+            bottom, area = _BOTTLE_BOTTOM_Z, _BOTTLE_AREA_MM2
+        else:
+            bottom, area = _VIAL_BOTTOM_Z, _VIAL_AREA_MM2
+        clamped = max(0.0, float(vol_ul))
+        h = int(round(bottom - (10.0 * clamped) / area))
+        return max(880, min(int(bottom) - 20, h))
+
+    @staticmethod
+    def _split_volume_passes(total_ul: float, max_pass_ul: float = 1000.0) -> List[float]:
+        v = float(total_ul)
+        if not math.isfinite(v) or v < 0.5:
+            return []
+        if v <= max_pass_ul:
+            return [round(v, 2)]
+        n = int(math.ceil(v / max_pass_ul - 1e-9))
+        each = round(v / n, 2)
+        out: List[float] = []
+        rem = round(v, 2)
+        for i in range(n):
+            chunk = round(rem, 2) if i == n - 1 else each
+            out.append(chunk)
+            rem -= chunk
+        return out
+
+    def _write_native_dilution_log_xlsx(self, xlsx_path: str, log_rows: List[Dict[str, Any]]) -> str:
+        """
+        Appends or refreshes the `dilution_log` worksheet inside an existing or new `.xlsx`
+        workbook with exact realized stage and cumulative dilution factors per well.
+        Preserves all other worksheets untouched.
+        """
+        if openpyxl is None:
+            raise RuntimeError("openpyxl is not installed on the Robot PC — cannot write dilution_log sheet.")
+        target = Path(xlsx_path).expanduser()
+        if target.exists():
+            wb = openpyxl.load_workbook(target)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            wb = openpyxl.Workbook()
+            if wb.active and wb.active.title == "Sheet":
+                wb.remove(wb.active)
+        try:
+            sheet_name = "dilution_log"
+            if sheet_name in wb.sheetnames:
+                ws = wb[sheet_name]
+                if ws.max_row == 0:
+                    ws.append([
+                        "timestamp_utc", "stage", "stage_label", "well_id", "source_plate", "dest_plate",
+                        "solvent", "pre_dilute_ul", "aliquot_ul", "solvent_ul", "final_ul",
+                        "stage_factor", "cumulative_factor",
+                    ])
+            else:
+                ws = wb.create_sheet(title=sheet_name)
+                ws.append([
+                    "timestamp_utc", "stage", "stage_label", "well_id", "source_plate", "dest_plate",
+                    "solvent", "pre_dilute_ul", "aliquot_ul", "solvent_ul", "final_ul",
+                    "stage_factor", "cumulative_factor",
+                ])
+            for r in log_rows:
+                ws.append([
+                    r["timestamp_utc"],
+                    r["stage"],
+                    r["stage_label"],
+                    r["well_id"],
+                    r["source_plate"],
+                    r["dest_plate"],
+                    r["solvent"],
+                    r["pre_dilute_ul"],
+                    r["aliquot_ul"],
+                    r["solvent_ul"],
+                    r["final_ul"],
+                    r["stage_factor"],
+                    r["cumulative_factor"],
+                ])
+            tmp_path = target.with_name(f".{target.stem}_ndlog_tmp_{os.getpid()}.xlsx")
+            try:
+                wb.save(tmp_path)
+                os.replace(tmp_path, target)
+            except Exception:
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+                wb.save(target)
+            return str(target)
+        finally:
+            wb.close()
+
     def trigger_emergency_stop(self, cmd_id: str = "") -> Dict[str, Any]:
         """
-        Pre-emptive software stop: signals all running loops immediately and calls
-        zm.setEmergencyStop(1) without waiting for the worker thread or hardware lock.
+        Pre-emptive software stop: signals all running loops immediately, terminates
+        any active Robowski script subprocess, and calls zm.setEmergencyStop(1)
+        without waiting for the worker thread or hardware lock.
         Does NOT replace a physical E-stop switch on the hardware.
         """
         self._emergency_stop_flag.set()
         self._plate_transfer_stop.set()
+        self._native_dilution_stop.set()
+        self._native_dilution_pause.clear()
+        script_stopped, script_stop_msg = self._stop_script_process("Halted by Software Stop")
         zm = self.hw.get("zm")
         hw_stopped = False
         stop_err: Optional[str] = None
@@ -1279,10 +1765,17 @@ class RobotPcAgent:
         job = self.hw.get("plateTransfer")
         if isinstance(job, dict) and job.get("active"):
             job["message"] = "Software Stop triggered — halting transfer immediately."
+        nd_job = self.hw.get("nativeDilution")
+        if isinstance(nd_job, dict) and nd_job.get("active"):
+            nd_job["message"] = "Software Stop triggered — halting native dilution immediately."
         self.hw["lastCommand"] = "emergency_stop"
         self.hw["lastCommandAt"] = datetime.now(timezone.utc).isoformat()
         if stop_err:
             msg = f"Software Stop flag set, but Zeus reported: {stop_err}. Use the physical E-stop if the arm is still moving."
+        elif script_stopped and hw_stopped:
+            msg = f"{script_stop_msg} Also sent Software Stop to Zeus pipetter."
+        elif script_stopped:
+            msg = f"{script_stop_msg} Check the physical E-stop if the arm is mid-move."
         elif hw_stopped:
             msg = "Software Stop sent immediately to Zeus pipetter (and all queued moves halted)."
         else:
@@ -1447,9 +1940,93 @@ class RobotPcAgent:
                 "hardware": self._hardware_snapshot(),
             }
 
+        if cmd == "native_dilute_pause":
+            nd_job = self.hw.get("nativeDilution")
+            if isinstance(nd_job, dict) and nd_job.get("active"):
+                self._native_dilution_pause.set()
+                nd_job["state"] = "paused"
+                nd_job["message"] = "Pause requested — pausing safely after current well..."
+                return {
+                    "commandId": cmd_id,
+                    "ok": True,
+                    "executed": True,
+                    "command": cmd,
+                    "humanMessage": "Native dilution paused — click Resume to continue from the next well.",
+                    "data": {"nativeDilution": copy.deepcopy(nd_job)},
+                    "hardware": self._hardware_snapshot(),
+                }
+            return {
+                "commandId": cmd_id,
+                "ok": True,
+                "executed": True,
+                "command": cmd,
+                "humanMessage": "No native dilution is running right now.",
+                "hardware": self._hardware_snapshot(),
+            }
+
+        if cmd == "native_dilute_resume":
+            nd_job = self.hw.get("nativeDilution")
+            if isinstance(nd_job, dict) and nd_job.get("active"):
+                self._native_dilution_pause.clear()
+                nd_job["state"] = "running"
+                nd_job["message"] = "Resuming native dilution..."
+                return {
+                    "commandId": cmd_id,
+                    "ok": True,
+                    "executed": True,
+                    "command": cmd,
+                    "humanMessage": "Resumed native dilution.",
+                    "data": {"nativeDilution": copy.deepcopy(nd_job)},
+                    "hardware": self._hardware_snapshot(),
+                }
+            return {
+                "commandId": cmd_id,
+                "ok": True,
+                "executed": True,
+                "command": cmd,
+                "humanMessage": "No paused native dilution to resume.",
+                "hardware": self._hardware_snapshot(),
+            }
+
+        if cmd == "native_dilute_stop":
+            nd_job = self.hw.get("nativeDilution")
+            if isinstance(nd_job, dict) and nd_job.get("active"):
+                self._native_dilution_stop.set()
+                self._native_dilution_pause.clear()
+                nd_job["message"] = "Stop requested — finishing current well cleanly before halting..."
+                return {
+                    "commandId": cmd_id,
+                    "ok": True,
+                    "executed": True,
+                    "command": cmd,
+                    "humanMessage": "Stop requested — the robot will finish the current well, raise to safe height, and stop cleanly.",
+                    "data": {"nativeDilution": copy.deepcopy(nd_job)},
+                    "hardware": self._hardware_snapshot(),
+                }
+            return {
+                "commandId": cmd_id,
+                "ok": True,
+                "executed": True,
+                "command": cmd,
+                "humanMessage": "No native dilution is running right now.",
+                "hardware": self._hardware_snapshot(),
+            }
+
+        if cmd == "stop_robowski_script":
+            stopped, stop_msg = self._stop_script_process("Stopped from Robowski Studio UI")
+            return {
+                "commandId": cmd_id,
+                "ok": True,
+                "executed": True,
+                "command": cmd,
+                "humanMessage": stop_msg,
+                "data": {"stopped": stopped, "scriptRun": copy.deepcopy(self.hw.get("scriptRun"))},
+                "hardware": self._hardware_snapshot(),
+            }
+
         # Validate parameters strictly with shared safety module BEFORE touching hardware
         try:
-            params = validate_robot_command_params(cmd, params)
+            params = validate_robot_command_params(cmd, params, deck_layout=self._get_deck_layout())
         except ValueError as exc:
             return {
                 "commandId": cmd_id,
@@ -1458,6 +2035,19 @@ class RobotPcAgent:
                 "command": cmd,
                 "humanMessage": str(exc),
                 "error": str(exc),
+                "hardware": self._hardware_snapshot(),
+            }
+
+        if self._is_script_running():
+            sr = self.hw.get("scriptRun")
+            sname = sr.get("scriptFile", "Robowski script") if isinstance(sr, dict) else "Robowski script"
+            return {
+                "commandId": cmd_id,
+                "ok": False,
+                "executed": False,
+                "command": cmd,
+                "humanMessage": f"{sname} is currently running on the Robot PC. Wait for it to finish or click 'Stop Script' first.",
+                "error": "Script active",
                 "hardware": self._hardware_snapshot(),
             }
 
@@ -1470,6 +2060,17 @@ class RobotPcAgent:
                 "command": cmd,
                 "humanMessage": "A plate-to-plate transfer is currently running. Click 'Stop After Current Vial' or 'Software Stop' before sending other moves.",
                 "error": "Plate transfer active",
+                "hardware": self._hardware_snapshot(),
+            }
+
+        if self._is_native_dilution_active():
+            return {
+                "commandId": cmd_id,
+                "ok": False,
+                "executed": False,
+                "command": cmd,
+                "humanMessage": "A native dilution run is currently active. Pause, Stop, or wait for it to finish first.",
+                "error": "Native dilution active",
                 "hardware": self._hardware_snapshot(),
             }
 
@@ -1598,6 +2199,199 @@ class RobotPcAgent:
                 self._save_plate_presets(new_presets)
                 result_data["platePresets"] = new_presets
                 msg = f"Deleted plate preset '{pid}'."
+            elif cmd == "run_robowski_script":
+                script_key = str(params["script"])
+                script_filename = f"{script_key}.py"
+                excel_path = self._prepare_script_excel_path(params)
+                excel_name = Path(excel_path).name if excel_path else ""
+
+                dil_sync_log: Optional[str] = None
+                if (
+                    script_key == "diluter"
+                    and excel_path
+                    and bool(params.get("update_dilution_sheet", False))
+                    and isinstance(params.get("dilution_sheet_rows"), list)
+                    and len(params["dilution_sheet_rows"]) > 0
+                ):
+                    dil_summary = self._write_dilution_sheet_to_xlsx(excel_path, params["dilution_sheet_rows"])
+                    dil_sync_log = f"[Robowski Helper] Synced 'stock_solutions_dilution' in {excel_name}: {dil_summary}"
+
+                # Always release USB/CAN/NanoDrop ports held by this helper BEFORE spawning the script
+                self._disconnect_hardware(f"USB released for {script_filename}")
+
+                now_iso = datetime.now(timezone.utc).isoformat()
+                init_logs = [f"[Robowski Helper] Launching {script_filename}" + (f" with {excel_name}" if excel_name else "")]
+                if dil_sync_log:
+                    init_logs.insert(0, dil_sync_log)
+                script_state: Dict[str, Any] = {
+                    "active": True,
+                    "state": "running",
+                    "script": script_key,
+                    "scriptFile": script_filename,
+                    "excelFileName": excel_name,
+                    "excelPath": excel_path,
+                    "pid": None,
+                    "startedAt": now_iso,
+                    "finishedAt": None,
+                    "exitCode": None,
+                    "message": f"Starting {script_filename}...",
+                    "error": None,
+                    "logTail": init_logs,
+                }
+                self.hw["scriptRun"] = script_state
+
+                if self.simulate:
+                    def _sim_script_worker() -> None:
+                        try:
+                            sim_lines = [
+                                f"[DRY-RUN SIMULATOR] Would launch {script_filename} inside zeus-pipetter/",
+                                f"[DRY-RUN SIMULATOR] Excel file: {excel_path or '(none)'}",
+                                f"[DRY-RUN SIMULATOR] Parameters: {json.dumps({k: v for k, v in params.items() if k != 'excel_base64'})}",
+                                f"[DRY-RUN SIMULATOR] {script_filename} finished cleanly (no physical hardware moved).",
+                            ]
+                            for ln in sim_lines:
+                                if not script_state.get("active"):
+                                    return
+                                script_state["logTail"].append(ln)
+                                script_state["message"] = ln
+                                time.sleep(0.25)
+                            script_state["state"] = "completed"
+                            script_state["exitCode"] = 0
+                            script_state["message"] = f"Dry-run completed for {script_filename}."
+                        finally:
+                            script_state["active"] = False
+                            script_state["finishedAt"] = datetime.now(timezone.utc).isoformat()
+                            self.hw["busy"] = False
+
+                    self._script_thread = threading.Thread(target=_sim_script_worker, daemon=True)
+                    self._script_thread.start()
+                    result_data["scriptRun"] = copy.deepcopy(script_state)
+                    msg = f"Started dry-run simulation of {script_filename}."
+                else:
+                    zeus_dir = self._find_zeus_dir()
+                    if zeus_dir is None:
+                        script_state["active"] = False
+                        script_state["state"] = "error"
+                        script_state["error"] = "Robowski zeus-pipetter folder not found."
+                        raise RuntimeError(
+                            "Could not find your Robowski zeus-pipetter folder. "
+                            "Save its full path in robowski_folder.txt next to robot_pc_agent.py."
+                        )
+                    target_script = (zeus_dir / script_filename).resolve()
+                    if not str(target_script).startswith(str(zeus_dir) + os.sep) or not target_script.is_file():
+                        script_state["active"] = False
+                        script_state["state"] = "error"
+                        script_state["error"] = f"{script_filename} not found in {zeus_dir}"
+                        raise RuntimeError(f"'{script_filename}' was not found inside '{zeus_dir}'.")
+
+                    runner_path = (SCRIPT_DIR / "robowski_script_runner.py").resolve()
+                    if not runner_path.is_file():
+                        script_state["active"] = False
+                        script_state["state"] = "error"
+                        script_state["error"] = "robowski_script_runner.py is missing."
+                        raise RuntimeError(
+                            "robowski_script_runner.py was not found next to robot_pc_agent.py. "
+                            "Copy robowski_script_runner.py from python_backend/ onto the Robot PC."
+                        )
+
+                    run_cfg: Dict[str, Any] = {
+                        k: v
+                        for k, v in params.items()
+                        if k
+                        not in {
+                            "excel_base64",
+                            "excel_filename",
+                            "excel_rel_path",
+                            "excel_full_path",
+                            "save_dir",
+                            "dilution_sheet_rows",
+                            "update_dilution_sheet",
+                        }
+                    }
+                    run_cfg["zeus_dir"] = str(zeus_dir)
+                    run_cfg["excel_path"] = excel_path
+
+                    tmp_fp = tempfile.NamedTemporaryFile(
+                        mode="w",
+                        encoding="utf-8",
+                        prefix="robowski_script_cfg_",
+                        suffix=".json",
+                        delete=False,
+                    )
+                    try:
+                        json.dump(run_cfg, tmp_fp, ensure_ascii=False)
+                        tmp_cfg_path = tmp_fp.name
+                    finally:
+                        tmp_fp.close()
+
+                    env = os.environ.copy()
+                    env["PYTHONUNBUFFERED"] = "1"
+                    proc = subprocess.Popen(
+                        [sys.executable, "-u", str(runner_path), "--config", tmp_cfg_path, "--delete-config"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        bufsize=1,
+                        cwd=str(zeus_dir),
+                        env=env,
+                        shell=False,
+                    )
+                    with self._script_lock:
+                        self._script_proc = proc
+                    script_state["pid"] = proc.pid
+                    script_state["message"] = f"Running {script_filename} (PID {proc.pid})..."
+
+                    def _stream_script_output() -> None:
+                        try:
+                            if proc.stdout is not None:
+                                for raw_ln in proc.stdout:
+                                    ln = raw_ln.rstrip("\r\n")
+                                    if not ln:
+                                        continue
+                                    script_state["logTail"].append(ln)
+                                    if len(script_state["logTail"]) > 120:
+                                        del script_state["logTail"][:-120]
+                                    script_state["message"] = ln[:220]
+                                    self.hw["lastActivityMono"] = time.monotonic()
+                            rc = proc.wait()
+                            script_state["exitCode"] = rc
+                            if script_state.get("state") == "stopped":
+                                pass
+                            elif rc == 0:
+                                script_state["state"] = "completed"
+                                script_state["message"] = f"{script_filename} finished cleanly."
+                            else:
+                                script_state["state"] = "error"
+                                tail_err = script_state["logTail"][-1] if script_state["logTail"] else f"Exit code {rc}"
+                                script_state["error"] = tail_err
+                                script_state["message"] = f"{script_filename} exited with code {rc}."
+                                self.hw["lastError"] = tail_err
+                        except Exception as exc:
+                            script_state["state"] = "error"
+                            script_state["error"] = str(exc)
+                            script_state["message"] = f"Script stream error: {exc}"
+                        finally:
+                            with self._script_lock:
+                                if self._script_proc is proc:
+                                    self._script_proc = None
+                            script_state["active"] = False
+                            script_state["finishedAt"] = datetime.now(timezone.utc).isoformat()
+                            pt_running = isinstance(self.hw.get("plateTransfer"), dict) and bool(self.hw["plateTransfer"].get("active"))
+                            nd_running = self._is_native_dilution_active()
+                            if not pt_running and not nd_running:
+                                self.hw["busy"] = False
+                            self.hw["lastActivityMono"] = time.monotonic()
+
+                    self._script_thread = threading.Thread(target=_stream_script_output, daemon=True)
+                    self._script_thread.start()
+                    result_data["scriptRun"] = copy.deepcopy(script_state)
+                    msg = (
+                        f"Launched {script_filename} on {self.robot_name}"
+                        + (f" using {excel_name}" if excel_name else "")
+                        + " (USB/CAN ports handed off cleanly)."
+                    )
             else:
                 # Safe reconnect & homing guard: never silently home on an arbitrary motion command
                 if cmd in _COMMANDS_ALLOWED_WITHOUT_HOMING:
@@ -2084,6 +2878,568 @@ class RobotPcAgent:
                         f"Started plate-to-plate transfer: {len(pairs)} well(s), {vol_ul:g} µL of {solvent} "
                         f"from plate{src_plate} ({src_name}) → plate{dst_plate} ({dst_name})."
                     )
+                elif cmd == "native_dilute_start":
+                    wells: List[int] = [int(w) for w in params["wells"]]
+                    stages_cfg: List[Dict[str, Any]] = list(params["stages"])
+                    crude_ul = float(params["crude_volume_ul"])
+                    drop_tip_at_end = bool(params.get("drop_tip_at_end", True))
+                    resume_from = params.get("resume_from") if isinstance(params.get("resume_from"), dict) else None
+                    log_excel_path = str(params.get("log_excel_path", "") or "").strip()
+
+                    # Pre-validate presets & well bounds for every stage before starting
+                    for s_i, st in enumerate(stages_cfg):
+                        sp, dp = int(st["src_plate"]), int(st["dst_plate"])
+                        spid, dpid = str(st["src_preset_id"]), str(st["dst_preset_id"])
+                        sp_obj = self._get_preset_by_id(spid)
+                        dp_obj = self._get_preset_by_id(dpid)
+                        if spid != "default_54":
+                            if sp_obj is None:
+                                raise RuntimeError(f"Stage {s_i + 1}: Source preset '{spid}' was not found on the Robot PC.")
+                            if int(sp_obj.get("plateSlot", -1)) != sp:
+                                raise RuntimeError(f"Stage {s_i + 1}: Source preset is calibrated for plate{sp_obj.get('plateSlot')}, not plate{sp}.")
+                        if dpid != "default_54":
+                            if dp_obj is None:
+                                raise RuntimeError(f"Stage {s_i + 1}: Destination preset '{dpid}' was not found on the Robot PC.")
+                            if int(dp_obj.get("plateSlot", -1)) != dp:
+                                raise RuntimeError(f"Stage {s_i + 1}: Destination preset is calibrated for plate{dp_obj.get('plateSlot')}, not plate{dp}.")
+                        s_max = (int(sp_obj["rows"]) * int(sp_obj["cols"])) if sp_obj else 54
+                        d_max = (int(dp_obj["rows"]) * int(dp_obj["cols"])) if dp_obj else 54
+                        for w in wells:
+                            if w >= s_max or w >= d_max:
+                                raise RuntimeError(
+                                    f"Stage {s_i + 1}: Well #{w} is out of range for plate{sp} ({s_max} wells) → plate{dp} ({d_max} wells)."
+                                )
+
+                    # Compute planned cumulative factors & total operations across stages
+                    plate_vol_plan: Dict[int, float] = {0: crude_ul, 1: 0.0, 2: 0.0}
+                    if stages_cfg[0]["src_plate"] != 0:
+                        plate_vol_plan = {0: 0.0, 1: 0.0, 2: 0.0}
+                        plate_vol_plan[int(stages_cfg[0]["src_plate"])] = crude_ul
+                    plate_fac_plan: Dict[int, float] = {0: 1.0, 1: 1.0, 2: 1.0}
+                    stages_progress: List[Dict[str, Any]] = []
+                    total_ops = 0
+
+                    for s_i, st in enumerate(stages_cfg):
+                        sp = int(st["src_plate"])
+                        dp = int(st["dst_plate"])
+                        aliq = float(st["aliquot_ul"])
+                        solv_v = float(st["solvent_ul"])
+                        pre_v = float(st["pre_dilute_source_ul"])
+                        src_before = plate_vol_plan.get(sp, 0.0)
+                        src_after_pre = src_before + pre_v
+                        pre_fac = (src_after_pre / src_before) if (pre_v > 0 and src_before > 0) else 1.0
+                        xfer_fac = ((aliq + solv_v) / aliq) if aliq > 0 else 1.0
+                        stage_fac = round(pre_fac * xfer_fac, 3)
+                        parent_fac = plate_fac_plan.get(sp, 1.0) * pre_fac
+                        cum_fac = round(parent_fac * xfer_fac, 3)
+                        plate_vol_plan[sp] = max(0.0, src_after_pre - aliq)
+                        plate_fac_plan[sp] = parent_fac
+                        plate_vol_plan[dp] = aliq + solv_v
+                        plate_fac_plan[dp] = cum_fac
+                        if pre_v >= 0.5:
+                            total_ops += len(wells)
+                        if solv_v >= 0.5:
+                            total_ops += len(wells)
+                        if aliq >= 0.5:
+                            total_ops += len(wells)
+                        stages_progress.append(
+                            {
+                                "index": s_i,
+                                "label": str(st["label"]),
+                                "srcPlate": sp,
+                                "dstPlate": dp,
+                                "solvent": str(st["solvent"]),
+                                "aliquotUl": aliq,
+                                "solventUl": solv_v,
+                                "preDiluteSourceUl": pre_v,
+                                "stageFactor": stage_fac,
+                                "cumulativeFactor": cum_fac,
+                                "state": "pending",
+                                "completedWells": 0,
+                                "totalWells": len(wells),
+                                "phase": "pre_dilute" if pre_v >= 0.5 else ("solvent" if st["dispense_order"] == "solvent_first" else "transfer"),
+                            }
+                        )
+
+                    self._native_dilution_stop.clear()
+                    self._native_dilution_pause.clear()
+
+                    nd_state: Dict[str, Any] = {
+                        "active": True,
+                        "state": "running",
+                        "totalStages": len(stages_cfg),
+                        "currentStageIndex": 0,
+                        "currentPhase": stages_progress[0]["phase"],
+                        "currentWell": wells[0],
+                        "failedWell": None,
+                        "failedStageIndex": None,
+                        "wells": wells,
+                        "totalOps": max(1, total_ops),
+                        "completedOps": 0,
+                        "stages": stages_progress,
+                        "wellStatuses": {w: "pending" for w in wells},
+                        "resumePoint": None,
+                        "logTail": [
+                            f"[Native Diluter] Starting {len(stages_cfg)}-stage dilution across {len(wells)} well(s)"
+                            + (f" (resuming from Stage {resume_from['stage_index'] + 1} {resume_from['phase']} well offset #{resume_from['well_offset']})" if resume_from else "")
+                        ],
+                        "excelLogPath": log_excel_path or None,
+                        "startedAt": datetime.now(timezone.utc).isoformat(),
+                        "finishedAt": None,
+                        "message": f"Starting {len(stages_cfg)}-stage native dilution ({len(wells)} wells)...",
+                        "error": None,
+                    }
+                    self.hw["nativeDilution"] = nd_state
+
+                    def _nd_log(line: str) -> None:
+                        tail = nd_state.get("logTail")
+                        if isinstance(tail, list):
+                            tail.append(line)
+                            if len(tail) > 160:
+                                del tail[:-160]
+
+                    def _wait_if_paused(stage_i: int, phase_name: str, well_off: int) -> bool:
+                        """Returns False if stop/emergency stop was triggered while paused or running."""
+                        while self._native_dilution_pause.is_set():
+                            if self._native_dilution_stop.is_set() or self._emergency_stop_flag.is_set():
+                                nd_state["resumePoint"] = {"stageIndex": stage_i, "phase": phase_name, "wellOffset": well_off}
+                                return False
+                            nd_state["state"] = "paused"
+                            nd_state["stages"][stage_i]["state"] = "paused"
+                            nd_state["resumePoint"] = {"stageIndex": stage_i, "phase": phase_name, "wellOffset": well_off}
+                            time.sleep(0.15)
+                        if self._native_dilution_stop.is_set() or self._emergency_stop_flag.is_set():
+                            nd_state["resumePoint"] = {"stageIndex": stage_i, "phase": phase_name, "wellOffset": well_off}
+                            return False
+                        nd_state["state"] = "running"
+                        nd_state["stages"][stage_i]["state"] = "running"
+                        return True
+
+                    def _ensure_tip(tip_type: str, force_new: bool = False) -> None:
+                        cur_tip = getattr(zm, "tip_on_zeus", "") or ""
+                        if force_new:
+                            if cur_tip:
+                                pt.change_tip(tip_type)
+                            else:
+                                pt.pick_tip(tip_type)
+                        else:
+                            if not cur_tip:
+                                pt.pick_tip(tip_type)
+                            elif cur_tip != tip_type:
+                                pt.change_tip(tip_type)
+                        self.hw["currentTip"] = tip_type
+
+                    def _do_pass(
+                        src_c: Any,
+                        dst_c: Any,
+                        pass_vol: float,
+                        solv_name: str,
+                        src_z: int,
+                        dst_z: int,
+                        prewet_flag: bool,
+                        mix_cycles_cnt: int,
+                        max_mix_vol_ul: float,
+                    ) -> str:
+                        _v, _ts, tip_type = resolve_and_validate_tip_and_volume(pass_vol, "auto")
+                        deck_idx = {"50ul": 3, "300ul": 0, "1000ul": 1}[tip_type]
+                        lc_idx = self._resolve_liquid_class_index(solv_name, tip_type)
+                        max_tip_vol = int(tip_type[:-2])
+                        mix_vol_ul = min(max_mix_vol_ul, float(max_tip_vol) * 0.8) if mix_cycles_cnt > 0 else 0.0
+                        mix_vol_01 = int(round(mix_vol_ul)) * 10 if mix_cycles_cnt > 0 else 0
+                        src_c.liquid_surface_height = int(src_z)
+                        dst_c.liquid_surface_height = int(dst_z)
+                        ev = SimpleNamespace(
+                            source_container=src_c,
+                            destination_container=dst_c,
+                            transfer_volume=pass_vol,
+                            aspirationVolume=pass_vol,
+                            tip_type=tip_type,
+                            solvent=solv_name,
+                            substance=solv_name,
+                            liquidClassTableIndex=lc_idx,
+                            asp_containerGeometryTableIndex=getattr(src_c, "containerGeometryTableIndex", 1),
+                            asp_deckGeometryTableIndex=deck_idx,
+                            asp_lld=0,
+                            asp_mixVolume=0,
+                            asp_mixFlowRate=0,
+                            asp_mixCycles=0,
+                            disp_containerGeometryTableIndex=getattr(dst_c, "containerGeometryTableIndex", 0),
+                            disp_deckGeometryTableIndex=deck_idx,
+                            disp_lld=0,
+                            searchBottomMode=0,
+                            disp_mixVolume=mix_vol_01,
+                            disp_mixCycles=mix_cycles_cnt,
+                        )
+                        if prewet_flag and hasattr(pt, "prewet_new_tip"):
+                            pt.prewet_new_tip(zm=zm, pt=pt, pipetting_event=ev, use_calibration=False)
+                        pt.transfer_liquid(transfer_event=ev, purpose="reaction", use_calibration=False)
+                        zm.move_zeus_to_traverse_height()
+                        return tip_type
+
+                    def _native_dilution_worker() -> None:
+                        # Live tracked volumes (µL) for every solvent container and every plate vial
+                        source_vols_ul: Dict[Tuple[int, int], float] = {}
+                        for st in stages_cfg:
+                            key = (int(st["source_plate"]), int(st["source_pos"]))
+                            if key not in source_vols_ul:
+                                source_vols_ul[key] = float(st["source_fill_ml"]) * 1000.0
+
+                        vial_vols_ul: Dict[Tuple[int, int], float] = {}
+                        init_src_plate = int(stages_cfg[0]["src_plate"])
+                        for w in wells:
+                            vial_vols_ul[(init_src_plate, w)] = crude_ul
+
+                        completed_log_rows: List[Dict[str, Any]] = []
+                        halted = False
+                        resume_stage = int(resume_from["stage_index"]) if resume_from else 0
+                        resume_phase = str(resume_from["phase"]) if resume_from else ""
+                        resume_offset = int(resume_from["well_offset"]) if resume_from else 0
+
+                        try:
+                            for s_i, st in enumerate(stages_cfg):
+                                st_prog = nd_state["stages"][s_i]
+                                sp = int(st["src_plate"])
+                                dp = int(st["dst_plate"])
+                                spid = str(st["src_preset_id"])
+                                dpid = str(st["dst_preset_id"])
+                                solv = str(st["solvent"])
+                                sample_solv = str(st["sample_solvent"])
+                                src_kind = str(st["source_kind"])
+                                s_plate_idx = int(st["source_plate"])
+                                s_pos_idx = int(st["source_pos"])
+                                aliq = float(st["aliquot_ul"])
+                                solv_v = float(st["solvent_ul"])
+                                pre_v = float(st["pre_dilute_source_ul"])
+                                order = str(st["dispense_order"])
+                                prewet = bool(st["prewet"])
+                                mix_after = bool(st["mix_after"])
+                                mix_cycles = int(st["mix_cycles"]) if mix_after else 0
+                                fresh_tip = bool(st["fresh_tip_per_vial"])
+
+                                # Build phase execution order for this stage
+                                phases: List[str] = []
+                                if pre_v >= 0.5:
+                                    phases.append("pre_dilute")
+                                if order == "solvent_first":
+                                    if solv_v >= 0.5:
+                                        phases.append("solvent")
+                                    if aliq >= 0.5:
+                                        phases.append("transfer")
+                                else:
+                                    if aliq >= 0.5:
+                                        phases.append("transfer")
+                                    if solv_v >= 0.5:
+                                        phases.append("solvent")
+
+                                # Fast-forward skipped stages on resume (and update tracked volumes accurately)
+                                if resume_from and s_i < resume_stage:
+                                    st_prog["state"] = "completed"
+                                    st_prog["completedWells"] = len(wells)
+                                    st_prog["phase"] = "done"
+                                    nd_state["completedOps"] += len(phases) * len(wells)
+                                    for w in wells:
+                                        source_vols_ul[(s_plate_idx, s_pos_idx)] = max(
+                                            0.0, source_vols_ul[(s_plate_idx, s_pos_idx)] - (pre_v + solv_v)
+                                        )
+                                        vial_vols_ul[(sp, w)] = max(0.0, vial_vols_ul.get((sp, w), 0.0) + pre_v - aliq)
+                                        vial_vols_ul[(dp, w)] = aliq + solv_v
+                                    continue
+
+                                nd_state["currentStageIndex"] = s_i
+                                nd_state["wellStatuses"] = {w: "pending" for w in wells}
+                                st_prog["state"] = "running"
+                                _nd_log(
+                                    f"[Stage {s_i + 1}/{len(stages_cfg)}] {st['label']}: plate{sp} → plate{dp} "
+                                    f"({st_prog['stageFactor']:g}×, cum {st_prog['cumulativeFactor']:g}×, {solv})"
+                                )
+
+                                src_jar_c = brb.plate_list[s_plate_idx].containers[s_pos_idx]
+                                active_solvent_tip_loaded = False
+
+                                for p_idx, phase_name in enumerate(phases):
+                                    # Check resume skip inside resumed stage
+                                    start_offset = 0
+                                    if resume_from and s_i == resume_stage:
+                                        resume_p_idx = phases.index(resume_phase) if resume_phase in phases else 0
+                                        if p_idx < resume_p_idx:
+                                            nd_state["completedOps"] += len(wells)
+                                            for w in wells:
+                                                if phase_name == "pre_dilute":
+                                                    source_vols_ul[(s_plate_idx, s_pos_idx)] = max(0.0, source_vols_ul[(s_plate_idx, s_pos_idx)] - pre_v)
+                                                    vial_vols_ul[(sp, w)] = vial_vols_ul.get((sp, w), 0.0) + pre_v
+                                                elif phase_name == "solvent":
+                                                    source_vols_ul[(s_plate_idx, s_pos_idx)] = max(0.0, source_vols_ul[(s_plate_idx, s_pos_idx)] - solv_v)
+                                                    vial_vols_ul[(dp, w)] = vial_vols_ul.get((dp, w), 0.0) + solv_v
+                                                elif phase_name == "transfer":
+                                                    vial_vols_ul[(sp, w)] = max(0.0, vial_vols_ul.get((sp, w), 0.0) - aliq)
+                                                    vial_vols_ul[(dp, w)] = vial_vols_ul.get((dp, w), 0.0) + aliq
+                                            continue
+                                        if p_idx == resume_p_idx:
+                                            start_offset = resume_offset
+                                            nd_state["completedOps"] += start_offset
+                                            for w_prev in wells[:start_offset]:
+                                                nd_state["wellStatuses"][w_prev] = "done" if p_idx == len(phases) - 1 else phase_name
+                                                if phase_name == "pre_dilute":
+                                                    source_vols_ul[(s_plate_idx, s_pos_idx)] = max(0.0, source_vols_ul[(s_plate_idx, s_pos_idx)] - pre_v)
+                                                    vial_vols_ul[(sp, w_prev)] = vial_vols_ul.get((sp, w_prev), 0.0) + pre_v
+                                                elif phase_name == "solvent":
+                                                    source_vols_ul[(s_plate_idx, s_pos_idx)] = max(0.0, source_vols_ul[(s_plate_idx, s_pos_idx)] - solv_v)
+                                                    vial_vols_ul[(dp, w_prev)] = vial_vols_ul.get((dp, w_prev), 0.0) + solv_v
+                                                elif phase_name == "transfer":
+                                                    vial_vols_ul[(sp, w_prev)] = max(0.0, vial_vols_ul.get((sp, w_prev), 0.0) - aliq)
+                                                    vial_vols_ul[(dp, w_prev)] = vial_vols_ul.get((dp, w_prev), 0.0) + aliq
+
+                                    nd_state["currentPhase"] = phase_name
+                                    st_prog["phase"] = phase_name
+
+                                    if phase_name in {"pre_dilute", "solvent"}:
+                                        vol_target = pre_v if phase_name == "pre_dilute" else solv_v
+                                        dst_plate_for_phase = sp if phase_name == "pre_dilute" else dp
+                                        dst_preset_for_phase = spid if phase_name == "pre_dilute" else dpid
+                                        passes = self._split_volume_passes(vol_target, 1000.0)
+                                        if not passes:
+                                            continue
+                                        _v, _ts, tip_for_solv = resolve_and_validate_tip_and_volume(max(passes), "auto")
+                                        _nd_log(
+                                            f"  → {phase_name}: dispensing {vol_target:g} µL {solv} "
+                                            f"({'×'.join(str(p) for p in passes)} µL) into plate{dst_plate_for_phase} "
+                                            f"from {src_kind} plate{s_plate_idx}[{s_pos_idx}] (1 shared {tip_for_solv} tip)"
+                                        )
+                                        if not _wait_if_paused(s_i, phase_name, start_offset):
+                                            halted = True
+                                            break
+                                        if not active_solvent_tip_loaded or (getattr(zm, "tip_on_zeus", "") or "") != tip_for_solv:
+                                            _ensure_tip(tip_for_solv, force_new=False)
+                                            active_solvent_tip_loaded = True
+
+                                        for w_off in range(start_offset, len(wells)):
+                                            w = wells[w_off]
+                                            if not _wait_if_paused(s_i, phase_name, w_off):
+                                                halted = True
+                                                break
+                                            nd_state["currentWell"] = w
+                                            nd_state["wellStatuses"][w] = "solvent"
+                                            dst_c, dst_lbl, _dr, _dc, _dn = self._resolve_plate_container(
+                                                brb, dst_plate_for_phase, w, dst_preset_for_phase
+                                            )
+                                            nd_state["message"] = (
+                                                f"Stage {s_i + 1}/{len(stages_cfg)} ({phase_name}): {vol_target:g} µL {solv} → "
+                                                f"plate{dst_plate_for_phase} {dst_lbl} ({w_off + 1}/{len(wells)})"
+                                            )
+                                            self.hw["lastActivityMono"] = time.monotonic()
+
+                                            for p_k, pass_vol in enumerate(passes):
+                                                if self._emergency_stop_flag.is_set():
+                                                    halted = True
+                                                    nd_state["resumePoint"] = {"stageIndex": s_i, "phase": phase_name, "wellOffset": w_off}
+                                                    break
+                                                cur_jar_ul = source_vols_ul[(s_plate_idx, s_pos_idx)]
+                                                cur_vial_ul = vial_vols_ul.get((dst_plate_for_phase, w), 0.0)
+                                                src_z = self._calc_surface_z(src_kind, cur_jar_ul)
+                                                # Dispense cleanly slightly above liquid surface when adding solvent to empty/filled vials
+                                                dst_z = max(880, self._calc_surface_z("vial", cur_vial_ul + pass_vol) - 20)
+                                                _do_pass(
+                                                    src_jar_c,
+                                                    dst_c,
+                                                    pass_vol,
+                                                    solv,
+                                                    src_z,
+                                                    dst_z,
+                                                    prewet_flag=(prewet and w_off == start_offset and p_k == 0),
+                                                    mix_cycles_cnt=0,
+                                                    max_mix_vol_ul=0.0,
+                                                )
+                                                source_vols_ul[(s_plate_idx, s_pos_idx)] = max(0.0, cur_jar_ul - pass_vol)
+                                                vial_vols_ul[(dst_plate_for_phase, w)] = cur_vial_ul + pass_vol
+                                            if halted:
+                                                break
+
+                                            nd_state["completedOps"] += 1
+                                            if p_idx == len(phases) - 1:
+                                                nd_state["wellStatuses"][w] = "done"
+                                                st_prog["completedWells"] = w_off + 1
+                                            self.hw["currentPosition"] = f"plate{dst_plate_for_phase} {dst_lbl}"
+                                            try:
+                                                self.hw["currentXY"] = [round(float(dst_c.xy[0]), 3), round(float(dst_c.xy[1]), 3)]
+                                            except Exception:
+                                                pass
+                                            self.hw["currentZ"] = int(getattr(zm, "pos", None) or getattr(zm, "ZeusTraversePosition", 880))
+
+                                        if halted:
+                                            break
+
+                                    elif phase_name == "transfer":
+                                        passes = self._split_volume_passes(aliq, 1000.0)
+                                        if not passes:
+                                            continue
+                                        _v, _ts, tip_for_sample = resolve_and_validate_tip_and_volume(max(passes), "auto")
+                                        _nd_log(
+                                            f"  → sample transfer: {aliq:g} µL plate{sp} → plate{dp} "
+                                            f"({tip_for_sample}, {'fresh tip/vial' if fresh_tip else 'shared tip'}"
+                                            + (f", mix {mix_cycles}×" if mix_cycles > 0 else "")
+                                            + ")"
+                                        )
+                                        active_solvent_tip_loaded = False
+                                        if not fresh_tip:
+                                            if not _wait_if_paused(s_i, phase_name, start_offset):
+                                                halted = True
+                                                break
+                                            _ensure_tip(tip_for_sample, force_new=True)
+
+                                        for w_off in range(start_offset, len(wells)):
+                                            w = wells[w_off]
+                                            if not _wait_if_paused(s_i, phase_name, w_off):
+                                                halted = True
+                                                break
+                                            nd_state["currentWell"] = w
+                                            nd_state["wellStatuses"][w] = "transfer"
+                                            src_c, src_lbl, _sr, _sc, _sn = self._resolve_plate_container(brb, sp, w, spid)
+                                            dst_c, dst_lbl, _dr, _dc, _dn = self._resolve_plate_container(brb, dp, w, dpid)
+                                            nd_state["message"] = (
+                                                f"Stage {s_i + 1}/{len(stages_cfg)} (sample): {aliq:g} µL "
+                                                f"plate{sp} {src_lbl} → plate{dp} {dst_lbl} ({w_off + 1}/{len(wells)})"
+                                            )
+                                            self.hw["lastActivityMono"] = time.monotonic()
+
+                                            if fresh_tip:
+                                                _ensure_tip(tip_for_sample, force_new=True)
+
+                                            for p_k, pass_vol in enumerate(passes):
+                                                if self._emergency_stop_flag.is_set():
+                                                    halted = True
+                                                    nd_state["resumePoint"] = {"stageIndex": s_i, "phase": phase_name, "wellOffset": w_off}
+                                                    break
+                                                cur_src_ul = vial_vols_ul.get((sp, w), crude_ul)
+                                                cur_dst_ul = vial_vols_ul.get((dp, w), 0.0)
+                                                src_z = self._calc_surface_z("vial", cur_src_ul)
+                                                dst_z = self._calc_surface_z("vial", cur_dst_ul + pass_vol)
+                                                is_last_pass = p_k == len(passes) - 1
+                                                final_dst_ul = cur_dst_ul + pass_vol
+                                                mix_here = mix_cycles if (is_last_pass and mix_cycles > 0 and final_dst_ul >= 40.0) else 0
+                                                max_mix_ul = min(final_dst_ul * 0.65, 600.0) if mix_here > 0 else 0.0
+                                                _do_pass(
+                                                    src_c,
+                                                    dst_c,
+                                                    pass_vol,
+                                                    sample_solv,
+                                                    src_z,
+                                                    dst_z,
+                                                    prewet_flag=(prewet and p_k == 0 and (fresh_tip or w_off == start_offset)),
+                                                    mix_cycles_cnt=mix_here,
+                                                    max_mix_vol_ul=max_mix_ul,
+                                                )
+                                                vial_vols_ul[(sp, w)] = max(0.0, cur_src_ul - pass_vol)
+                                                vial_vols_ul[(dp, w)] = final_dst_ul
+                                            if halted:
+                                                break
+
+                                            nd_state["completedOps"] += 1
+                                            if p_idx == len(phases) - 1:
+                                                nd_state["wellStatuses"][w] = "done"
+                                                st_prog["completedWells"] = w_off + 1
+                                            self.hw["currentPosition"] = f"plate{dp} {dst_lbl}"
+                                            try:
+                                                self.hw["currentXY"] = [round(float(dst_c.xy[0]), 3), round(float(dst_c.xy[1]), 3)]
+                                            except Exception:
+                                                pass
+                                            self.hw["currentZ"] = int(getattr(zm, "pos", None) or getattr(zm, "ZeusTraversePosition", 880))
+
+                                        if halted:
+                                            break
+
+                                if halted:
+                                    break
+
+                                st_prog["state"] = "completed"
+                                st_prog["phase"] = "done"
+                                st_prog["completedWells"] = len(wells)
+                                ts_iso = datetime.now(timezone.utc).isoformat()
+                                for w in wells:
+                                    completed_log_rows.append(
+                                        {
+                                            "timestamp_utc": ts_iso,
+                                            "stage": s_i + 1,
+                                            "stage_label": str(st["label"]),
+                                            "well_id": w,
+                                            "source_plate": f"plate{sp}",
+                                            "dest_plate": f"plate{dp}",
+                                            "solvent": solv,
+                                            "pre_dilute_ul": pre_v,
+                                            "aliquot_ul": aliq,
+                                            "solvent_ul": solv_v,
+                                            "final_ul": round(aliq + solv_v, 2),
+                                            "stage_factor": st_prog["stageFactor"],
+                                            "cumulative_factor": st_prog["cumulativeFactor"],
+                                        }
+                                    )
+                                _nd_log(f"[Stage {s_i + 1}/{len(stages_cfg)}] Completed all {len(wells)} well(s).")
+
+                            if halted:
+                                nd_state["state"] = "stopped"
+                                nd_state["message"] = (
+                                    f"Stopped cleanly at Stage {nd_state['currentStageIndex'] + 1} "
+                                    f"({nd_state.get('completedOps', 0)}/{nd_state['totalOps']} ops done)."
+                                )
+                                _nd_log(f"[Native Diluter] {nd_state['message']}")
+                            else:
+                                if log_excel_path and completed_log_rows:
+                                    try:
+                                        written_p = self._write_native_dilution_log_xlsx(log_excel_path, completed_log_rows)
+                                        _nd_log(f"[Native Diluter] Saved dilution_log ({len(completed_log_rows)} rows) → {written_p}")
+                                    except Exception as log_exc:
+                                        _nd_log(f"[Native Diluter] Warning: dilution completed, but could not write Excel log: {log_exc}")
+                                nd_state["state"] = "completed"
+                                nd_state["currentWell"] = None
+                                nd_state["currentPhase"] = "done"
+                                nd_state["resumePoint"] = None
+                                final_fac = stages_progress[-1]["cumulativeFactor"]
+                                nd_state["message"] = (
+                                    f"Completed {len(stages_cfg)}-stage native dilution across {len(wells)} well(s) "
+                                    f"(final factor {final_fac:g}×)."
+                                )
+                                _nd_log(f"[Native Diluter] {nd_state['message']}")
+
+                            if drop_tip_at_end and not self._emergency_stop_flag.is_set() and (getattr(zm, "tip_on_zeus", "") or ""):
+                                pt.discard_tip()
+                                self.hw["currentTip"] = ""
+                                self.hw["currentPosition"] = "Trash bin"
+                        except Exception as exc:
+                            try:
+                                if not self._emergency_stop_flag.is_set():
+                                    zm.move_zeus_to_traverse_height()
+                            except Exception:
+                                pass
+                            s_err = nd_state.get("currentStageIndex", 0)
+                            w_err = nd_state.get("currentWell")
+                            nd_state["state"] = "error"
+                            nd_state["failedStageIndex"] = s_err
+                            nd_state["failedWell"] = w_err
+                            if w_err is not None and isinstance(nd_state.get("wellStatuses"), dict):
+                                nd_state["wellStatuses"][w_err] = "failed"
+                            if w_err in wells:
+                                nd_state["resumePoint"] = {
+                                    "stageIndex": s_err,
+                                    "phase": nd_state.get("currentPhase") or "solvent",
+                                    "wellOffset": wells.index(w_err),
+                                }
+                            nd_state["error"] = str(exc)
+                            nd_state["message"] = f"Error at Stage {s_err + 1}, well #{w_err}: {exc}"
+                            nd_state["stages"][s_err]["state"] = "error"
+                            _nd_log(f"[Native Diluter] ERROR: {exc}")
+                            self.hw["lastError"] = str(exc)
+                        finally:
+                            nd_state["active"] = False
+                            nd_state["finishedAt"] = datetime.now(timezone.utc).isoformat()
+                            self.hw["busy"] = False
+                            self.hw["lastActivityMono"] = time.monotonic()
+
+                    self._native_dilution_thread = threading.Thread(target=_native_dilution_worker, daemon=True)
+                    self._native_dilution_thread.start()
+                    result_data["nativeDilution"] = copy.deepcopy(nd_state)
+                    msg = (
+                        f"Started {len(stages_cfg)}-stage native dilution across {len(wells)} well(s) "
+                        f"(final factor {stages_progress[-1]['cumulativeFactor']:g}×)."
+                    )
                 elif cmd == "move_xy_rel":
                     dx = float(params["dx"])
                     dy = float(params["dy"])
@@ -2176,7 +3532,9 @@ class RobotPcAgent:
             }
         finally:
             pt_active = isinstance(self.hw.get("plateTransfer"), dict) and bool(self.hw["plateTransfer"].get("active"))
-            if not pt_active:
+            nd_active = self._is_native_dilution_active()
+            sr_active = self._is_script_running()
+            if not pt_active and not nd_active and not sr_active:
                 self.hw["busy"] = False
             if self.hw.get("connected") or self.hw.get("nanodropConnected"):
                 self.hw["lastActivityMono"] = time.monotonic()
@@ -2185,7 +3543,9 @@ class RobotPcAgent:
     def _is_worker_busy(self) -> bool:
         cmd_alive = self._cmd_thread is not None and self._cmd_thread.is_alive()
         pt_active = isinstance(self.hw.get("plateTransfer"), dict) and bool(self.hw["plateTransfer"].get("active"))
-        return bool(cmd_alive or pt_active or self.hw.get("busy"))
+        nd_active = self._is_native_dilution_active()
+        sr_active = self._is_script_running()
+        return bool(cmd_alive or pt_active or nd_active or sr_active or self.hw.get("busy"))
 
     def _verify_signed_relay_item(self, item: Dict[str, Any]) -> Tuple[bool, str]:
         return verify_relay_command(
@@ -2228,14 +3588,22 @@ class RobotPcAgent:
             return None
 
     def run_forever(self) -> None:
+        _, url_src = _read_config_text_file_with_source("server_url.txt", _config_search_dirs())
+        _, tok_src = _read_config_text_file_with_source("relay_token.txt", _config_search_dirs())
+        _, repo_src = _read_config_text_file_with_source("robowski_folder.txt", _config_search_dirs())
+        print(f"[Robowski Helper] Helper folder: {SCRIPT_DIR}")
+        print(f"[Robowski Helper] server_url: {'loaded from ' + str(url_src) if url_src else ('from env/--server' if self.server_url else 'NOT FOUND')}")
+        print(f"[Robowski Helper] relay_token: {'loaded from ' + str(tok_src) if tok_src else ('from env/--token' if self.relay_token else 'NOT FOUND')}")
+        if repo_src:
+            print(f"[Robowski Helper] robowski_folder: loaded from {repo_src}")
         if not self.server_url:
             raise RuntimeError(
-                "Personal PC backend URL is not configured. Save it in server_url.txt next to robot_pc_agent.py "
+                f"Personal PC backend URL is not configured. Save it in {SCRIPT_DIR / 'server_url.txt'} "
                 "(e.g. https://your-pc.ts.net), set ROBOWSKI_BACKEND_URL, or pass --server."
             )
         if not self.relay_token:
             raise RuntimeError(
-                "Relay token is required for security. Create relay_token.txt next to robot_pc_agent.py "
+                f"Relay token is required for security. Create {SCRIPT_DIR / 'relay_token.txt'} "
                 "(matching relay_token.txt / ROBOWSKI_RELAY_TOKEN on your Personal PC) or pass --token."
             )
 
@@ -2388,8 +3756,13 @@ class RobotPcAgent:
         finally:
             self._emergency_stop_flag.set()
             self._plate_transfer_stop.set()
+            self._native_dilution_stop.set()
+            self._native_dilution_pause.clear()
+            self._stop_script_process("Robot helper stopped")
             if self._plate_transfer_thread is not None and self._plate_transfer_thread.is_alive():
                 self._plate_transfer_thread.join(timeout=8.0)
+            if self._native_dilution_thread is not None and self._native_dilution_thread.is_alive():
+                self._native_dilution_thread.join(timeout=8.0)
             if self._cmd_thread is not None and self._cmd_thread.is_alive():
                 self._cmd_thread.join(timeout=5.0)
             if self.hw.get("connected") or self.hw.get("nanodropConnected"):
@@ -2433,6 +3806,12 @@ def main() -> None:
         default=os.environ.get("ROBOWSKI_SIMULATE", "0").strip().lower() in {"1", "true", "yes"},
         help="Dry-run mode using virtual Zeus/gantry hardware (never opens USB/CAN ports)",
     )
+    parser.add_argument(
+        "--read-only",
+        action="store_true",
+        default=os.environ.get("ROBOWSKI_READ_ONLY", "0").strip().lower() in {"1", "true", "yes"},
+        help="Monitor-only mode (refuse all live hardware commands even when relay_token.txt is present)",
+    )
     parser.add_argument("--background", action="store_true", help="Write status and errors to robot_helper.log")
     args = parser.parse_args()
 
@@ -2446,6 +3825,7 @@ def main() -> None:
             relay_token=args.token,
             control_pin=args.pin,
             simulate=args.simulate,
+            read_only=args.read_only,
         )
         agent.run_forever()
     except Exception as exc:

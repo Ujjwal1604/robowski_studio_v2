@@ -13,9 +13,14 @@ import {
 } from 'lucide-react';
 import { surfaceHeight } from '../../engine';
 import type {
+  RobotDeckPlateInfo,
   RobotHardwareState,
   RobotTipRackSummary,
 } from '../../engine/predictor/backendClient';
+import {
+  defaultDeckLayoutForHood,
+  getMaxSlotForDeckPlate,
+} from '../../engine/robotDeckLayout';
 import type { RunResult } from '../../types';
 import {
   buildPlateFormatOptions,
@@ -39,14 +44,11 @@ const TRANSFER_SOLVENTS = [
   'TolueneMix',
 ] as const;
 
-function maxSlotForNonVialPlate(plateId: number): number {
-  return plateId <= 5 ? 7 : 1;
-}
-
 interface QuickTransferCardProps {
   run: RunResult | null;
   measuredSurfaceZ?: Record<string, number>;
   hw: RobotHardwareState | null;
+  deckLayout?: RobotDeckPlateInfo[];
   tipRacks?: RobotTipRackSummary[];
   cmdBusy: boolean;
   selectedPlate: number;
@@ -58,12 +60,31 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
   run,
   measuredSurfaceZ,
   hw,
+  deckLayout,
   tipRacks = [],
   cmdBusy,
   selectedPlate,
   selectedSlot,
   onRunCommand,
 }) => {
+  const activeDeck = useMemo(
+    () => (deckLayout && deckLayout.length > 0 ? deckLayout : defaultDeckLayoutForHood('right')),
+    [deckLayout]
+  );
+  const srcOrderedDeck = useMemo(
+    () => [
+      ...activeDeck.filter((p) => p.kind !== 'vial' && p.kind !== 'well'),
+      ...activeDeck.filter((p) => p.kind === 'vial' || p.kind === 'well'),
+    ],
+    [activeDeck]
+  );
+  const dstOrderedDeck = useMemo(
+    () => [
+      ...activeDeck.filter((p) => p.kind === 'vial' || p.kind === 'well'),
+      ...activeDeck.filter((p) => p.kind !== 'vial' && p.kind !== 'well'),
+    ],
+    [activeDeck]
+  );
   const ptJob = hw?.plateTransfer || null;
   const ptActive = Boolean(ptJob?.active);
   const presets = hw?.platePresets || [];
@@ -142,12 +163,35 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
     () => (dstPlate <= 2 ? resolvePlateFormat(dstPlate as 0 | 1 | 2, dstPresetId, presets) : null),
     [dstPlate, dstPresetId, presets]
   );
+  useEffect(() => {
+    const sInfo = activeDeck.find((p) => p.plateId === srcPlate);
+    if (!sInfo || sInfo.slotCount <= 0) {
+      const next =
+        activeDeck.find((p) => p.slotCount > 0 && p.kind === 'bottle') ||
+        activeDeck.find((p) => p.slotCount > 0);
+      if (next) {
+        setSrcPlate(next.plateId);
+        setSrcSlot(0);
+      }
+    }
+    const dInfo = activeDeck.find((p) => p.plateId === dstPlate);
+    if (!dInfo || dInfo.slotCount <= 0) {
+      const next =
+        activeDeck.find((p) => p.slotCount > 0 && p.kind === 'vial') ||
+        activeDeck.find((p) => p.slotCount > 0);
+      if (next) {
+        setDstPlate(next.plateId);
+        setDstSlot(0);
+      }
+    }
+  }, [activeDeck, srcPlate, dstPlate]);
+
   const singleSrcMaxSlot = singleSrcFmt
     ? singleSrcFmt.rows * singleSrcFmt.cols - 1
-    : maxSlotForNonVialPlate(srcPlate);
+    : getMaxSlotForDeckPlate(activeDeck, srcPlate);
   const singleDstMaxSlot = singleDstFmt
     ? singleDstFmt.rows * singleDstFmt.cols - 1
-    : maxSlotForNonVialPlate(dstPlate);
+    : getMaxSlotForDeckPlate(activeDeck, dstPlate);
 
   // Resolve plate formats for Plate-to-Plate Transfer
   const ptSrcOpts = useMemo(
@@ -664,14 +708,11 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                     fontSize: '12px',
                   }}
                 >
-                  <option value={3}>plate3 (Bottles 0–7)</option>
-                  <option value={4}>plate4 (Bottles 0–7)</option>
-                  <option value={5}>plate5 (Bottles 0–7)</option>
-                  <option value={6}>plate6 (Jars 0–1)</option>
-                  <option value={7}>plate7 (Jars 0–1)</option>
-                  <option value={0}>plate0 (Plate A)</option>
-                  <option value={1}>plate1 (Plate B)</option>
-                  <option value={2}>plate2 (Plate C)</option>
+                  {srcOrderedDeck.map((pl) => (
+                    <option key={pl.plateId} value={pl.plateId} disabled={pl.slotCount <= 0}>
+                      {pl.label}
+                    </option>
+                  ))}
                 </select>
                 <input
                   type="number"
@@ -819,14 +860,11 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                     fontSize: '12px',
                   }}
                 >
-                  <option value={0}>plate0 (Plate A)</option>
-                  <option value={1}>plate1 (Plate B)</option>
-                  <option value={2}>plate2 (Plate C)</option>
-                  <option value={3}>plate3 (Bottles 0–7)</option>
-                  <option value={4}>plate4 (Bottles 0–7)</option>
-                  <option value={5}>plate5 (Bottles 0–7)</option>
-                  <option value={6}>plate6 (Jars 0–1)</option>
-                  <option value={7}>plate7 (Jars 0–1)</option>
+                  {dstOrderedDeck.map((pl) => (
+                    <option key={pl.plateId} value={pl.plateId} disabled={pl.slotCount <= 0}>
+                      {pl.label}
+                    </option>
+                  ))}
                 </select>
                 <input
                   type="number"

@@ -10,23 +10,53 @@ import {
   computePreFlightChecks,
 } from '../src/engine/deckTiming';
 import { defaultPlates, robotProfileForHood } from '../src/engine/constants';
+import { defaultDeckLayoutForHood, resolveActiveDeckLayout } from '../src/engine/robotDeckLayout';
 import { calculateDiluterPlan } from '../src/engine/robotDiluter';
 import { buildRun } from '../src/engine/dilution';
 
 describe('Deck Geometry & Timing Models', () => {
-  it('configures breadboard.py-accurate default deck layouts for Robowski#2 (left) and Roboski#1 (right)', () => {
-    const left = defaultPlates('left');
-    expect(left.solventKind).toBe('jar');
-    expect(left.solventPlate).toBe(6);
-    expect(left.stockPlates).toEqual([3, 4, 5]);
-
+  it('configures breadboard.py-accurate default deck layouts for Roboski#1 (left) and Robowski#2 (right)', () => {
     const right = defaultPlates('right');
-    expect(right.solventKind).toBe('bottle');
-    expect(right.solventPlate).toBe(3);
+    expect(right.solventKind).toBe('jar');
+    expect(right.solventPlate).toBe(6);
     expect(right.stockPlates).toEqual([3, 4, 5]);
 
-    expect(robotProfileForHood('left').pipetterName).toBe('Robowski#2');
-    expect(robotProfileForHood('right').pipetterName).toBe('Roboski#1');
+    const left = defaultPlates('left');
+    expect(left.solventKind).toBe('jar');
+    expect(left.solventPlate).toBe(4);
+    expect(left.stockPlates).toEqual([5, 6]);
+
+    expect(robotProfileForHood('left').pipetterName).toBe('Roboski#1');
+    expect(robotProfileForHood('right').pipetterName).toBe('Robowski#2');
+
+    const robo1Deck = defaultDeckLayoutForHood('left');
+    const robo2Deck = defaultDeckLayoutForHood('right');
+    expect(robo1Deck[3].label).toBe('plate3 (Removed)');
+    expect(robo1Deck[3].slotCount).toBe(0);
+    expect(robo1Deck[4].label).toBe('plate4 (Jars 0–1)');
+    expect(robo1Deck[5].label).toBe('plate5 (Bottles 0–7)');
+    expect(robo1Deck[6].label).toBe('plate6 (Bottles 0–7)');
+    expect(robo2Deck[3].label).toBe('plate3 (Bottles 0–7)');
+    expect(robo2Deck[4].label).toBe('plate4 (Bottles 0–7)');
+    expect(robo2Deck[5].label).toBe('plate5 (Bottles 0–7)');
+    expect(robo2Deck[6].label).toBe('plate6 (Jars 0–1)');
+
+    // Live hardware deckLayout from brb.plate_list always overrides hood fallback
+    const liveOverride = resolveActiveDeckLayout(
+      {
+        controlEnabled: true,
+        connected: true,
+        busy: false,
+        currentTip: '',
+        currentPosition: 'Home',
+        deckLayoutLive: true,
+        deckLayout: robo1Deck,
+      },
+      'right'
+    );
+    expect(liveOverride[3].slotCount).toBe(0);
+    expect(liveOverride[4].kind).toBe('jar');
+    expect(liveOverride[6].kind).toBe('bottle');
   });
 
   it('assigns deck positions correctly within capacity', () => {
@@ -35,7 +65,7 @@ describe('Deck Geometry & Timing Models', () => {
       R2: { dilution_level: 0 },
       R3_N: { dilution_level: 1 },
     };
-    const layout = assignDeckPositions('left', stocks);
+    const layout = assignDeckPositions('right', stocks);
     expect(layout.positions_fit).toBe(true);
     expect((stocks.R1 as any).breadboard_plate_id).toBe(3);
     expect((stocks.R1 as any).container_id).toBe(0);
@@ -158,9 +188,9 @@ describe('Deck Geometry & Timing Models', () => {
     expect(sCheck?.status).toBe('ok');
   });
 
-  it('warns when Roboski#1 (right hood) uses water or DMSO with 50 µL empty-mode transfers', () => {
+  it('warns when Roboski#1 (left hood) uses water or DMSO with 50 µL empty-mode transfers', () => {
     const run = buildRun({
-      hood: 'right',
+      hood: 'left',
       vialVolume: 500,
       threshold: 10,
       dilutionFactor: 5,
@@ -223,14 +253,30 @@ describe('Deck Geometry & Timing Models', () => {
     expect(plan.ok).toBe(true);
   });
 
-  it('auto-corrects bottle plates (plate3-5) to bottle kind and ignores dead volume when 0 mL solvent is required', () => {
-    const layout = assignDeckPositions('left', {}, {
+  it('auto-corrects solvent container kind per hood deck layout and ignores dead volume when 0 mL solvent is required', () => {
+    const rightLayout = assignDeckPositions('right', {}, {
       solventPlate: 4,
-      solventKind: 'jar', // stale jar setting on a bottle plate
+      solventKind: 'jar', // stale jar setting on Right hood bottle plate4
       solventPos: 0,
       stockPlates: [3, 4, 5],
     });
-    expect(layout.solvent_kind).toBe('bottle');
+    expect(rightLayout.solvent_kind).toBe('bottle');
+
+    const leftJarLayout = assignDeckPositions('left', {}, {
+      solventPlate: 4,
+      solventKind: 'bottle', // stale bottle setting on Left hood jar plate4
+      solventPos: 0,
+      stockPlates: [5, 6],
+    });
+    expect(leftJarLayout.solvent_kind).toBe('jar');
+
+    const leftBottleLayout = assignDeckPositions('left', {}, {
+      solventPlate: 6,
+      solventKind: 'jar', // stale jar setting on Left hood bottle plate6
+      solventPos: 0,
+      stockPlates: [5, 6],
+    });
+    expect(leftBottleLayout.solvent_kind).toBe('bottle');
 
     const checks = computePreFlightChecks({
       stocks: {},
@@ -250,7 +296,7 @@ describe('Deck Geometry & Timing Models', () => {
 
     // Full run where two reagents fill 100% of vial -> 0 solvent needed -> 0 solventRecommendedMl, no Low liquid warning
     const run = buildRun({
-      hood: 'left',
+      hood: 'right',
       vialVolume: 500,
       threshold: 10,
       dilutionFactor: 5,

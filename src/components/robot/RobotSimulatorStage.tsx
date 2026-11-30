@@ -336,7 +336,7 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
             }}
           >
             <strong style={{ color: 'var(--fg)', fontSize: '12.5px' }}>
-              Top-Down Breadboard Map ({snapshot.hood === 'right' ? 'Robowski#1' : 'Robowski#2'})
+              Top-Down Breadboard Map ({snapshot.hood === 'left' ? 'Roboski#1' : 'Robowski#2'})
             </strong>
             <span>Click any bottle, jar, or vial to inspect volume &amp; Z</span>
           </div>

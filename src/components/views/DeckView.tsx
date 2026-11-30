@@ -13,6 +13,7 @@ import {
   getSolventTipHtml,
   robotProfileForHood,
 } from '../../engine';
+import { defaultDeckLayoutForHood, formatDeckSummary } from '../../engine/robotDeckLayout';
 
 export const DeckView: React.FC = () => {
   const {
@@ -83,6 +84,10 @@ export const DeckView: React.FC = () => {
   );
 
   const dp = state.deckPlates || defaultPlates(state.hood);
+  const hoodDeck = defaultDeckLayoutForHood(state.hood);
+  const hoodJarPlates = hoodDeck.filter((p) => p.slotCount > 0 && p.kind === 'jar');
+  const hoodBottlePlates = hoodDeck.filter((p) => p.slotCount > 0 && p.kind === 'bottle');
+  const hoodSolventPlates = [...hoodBottlePlates, ...hoodJarPlates].sort((a, b) => a.plateId - b.plateId);
   const isConfirmed = platesOk();
   const t = run.tipCounts;
   const rt = run.runtime;
@@ -119,7 +124,7 @@ export const DeckView: React.FC = () => {
             >
               Arduino {profile.arduinoPort} · Balance {profile.balancePort} · Trash (
               {profile.trashXy[0]}, {profile.trashXy[1]}) · Park ({profile.idleXy[0]},{' '}
-              {profile.idleXy[1]}) · Breadboard: plate0–2 vials · plate3–5 bottles · plate6–7 jars
+              {profile.idleXy[1]}) · Breadboard: {formatDeckSummary(defaultDeckLayoutForHood(state.hood))}
             </div>
           </div>
 
@@ -132,7 +137,7 @@ export const DeckView: React.FC = () => {
                 setPath('deckPlates', null);
               }}
             >
-              Robowski#2 (Left)
+              Roboski#1 (Left)
             </button>
             <button
               type="button"
@@ -142,7 +147,7 @@ export const DeckView: React.FC = () => {
                 setPath('deckPlates', null);
               }}
             >
-              Roboski#1 (Right)
+              Robowski#2 (Right)
             </button>
           </div>
         </div>
@@ -502,9 +507,8 @@ export const DeckView: React.FC = () => {
       <div className="card" style={{ marginBottom: '20px' }}>
         <h2>Plate numbers</h2>
         <p className="sub">
-          Which deck plates hold the stocks and the solvent. On both hoods,{' '}
-          <span className="mono">plate3–5</span> are 8-bottle holders and{' '}
-          <span className="mono">plate6–7</span> are 2-jar holders.
+          Which deck plates hold the stocks and the solvent. For {profile.label}:{' '}
+          <span className="mono">{formatDeckSummary(hoodDeck)}</span>.
         </p>
 
         {/* Plate confirmation banner */}
@@ -556,14 +560,11 @@ export const DeckView: React.FC = () => {
               value={run.deck.solvent_kind}
               onChange={(e) => {
                 const kind = e.target.value as 'jar' | 'bottle';
-                const nextPlate =
-                  kind === 'jar'
-                    ? run.deck.solvent_plate >= 6
-                      ? run.deck.solvent_plate
-                      : 6
-                    : run.deck.solvent_plate <= 5
-                    ? run.deck.solvent_plate
-                    : 3;
+                const matching = kind === 'jar' ? hoodJarPlates : hoodBottlePlates;
+                const keepCurrent = matching.some((p) => p.plateId === run.deck.solvent_plate);
+                const nextPlate = keepCurrent
+                  ? run.deck.solvent_plate
+                  : matching[0]?.plateId ?? (kind === 'jar' ? 6 : 5);
                 setPath('deckPlates', {
                   ...dp,
                   solventKind: kind,
@@ -572,8 +573,12 @@ export const DeckView: React.FC = () => {
                 });
               }}
             >
-              <option value="jar">Jar 100 mL (plate6–7)</option>
-              <option value="bottle">Bottle 20/40 mL (plate3–5)</option>
+              <option value="jar">
+                Jar 100 mL ({hoodJarPlates.map((p) => `plate${p.plateId}`).join(', ') || 'plate6–7'})
+              </option>
+              <option value="bottle">
+                Bottle 20/40 mL ({hoodBottlePlates.map((p) => `plate${p.plateId}`).join(', ') || 'plate3–5'})
+              </option>
             </select>
           </div>
 
@@ -583,7 +588,9 @@ export const DeckView: React.FC = () => {
               value={run.deck.solvent_plate}
               onChange={(e) => {
                 const nextPlate = +e.target.value;
-                const nextKind: 'jar' | 'bottle' = nextPlate >= 6 ? 'jar' : 'bottle';
+                const plInfo = hoodDeck.find((p) => p.plateId === nextPlate);
+                const nextKind: 'jar' | 'bottle' =
+                  plInfo?.kind === 'jar' ? 'jar' : 'bottle';
                 const nextPos =
                   nextKind === 'jar'
                     ? Math.min(1, dp.solventPos || 0)
@@ -596,9 +603,9 @@ export const DeckView: React.FC = () => {
                 });
               }}
             >
-              {[3, 4, 5, 6, 7].map((p) => (
-                <option key={p} value={p}>
-                  plate{p} ({p >= 6 ? 'jar' : 'bottle'})
+              {hoodSolventPlates.map((pl) => (
+                <option key={pl.plateId} value={pl.plateId}>
+                  plate{pl.plateId} ({pl.kind})
                 </option>
               ))}
             </select>
@@ -625,8 +632,9 @@ export const DeckView: React.FC = () => {
         <div style={{ marginTop: '14px' }}>
           <span className="lbl">Bottle plates for stocks (filled in this order)</span>
           <div className="seg" role="group" aria-label="Stock plates">
-            {[3, 4, 5, 6].map((p) => {
-              const curPlates = dp.stockPlates || [3, 4, 5];
+            {hoodBottlePlates.map((pl) => {
+              const p = pl.plateId;
+              const curPlates = dp.stockPlates || hoodBottlePlates.map((b) => b.plateId);
               const on = run.deck.plates.includes(p);
               return (
                 <button

@@ -8,6 +8,7 @@ modules so every safety guard can be verified without touching a live robot.
 
 from __future__ import annotations
 
+import copy
 import os
 import sys
 import threading
@@ -489,6 +490,40 @@ class TestRobotPcAgentSafety(unittest.TestCase):
         self.assertFalse(r4["ok"])
         self.assertIn("crash", r4["humanMessage"].lower())
 
+    def test_find_zeus_dir_and_accurate_import_error_reporting(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nested = root / "robowski_project" / "sub" / "zeus-pipetter"
+            nested.mkdir(parents=True)
+            (nested / "breadboard.py").write_text("X = 1\n", encoding="utf-8")
+            (nested / "pipetter.py").write_text("import nonexistent_lab_driver_xyz\n", encoding="utf-8")
+            (nested / "zeus.py").write_text("Z = 1\n", encoding="utf-8")
+
+            # 1. Recursive discovery finds nested zeus-pipetter even when pointed at top repo folder with quotes
+            agent = self._make_agent(
+                enable_hardware=True,
+                relay_token="secret-token",
+                repo_path=f'"{root}"',
+            )
+            found = agent._find_zeus_dir()
+            self.assertEqual(found, nested.resolve())
+
+            # 2. Missing third-party import reports the actual missing module & PYTHON_EXE hint (NOT 'could not find main.py')
+            orig_cwd = os.getcwd()
+            try:
+                with self.assertRaises(RuntimeError) as ctx:
+                    agent._connect_hardware_only()
+            finally:
+                os.chdir(orig_cwd)
+                for mod_name in ("breadboard", "pipetter", "zeus"):
+                    sys.modules.pop(mod_name, None)
+            err_msg = str(ctx.exception)
+            self.assertIn("nonexistent_lab_driver_xyz", err_msg)
+            self.assertIn("PYTHON_EXE=", err_msg)
+            self.assertNotIn("Could not find Robowski's", err_msg)
+
 
 class TestBackendRelayHardening(unittest.TestCase):
     """Tests app.py relay endpoints directly when FastAPI is installed in the test Python env."""
@@ -685,5 +720,743 @@ class TestBackendRelayHardening(unittest.TestCase):
             self.assertEqual(cmd_resp_holder["resp"].json().get("state"), "cancelled")
 
 
+class TestRobowskiScriptRunner(unittest.TestCase):
+    def test_script_param_validation_and_security_guards(self) -> None:
+        import base64
+
+        fake_xlsx_b64 = base64.b64encode(b"PK\x03\x04dummy-xlsx-content").decode("ascii")
+
+        # Valid main_auto_liquid_height with upload
+        clean = robot_safety.validate_robot_command_params(
+            "run_robowski_script",
+            {
+                "script": "main_auto_liquid_height",
+                "excel_source": "upload",
+                "excel_filename": "my_run.xlsx",
+                "excel_base64": fake_xlsx_b64,
+                "plate_barcodes": "1, 2",
+                "plate_dilution": "0, 0",
+                "reaction_temperature": 25.5,
+                "initial_level_source": "liquid_surface_height",
+            },
+        )
+        self.assertEqual(clean["script"], "main_auto_liquid_height")
+        self.assertEqual(clean["plate_barcodes"], "1,2")
+        self.assertEqual(clean["initial_level_source"], "liquid_surface_height")
+
+        # Reject unknown script / injection attempt
+        with self.assertRaises(ValueError):
+            robot_safety.validate_robot_command_params(
+                "run_robowski_script", {"script": "evil.py; rm -rf /", "excel_source": "none"}
+            )
+
+        # Reject path traversal in existing Excel path
+        with self.assertRaises(ValueError):
+            robot_safety.validate_robot_command_params(
+                "run_robowski_script",
+                {"script": "main", "excel_source": "existing", "excel_rel_path": "../../secret.xlsx"},
+            )
+
+        # Reject non-ZIP upload disguised as .xlsx
+        with self.assertRaises(ValueError):
+            robot_safety.validate_robot_command_params(
+                "run_robowski_script",
+                {
+                    "script": "main",
+                    "excel_source": "upload",
+                    "excel_filename": "fake.xlsx",
+                    "excel_base64": base64.b64encode(b"not a zip file").decode("ascii"),
+                },
+            )
+
+        # Reject measure_spectrum without blanking confirmation
+        with self.assertRaises(ValueError):
+            robot_safety.validate_robot_command_params(
+                "run_robowski_script",
+                {"script": "measure_spectrum", "match_uuid": False, "blanking_confirmed": False},
+            )
+
+        # Accept measure_spectrum without Excel when match_uuid=False and blanking confirmed
+        spec_clean = robot_safety.validate_robot_command_params(
+            "run_robowski_script",
+            {
+                "script": "measure_spectrum",
+                "match_uuid": False,
+                "blanking_confirmed": True,
+                "start_id": 2,
+                "end_id": 10,
+                "only_do_ids": "2, 5, 8",
+            },
+        )
+        self.assertEqual(spec_clean["only_do_ids"], "2,5,8")
+
+    def test_headless_shim_drives_all_four_scripts_1_to_1(self) -> None:
+        import json
+        import tempfile
+        import robowski_script_runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            zeus_dir = Path(tmp) / "zeus-pipetter"
+            zeus_dir.mkdir()
+            out_json = Path(tmp) / "captured.json"
+
+            # Synthetic 1-to-1 copy of main_auto_liquid_height.py prompts
+            (zeus_dir / "main_auto_liquid_height.py").write_text(
+                f"""
+import json, PySimpleGUI as sg
+ev1, v1 = sg.Window('Excel file path', [[sg.Input(key='-FILE_PATH-')]]).read()
+ev2, _ = sg.Window('Check the input', [[sg.Button('Yes, proceed')]]).read()
+ev3, v3 = sg.Window('Initial liquid level', [[sg.Radio('vol', 'SRC', key='volume')]]).read()
+ev4, _ = sg.Window('Check stock solution volumes', [[sg.Table(values=[['subA', 3, 0]], headings=['substance', 'plate', 'container'])], [sg.Button('Yes, proceed')]]).read()
+with open({str(out_json)!r}, 'w') as f:
+    json.dump({{'ev1': ev1, 'v1': v1, 'ev2': ev2, 'ev3': ev3, 'v3': v3, 'ev4': ev4}}, f)
+""",
+                encoding="utf-8",
+            )
+
+            # Synthetic 1-to-1 copy of main.py prompts
+            (zeus_dir / "main.py").write_text(
+                f"""
+import json, PySimpleGUI as sg
+ev1, v1 = sg.Window('Excel file path', [[sg.Input(key='-FILE_PATH-')]]).read()
+ev2, v2 = sg.Window('Yes or No Input', [[sg.Text('Check liquid surface height in vials?')]]).read()
+ev3, _ = sg.Window('Time Delay Option', [[sg.Text('Do you need delay between substances?')]]).read()
+ev4, v4 = sg.Window('Substance Delays', [[sg.Input(key='solvent')], [sg.Input(key='A_1')]]).read()
+ev5, _ = sg.Window('Pipetting Method Selection', [[sg.Button('x', key='by_vial')]]).read()
+with open({str(out_json)!r}, 'w') as f:
+    json.dump({{'ev1': ev1, 'v1': v1, 'v2': v2, 'ev3': ev3, 'v4': v4, 'ev5': ev5}}, f)
+""",
+                encoding="utf-8",
+            )
+
+            # Synthetic 1-to-1 copy of diluter.py prompts
+            (zeus_dir / "diluter.py").write_text(
+                f"""
+import json, PySimpleGUI as sg
+ev1, v1 = sg.Window('Crude Volume Input', [[sg.InputText(key='CRUDE_VOL')]]).read()
+ev2, v2 = sg.Window('Excel file', [[sg.Input()]]).read()
+ev3, v3 = sg.Window('Dilution', [[sg.Text('Which plate do you want to dilute?')]]).read()
+ev4, v4 = sg.Window('Dilution', [[sg.Text('Dilute 2 times for plate 1.')], [sg.Text('What is the second destination plate?')]]).read()
+ev5, v5 = sg.Window('Volume Input', [[sg.InputText(key='VOLUME1')]]).read()
+ev6, v6 = sg.Window('Event ID Setup', [[sg.InputText(key='A_start_alpha')]]).read()
+ev7, _ = sg.Window('Visible / Invisible Element Demo', [[sg.Text('Dilution summary, check carefully!')]]).read()
+with open({str(out_json)!r}, 'w') as f:
+    json.dump({{'v1': v1, 'v2': str(v2[0]), 'v3': v3[0], 'v4': [v4[0], v4[1]], 'v5': v5, 'v6_vals': [int(x) for x in v6.values()], 'ev7': ev7}}, f)
+""",
+                encoding="utf-8",
+            )
+
+            # Synthetic 1-to-1 copy of measure_spectrum.py prompts
+            (zeus_dir / "measure_spectrum.py").write_text(
+                f"""
+import json, PySimpleGUI as sg
+ev1, _ = sg.Window('Yes or No', [[sg.Text('Do you need spectrum match to UUID?')]]).read()
+ev2, v2 = sg.Window('Excel file', [[sg.Input()]]).read()
+ev3, v3 = sg.Window('Plate barcode', [[sg.Input()]]).read()
+ev4, v4 = sg.Window('Yes or No Input', [[sg.Text('Wash Nanodrop pedestal?')]]).read()
+ev5, _ = sg.Window('Yes or No', [[sg.Text('Have you prepared the software and done blanking?')]]).read()
+ev6, v6 = sg.Window('Dilution', [[sg.Text('Please enter the starting and ending id.')]]).read()
+with open({str(out_json)!r}, 'w') as f:
+    json.dump({{'ev1': ev1, 'excel': v2[0], 'pb': v3[0], 'wash': v4['yes'], 'ev5': ev5, 'ids': [v6[0], v6[1], v6[2]]}}, f)
+""",
+                encoding="utf-8",
+            )
+
+            orig_cwd = os.getcwd()
+            try:
+                # 1. main_auto_liquid_height
+                rc = robowski_script_runner.run_robowski_script(
+                    {
+                        "script": "main_auto_liquid_height",
+                        "zeus_dir": str(zeus_dir),
+                        "excel_path": "/tmp/run1.xlsx",
+                        "plate_barcodes": "1,2",
+                        "plate_dilution": "0,0",
+                        "reaction_temperature": 30,
+                        "initial_level_source": "liquid_surface_height",
+                    }
+                )
+                self.assertEqual(rc, 0)
+                d1 = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertEqual(d1["v1"]["-FILE_PATH-"], "/tmp/run1.xlsx")
+                self.assertEqual(d1["v1"]["-PLATE_BARCODES-"], "1,2")
+                self.assertTrue(d1["v3"]["liquid_surface_height"])
+                self.assertEqual(d1["ev4"], "Yes, proceed")
+
+                # 2. main.py
+                rc = robowski_script_runner.run_robowski_script(
+                    {
+                        "script": "main",
+                        "zeus_dir": str(zeus_dir),
+                        "excel_path": "/tmp/run2.xlsx",
+                        "check_liquid_height": True,
+                        "enable_time_delay": True,
+                        "substance_delays": {"solvent": 0, "A_1": 5},
+                        "pipetting_method": "by_vial",
+                    }
+                )
+                self.assertEqual(rc, 0)
+                d2 = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertTrue(d2["v2"]["yes"])
+                self.assertEqual(d2["ev3"], "YES")
+                self.assertEqual(d2["v4"]["A_1"], "5")
+                self.assertEqual(d2["ev5"], "by_vial")
+
+                # 3. diluter.py
+                rc = robowski_script_runner.run_robowski_script(
+                    {
+                        "script": "diluter",
+                        "zeus_dir": str(zeus_dir),
+                        "excel_path": "/tmp/run3.xlsx",
+                        "crude_volume_ul": 450,
+                        "source_plate_barcode": 7,
+                        "dest_barcode_0": 8,
+                        "dest_barcode_1": 9,
+                        "dilution_volumes": [400, 50, 0, 900, 100, 0],
+                    }
+                )
+                self.assertEqual(rc, 0)
+                d3 = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertEqual(d3["v1"]["CRUDE_VOL"], "450")
+                self.assertEqual(d3["v3"], "7")
+                self.assertEqual(d3["v4"], ["8", "9"])
+                self.assertEqual(d3["v5"]["VOLUME4"], "900")
+                self.assertEqual(len(d3["v6_vals"]), 12)
+                self.assertEqual(d3["ev7"], "Correct, proceed!")
+
+                # 4. measure_spectrum.py
+                rc = robowski_script_runner.run_robowski_script(
+                    {
+                        "script": "measure_spectrum",
+                        "zeus_dir": str(zeus_dir),
+                        "excel_path": "/tmp/run4.xlsx",
+                        "match_uuid": True,
+                        "plate_barcode": 12,
+                        "wash_pedestal": False,
+                        "blanking_confirmed": True,
+                        "start_id": 1,
+                        "end_id": 20,
+                        "only_do_ids": "1,3,5",
+                    }
+                )
+                self.assertEqual(rc, 0)
+                d4 = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertEqual(d4["ev1"], "Yes")
+                self.assertEqual(d4["pb"], "12")
+                self.assertFalse(d4["wash"])
+                self.assertEqual(d4["ev5"], "Yes")
+                self.assertEqual(d4["ids"], ["1", "20", "1,3,5"])
+            finally:
+                os.chdir(orig_cwd)
+                sys.modules.pop("PySimpleGUI", None)
+
+    def test_agent_launches_streams_and_stops_script_subprocess(self) -> None:
+        import base64
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            zeus_dir = Path(tmp) / "zeus-pipetter"
+            zeus_dir.mkdir()
+            data_dir = Path(tmp) / "data"
+            data_dir.mkdir()
+            (zeus_dir / "main.py").write_text(
+                "import time\nprint('HELLO_FROM_MAIN', flush=True)\ntime.sleep(30)\n",
+                encoding="utf-8",
+            )
+            # Mark folder as valid zeus_dir (requires pipetter.py + zeus.py + breadboard.py)
+            (zeus_dir / "pipetter.py").write_text("# stub\n", encoding="utf-8")
+            (zeus_dir / "zeus.py").write_text("# stub\n", encoding="utf-8")
+            (zeus_dir / "breadboard.py").write_text("# stub\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"ROBOCHEM_DATA_PATH": str(data_dir)}):
+                agent = robot_pc_agent.RobotPcAgent(
+                    server_url="http://localhost:8000",
+                    enable_hardware=True,
+                    repo_path=str(zeus_dir),
+                    relay_token="test-relay",
+                    control_pin="123456",
+                )
+                fake_xlsx_b64 = base64.b64encode(b"PK\x03\x04fake-workbook").decode("ascii")
+                res = agent.execute_command(
+                    "cmd-script-1",
+                    "run_robowski_script",
+                    {
+                        "script": "main",
+                        "excel_source": "upload",
+                        "excel_filename": "smoke.xlsx",
+                        "excel_base64": fake_xlsx_b64,
+                        "plate_barcodes": "1",
+                        "plate_dilution": "0",
+                        "reaction_temperature": 25,
+                    },
+                    verified_relay=True,
+                )
+                self.assertTrue(res["ok"], res)
+                self.assertTrue(agent._is_script_running())
+
+                # Wait briefly for stdout line to arrive
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    sr = agent.hw.get("scriptRun") or {}
+                    if any("HELLO_FROM_MAIN" in ln for ln in sr.get("logTail", [])):
+                        break
+                    time.sleep(0.1)
+                self.assertTrue(
+                    any("HELLO_FROM_MAIN" in ln for ln in (agent.hw.get("scriptRun") or {}).get("logTail", []))
+                )
+
+                # Conflicting hardware move must be blocked while script runs
+                blocked = agent.execute_command("cmd-blocked", "move_idle", {}, verified_relay=True)
+                self.assertFalse(blocked["ok"])
+                self.assertEqual(blocked.get("error"), "Script active")
+
+                # Stop script immediately
+                stopped = agent.execute_command("cmd-stop", "stop_robowski_script", {}, verified_relay=True)
+                self.assertTrue(stopped["ok"])
+                self.assertFalse(agent._is_script_running())
+                self.assertEqual((agent.hw.get("scriptRun") or {}).get("state"), "stopped")
+
+    def test_any_robot_path_custom_save_dir_and_system_path_guards(self) -> None:
+        import base64
+        import tempfile
+
+        fake_xlsx_b64 = base64.b64encode(b"PK\x03\x04custom-workbook").decode("ascii")
+
+        # Reject OS system paths & UNC paths
+        for bad_path in (
+            r"C:\Windows\System32\run.xlsx",
+            r"\\evil-server\share\run.xlsx",
+            "/etc/run.xlsx",
+            r"C:\Users\Roboski2\..\Windows\run.xlsx",
+        ):
+            with self.assertRaises(ValueError):
+                robot_safety.validate_robot_command_params(
+                    "run_robowski_script",
+                    {"script": "main", "excel_source": "robot_path", "excel_full_path": bad_path},
+                )
+        with self.assertRaises(ValueError):
+            robot_safety.validate_robot_command_params(
+                "run_robowski_script",
+                {
+                    "script": "main",
+                    "excel_source": "upload",
+                    "excel_filename": "a.xlsx",
+                    "excel_base64": fake_xlsx_b64,
+                    "save_dir": r"C:\Windows\Temp",
+                },
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            external_dir = Path(tmp) / "desktop_anywhere"
+            external_dir.mkdir()
+            ext_xlsx = external_dir / "my_exp.xlsx"
+            ext_xlsx.write_bytes(b"PK\x03\x04valid-external-xlsx")
+
+            custom_save_dir = Path(tmp) / "my_custom_save_location"
+            data_dir = Path(tmp) / "data"
+            data_dir.mkdir()
+
+            with mock.patch.dict(os.environ, {"ROBOCHEM_DATA_PATH": str(data_dir)}):
+                agent = robot_pc_agent.RobotPcAgent(
+                    server_url="http://localhost:8000",
+                    enable_hardware=True,
+                    relay_token="test-relay",
+                    control_pin="123456",
+                )
+                # 1. Run an .xlsx from ANY non-system folder in place
+                resolved = agent._prepare_script_excel_path(
+                    {"excel_source": "robot_path", "excel_full_path": f'"{ext_xlsx}"'}
+                )
+                self.assertEqual(Path(resolved).resolve(), ext_xlsx.resolve())
+
+                # 2. Save uploaded recipe into a user-chosen custom folder
+                saved = agent._prepare_script_excel_path(
+                    {
+                        "excel_source": "upload",
+                        "excel_filename": "amidation.xlsx",
+                        "excel_base64": fake_xlsx_b64,
+                        "save_dir": str(custom_save_dir),
+                    }
+                )
+                saved_path = Path(saved).resolve()
+                self.assertTrue(saved_path.is_file())
+                self.assertEqual(saved_path.parent, custom_save_dir.resolve())
+
+    def test_dilution_sheet_validation_and_xlsx_writer(self) -> None:
+        import tempfile
+
+        valid_rows = [
+            {
+                "substance": "reaction_crude",
+                "breadboard_plate_id": 0,
+                "container_id": 0,
+                "solvent": "ethanol",
+                "density": 0.789,
+                "volume": 500,
+                "liquid_surface_height": 2112,
+                "pipetting_mode": "empty",
+            },
+            {
+                "substance": "diluting_solvent_0",
+                "breadboard_plate_id": 6,
+                "container_id": 0,
+                "solvent": "ethanol",
+                "density": 0.789,
+                "volume": 80000,
+                "liquid_surface_height": 1743,
+                "pipetting_mode": "empty",
+            },
+            {
+                "substance": "diluting_solvent_1",
+                "breadboard_plate_id": 6,
+                "container_id": 1,
+                "solvent": "MeCN",
+                "density": 0.786,
+                "volume": 60000,
+                "liquid_surface_height": 1837,
+                "pipetting_mode": "empty",
+            },
+        ]
+
+        # Valid diluter payload with dilution_sheet_rows
+        clean = robot_safety.validate_robot_command_params(
+            "run_robowski_script",
+            {
+                "script": "diluter",
+                "excel_source": "existing",
+                "excel_rel_path": "exp1.xlsx",
+                "crude_volume_ul": 500,
+                "source_plate_barcode": 1,
+                "dest_barcode_0": 2,
+                "dest_barcode_1": 3,
+                "dilution_volumes": [0, 50, 950, 0, 50, 950],
+                "update_dilution_sheet": True,
+                "dilution_sheet_rows": valid_rows,
+            },
+        )
+        self.assertTrue(clean["update_dilution_sheet"])
+        self.assertEqual(len(clean["dilution_sheet_rows"]), 3)
+        self.assertEqual(clean["dilution_sheet_rows"][2]["solvent"], "MeCN")
+
+        # Missing diluting_solvent_1 must fail validation
+        with self.assertRaises(ValueError):
+            robot_safety.validate_robot_command_params(
+                "run_robowski_script",
+                {
+                    "script": "diluter",
+                    "excel_source": "existing",
+                    "excel_rel_path": "exp1.xlsx",
+                    "dilution_volumes": [0, 50, 950, 0, 0, 0],
+                    "dilution_sheet_rows": valid_rows[:2],
+                },
+            )
+
+        # Invalid container_id on jar plate6 (max is 1) must fail validation
+        bad_jar = [dict(valid_rows[0]), dict(valid_rows[1], container_id=5), dict(valid_rows[2])]
+        with self.assertRaises(ValueError):
+            robot_safety.validate_robot_command_params(
+                "run_robowski_script",
+                {
+                    "script": "diluter",
+                    "excel_source": "existing",
+                    "excel_rel_path": "exp1.xlsx",
+                    "dilution_volumes": [0, 50, 950, 0, 0, 0],
+                    "dilution_sheet_rows": bad_jar,
+                },
+            )
+
+        # If openpyxl is available, verify writing & preserving other sheets
+        if robot_pc_agent.openpyxl is not None:
+            with tempfile.TemporaryDirectory() as tmp:
+                wb_path = Path(tmp) / "run_test.xlsx"
+                wb = robot_pc_agent.openpyxl.Workbook()
+                ws = wb.active
+                ws.title = "reactions_with_run_info"
+                ws.append(["local_index", "global_index"])
+                ws.append([0, 0])
+                wb.save(wb_path)
+                wb.close()
+
+                agent = robot_pc_agent.RobotPcAgent(
+                    server_url="http://localhost:8000",
+                    enable_hardware=True,
+                    relay_token="test-relay",
+                    control_pin="123456",
+                )
+                summary = agent._write_dilution_sheet_to_xlsx(str(wb_path), clean["dilution_sheet_rows"])
+                self.assertIn("diluting_solvent_0=ethanol@plate6:0", summary)
+
+                wb2 = robot_pc_agent.openpyxl.load_workbook(wb_path, data_only=True)
+                try:
+                    self.assertIn("reactions_with_run_info", wb2.sheetnames)
+                    self.assertIn("stock_solutions_dilution", wb2.sheetnames)
+                    dws = wb2["stock_solutions_dilution"]
+                    drows = list(dws.iter_rows(values_only=True))
+                    self.assertEqual(
+                        list(drows[0]),
+                        [
+                            "substance",
+                            "breadboard_plate_id",
+                            "container_id",
+                            "solvent",
+                            "density",
+                            "volume",
+                            "liquid_surface_height",
+                            "pipetting_mode",
+                        ],
+                    )
+                    self.assertEqual(len(drows), 4)
+                    self.assertEqual(drows[2][0], "diluting_solvent_0")
+                    self.assertEqual(drows[2][1], 6)
+                    self.assertEqual(drows[3][3], "MeCN")
+                finally:
+                    wb2.close()
+
+    def test_native_multi_stage_diluter_validation_and_execution(self):
+        # 1) Validation checks: valid 2-stage serial dilution (20x * 25x = 500x) with >1000 uL solvent pass splitting
+        valid_params = {
+            "crude_volume_ul": 500,
+            "wells": [0, 1, 2],
+            "stages": [
+                {
+                    "label": "Stage 1 (20x)",
+                    "src_plate": 0,
+                    "dst_plate": 1,
+                    "aliquot_ul": 50,
+                    "solvent_ul": 1200,  # >1000 uL -> auto-splits into 2 x 600 uL passes
+                    "pre_dilute_source_ul": 0,
+                    "solvent": "ethanol",
+                    "source_kind": "jar",
+                    "source_plate": 6,
+                    "source_pos": 0,
+                    "source_fill_ml": 85,
+                    "dispense_order": "solvent_first",
+                    "prewet": True,
+                    "mix_after": True,
+                    "mix_cycles": 3,
+                    "fresh_tip_per_vial": True,
+                },
+                {
+                    "label": "Stage 2 (25x)",
+                    "src_plate": 1,
+                    "dst_plate": 2,
+                    "aliquot_ul": 40,
+                    "solvent_ul": 960,
+                    "pre_dilute_source_ul": 0,
+                    "solvent": "MeCN",
+                    "source_kind": "jar",
+                    "source_plate": 6,
+                    "source_pos": 1,
+                    "source_fill_ml": 80,
+                    "dispense_order": "solvent_first",
+                    "prewet": True,
+                    "mix_after": True,
+                    "mix_cycles": 2,
+                    "fresh_tip_per_vial": True,
+                },
+            ],
+            "drop_tip_at_end": True,
+        }
+        clean = robot_safety.validate_robot_command_params("native_dilute_start", valid_params)
+        self.assertEqual(len(clean["stages"]), 2)
+        self.assertEqual(clean["wells"], [0, 1, 2])
+
+        # Reject destination vial overflow (>2000 uL)
+        bad_overflow = copy.deepcopy(valid_params)
+        bad_overflow["stages"][0]["aliquot_ul"] = 500
+        bad_overflow["stages"][0]["solvent_ul"] = 1600
+        with self.assertRaises(ValueError):
+            robot_safety.validate_robot_command_params("native_dilute_start", bad_overflow)
+
+        # Reject same src & dst plate
+        bad_same_plate = copy.deepcopy(valid_params)
+        bad_same_plate["stages"][0]["dst_plate"] = 0
+        with self.assertRaises(ValueError):
+            robot_safety.validate_robot_command_params("native_dilute_start", bad_same_plate)
+
+        # Reject jar placed on bottle slot plate3
+        bad_jar_slot = copy.deepcopy(valid_params)
+        bad_jar_slot["stages"][0]["source_plate"] = 3
+        with self.assertRaises(ValueError):
+            robot_safety.validate_robot_command_params("native_dilute_start", bad_jar_slot)
+
+        # 2) Execute full 2-stage dilution in simulate dry-run mode on RobotPcAgent
+        agent = robot_pc_agent.RobotPcAgent(
+            server_url="http://localhost:8000",
+            enable_hardware=True,
+            relay_token="test-relay",
+            control_pin="123456",
+            simulate=True,
+        )
+        init_res = agent.execute_command("init-nd", "init_hardware", {}, supplied_pin="123456")
+        self.assertTrue(init_res["ok"])
+
+        start_res = agent.execute_command("run-nd", "native_dilute_start", valid_params, supplied_pin="123456")
+        self.assertTrue(start_res["ok"], start_res)
+        self.assertTrue(start_res["executed"])
+
+        # Wait up to 4s for dry-run worker thread to complete cleanly
+        for _ in range(80):
+            nd_state = agent.hw.get("nativeDilution")
+            if isinstance(nd_state, dict) and not nd_state.get("active"):
+                break
+            time.sleep(0.05)
+
+        nd_final = agent.hw.get("nativeDilution")
+        self.assertIsNotNone(nd_final)
+        self.assertEqual(nd_final["state"], "completed", nd_final)
+        self.assertEqual(nd_final["completedOps"], nd_final["totalOps"])
+        self.assertEqual(nd_final["stages"][0]["stageFactor"], 25.0)
+        self.assertEqual(nd_final["stages"][1]["stageFactor"], 25.0)
+        self.assertEqual(nd_final["stages"][1]["cumulativeFactor"], 625.0)
+        self.assertEqual(agent.hw["currentTip"], "")
+
+    def test_dynamic_deck_layout_introspection_and_validation(self) -> None:
+        # Roboski#1 (left hood) offline layout: plate0-2 vials, plate3 removed, plate4 jars, plate5-6 bottles
+        brb1 = robot_pc_agent._SimBreadboard("Roboski#1")
+        layout1 = robot_safety.introspect_deck_layout(brb1)
+        self.assertEqual(len(layout1), 8)
+        self.assertEqual(layout1[3]["slotCount"], 0)
+        self.assertEqual(layout1[3]["label"], "plate3 (Removed)")
+        self.assertEqual(layout1[4]["kind"], "jar")
+        self.assertEqual(layout1[4]["slotCount"], 2)
+        self.assertEqual(layout1[4]["label"], "plate4 (Jars 0–1)")
+        self.assertEqual(layout1[5]["kind"], "bottle")
+        self.assertEqual(layout1[5]["slotCount"], 8)
+        self.assertEqual(layout1[6]["kind"], "bottle")
+        self.assertEqual(layout1[6]["slotCount"], 8)
+
+        # Validation with Roboski#1 rejects removed plate3, allows jar 1 on plate4 and bottle 7 on plate6
+        with self.assertRaises(ValueError):
+            robot_safety.validate_robot_command_params(
+                "move_to_container",
+                {"plate_id": 3, "container_id": 0},
+                deck_layout=layout1,
+            )
+
+        ok_p4 = robot_safety.validate_robot_command_params(
+            "move_to_container",
+            {"plate_id": 4, "container_id": 1},
+            deck_layout=layout1,
+        )
+        self.assertEqual(ok_p4["container_id"], 1)
+
+        ok_p6 = robot_safety.validate_robot_command_params(
+            "move_to_container",
+            {"plate_id": 6, "container_id": 7},
+            deck_layout=layout1,
+        )
+        self.assertEqual(ok_p6["container_id"], 7)
+
+        # Robowski#2 (right hood): plate3-5 bottles (0-7), plate6-7 jars (0-1)
+        brb2 = robot_pc_agent._SimBreadboard("Robowski#2")
+        layout2 = robot_safety.introspect_deck_layout(brb2)
+        self.assertEqual(layout2[3]["kind"], "bottle")
+        self.assertEqual(layout2[3]["label"], "plate3 (Bottles 0–7)")
+        self.assertEqual(layout2[6]["kind"], "jar")
+        self.assertEqual(layout2[6]["slotCount"], 2)
+        with self.assertRaises(ValueError):
+            robot_safety.validate_robot_command_params(
+                "move_to_container",
+                {"plate_id": 6, "container_id": 7},
+                deck_layout=layout2,
+            )
+
+        # Custom live breadboard object (e.g. 96-well plate3 + 20-tube plate7) is introspected dynamically
+        class _CustomLivePlate:
+            def __init__(self, count: int, ctype: str):
+                self.containers = [type("C", (), {"name": ctype})() for _ in range(count)]
+
+        class _CustomLiveBrb:
+            def __init__(self):
+                self.plate_list = [
+                    _CustomLivePlate(54, "vial_2ml"),
+                    _CustomLivePlate(54, "vial_2ml"),
+                    _CustomLivePlate(54, "vial_2ml"),
+                    _CustomLivePlate(96, "well_bio"),
+                    _CustomLivePlate(8, "bottle_20ml"),
+                    _CustomLivePlate(8, "bottle_20ml"),
+                    _CustomLivePlate(2, "jar_100ml"),
+                    _CustomLivePlate(20, "tube_1500ul"),
+                ]
+
+        live_layout = robot_safety.introspect_deck_layout(_CustomLiveBrb())
+        self.assertEqual(live_layout[3]["kind"], "well")
+        self.assertEqual(live_layout[3]["slotCount"], 96)
+        self.assertEqual(live_layout[7]["kind"], "tube")
+        self.assertEqual(live_layout[7]["slotCount"], 20)
+        ok_live = robot_safety.validate_robot_command_params(
+            "move_to_container",
+            {"plate_id": 3, "container_id": 95},
+            deck_layout=live_layout,
+        )
+        self.assertEqual(ok_live["container_id"], 95)
+
+    def test_windows_config_file_detection_and_relay_unlock(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            # 1. Windows Explorer hidden-extension double suffix + missing scheme + KEY=VALUE
+            (d / "server_url.txt.txt").write_bytes(
+                "server_url = my-lab-pc.ts.net/\r\n".encode("utf-8-sig")
+            )
+            # 2. PowerShell UTF-16LE redirection for robot_pin.txt with quotes
+            (d / "robot_pin.txt").write_bytes('"LabPin2026"\r\n'.encode("utf-16"))
+            # 3. Bare filename without .txt extension for relay_token
+            (d / "relay_token").write_text("RELAY_TOKEN=shared-secret-xyz\n", encoding="utf-8")
+            # 4. Folder path with spaces & quotes in robowski_folder.txt.txt
+            (d / "robowski_folder.txt.txt").write_text(
+                '"C:\\Users\\Lab\\robowski\\zeus-pipetter\\main.py"\n', encoding="utf-8"
+            )
+
+            self.assertEqual(
+                robot_pc_agent._normalize_server_url(
+                    robot_safety.read_config_text_file("server_url.txt", [d])
+                ),
+                "https://my-lab-pc.ts.net",
+            )
+            self.assertEqual(robot_safety.read_config_text_file("robot_pin.txt", [d]), "LabPin2026")
+            self.assertEqual(robot_safety.read_config_text_file("relay_token.txt", [d]), "shared-secret-xyz")
+            self.assertEqual(
+                robot_safety.read_config_text_file("robowski_folder.txt", [d]),
+                "C:\\Users\\Lab\\robowski\\zeus-pipetter\\main.py",
+            )
+
+            # Local IP without scheme should get http://, URLs with ?query=param stay intact
+            self.assertEqual(
+                robot_pc_agent._normalize_server_url("192.168.1.50:8000/"),
+                "http://192.168.1.50:8000",
+            )
+            (d / "url_q.txt").write_text("https://pc.ts.net/api?k=1\n", encoding="utf-8")
+            self.assertEqual(
+                robot_safety.read_config_text_file("url_q.txt", [d]),
+                "https://pc.ts.net/api?k=1",
+            )
+
+        # RobotPcAgent launched via .bat (enable_hardware=False) with ONLY relay_token.txt
+        # must auto-enable signed hardware control; --read-only keeps it locked
+        with mock.patch.object(robot_pc_agent, "_read_optional_text_file", return_value=""):
+            agent_relay = robot_pc_agent.RobotPcAgent(
+                server_url="https://lab-pc.ts.net",
+                enable_hardware=False,
+                relay_token="shared-secret-xyz",
+                control_pin="",
+            )
+            self.assertTrue(agent_relay.enable_hardware)
+
+            agent_ro = robot_pc_agent.RobotPcAgent(
+                server_url="https://lab-pc.ts.net",
+                enable_hardware=False,
+                relay_token="shared-secret-xyz",
+                control_pin="",
+                read_only=True,
+            )
+            self.assertFalse(agent_ro.enable_hardware)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+

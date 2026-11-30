@@ -27,15 +27,16 @@ import {
   ShieldAlert,
   Smartphone,
   Sparkles,
+  Square,
+  Terminal,
   Trash2,
   Volume2,
   VolumeX,
+  Waves,
   Wrench,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import {
-  DILUTER_SOLVENTS,
-  calculateDiluterPlan,
   robotProfileForHood,
   surfaceHeight,
   volumeFromSurfaceHeight,
@@ -51,15 +52,21 @@ import {
 import { BenchsidePhoneRemote } from '../robot/BenchsidePhoneRemote';
 import { ClickableDeckMap } from '../robot/ClickableDeckMap';
 import { NanoDropPanel } from '../robot/NanoDropPanel';
+import { NativeDiluterPanel } from '../robot/NativeDiluterPanel';
 import { PreRunChecklist } from '../robot/PreRunChecklist';
 import { QuickTransferCard } from '../robot/QuickTransferCard';
 import { RobotSimulatorStage } from '../robot/RobotSimulatorStage';
+import { ScriptRunnerPanel } from '../robot/ScriptRunnerPanel';
 import {
   RobotSimulator,
   buildPlannedReactionSteps,
   type SimSnapshot,
   type SimSpeed,
 } from '../../engine/robotSimulator';
+import {
+  getMaxSlotForDeckPlate,
+  resolveActiveDeckLayout,
+} from '../../engine/robotDeckLayout';
 
 const STATUS_META: Record<
   RobotLiveStatus['state'] | 'disconnected',
@@ -198,6 +205,9 @@ export const RobotView: React.FC = () => {
   const isConnected = Boolean(backendStatus?.connected && backendUrl);
   const profile = robotProfileForHood(state.hood);
 
+  // 4-tab coherent robot workflow: Reaction -> Dilution -> Spectrum -> Manual & Tools
+  const [robotSubTab, setRobotSubTab] = useState<'reaction' | 'dilution' | 'spectrum' | 'manual'>('reaction');
+
   // Live monitor state
   const [liveStatus, setLiveStatus] = useState<RobotLiveStatus | null>(null);
   const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
@@ -283,6 +293,7 @@ export const RobotView: React.FC = () => {
         setReplayProgress(null);
         setReplayingPlan(false);
         replayAbortRef.current = false;
+        setRobotSubTab('manual');
         toast('Simulation Mode ON — all buttons now control the virtual deck only (no hardware motion).');
       } else {
         replayAbortRef.current = true;
@@ -413,16 +424,6 @@ export const RobotView: React.FC = () => {
     volSolventToC: 950,
   }));
 
-  const diluterPlan = useMemo(() => calculateDiluterPlan(diluterInput), [diluterInput]);
-
-  const maxSlotForPlate = targetPlate <= 2 ? 53 : targetPlate <= 5 ? 7 : 1;
-
-  useEffect(() => {
-    if (targetSlot > maxSlotForPlate) {
-      setTargetSlot(0);
-    }
-  }, [maxSlotForPlate, targetSlot]);
-
   const refreshStatus = useCallback(
     async (silent = false) => {
       if (!isConnected || !backendUrl) {
@@ -446,13 +447,19 @@ export const RobotView: React.FC = () => {
     refreshStatus(false);
   }, [refreshStatus]);
 
+  const fastPolling = Boolean(
+    liveStatus?.hardware?.scriptRun?.active ||
+      liveStatus?.hardware?.plateTransfer?.active ||
+      liveStatus?.hardware?.nativeDilution?.active
+  );
+
   useEffect(() => {
     if (!isConnected || !autoRefresh) return;
     const id = window.setInterval(() => {
       refreshStatus(true);
-    }, 5000);
+    }, fastPolling ? 1800 : 5000);
     return () => window.clearInterval(id);
-  }, [isConnected, autoRefresh, refreshStatus]);
+  }, [isConnected, autoRefresh, fastPolling, refreshStatus]);
 
   const runCommand = useCallback(
     async (command: string, params: Record<string, any> = {}): Promise<RobotCommandResult> => {
@@ -499,6 +506,55 @@ export const RobotView: React.FC = () => {
             sim.finishPlateTransfer(
               'completed',
               `[SIM] Completed all ${pairs.length} wells (plate${started.config.srcPlate} → plate${started.config.dstPlate}).`
+            );
+            syncSimState();
+          })();
+
+          return startRes;
+        }
+
+        if (command === 'native_dilute_start') {
+          const started = sim.initNativeDilutionJob(params);
+          syncSimState();
+          if (!started.ok || !started.ops) {
+            const failRes: RobotCommandResult = {
+              ok: false,
+              executed: false,
+              command,
+              humanMessage: `[SIM] ${started.error || 'Could not start virtual native dilution.'}`,
+              pythonSnippet: '# Virtual simulation — native dilution blocked',
+              error: started.error,
+              hardware: sim.getHardwareSnapshot(),
+            };
+            setLastCmdResult(failRes);
+            toast(failRes.humanMessage);
+            return failRes;
+          }
+          const startRes: RobotCommandResult = {
+            ok: true,
+            executed: true,
+            command,
+            humanMessage: `[SIM] Started virtual ${Array.isArray(params.stages) ? params.stages.length : 1}-stage dilution (${started.ops.length} ops).`,
+            pythonSnippet: '# Virtual simulation — native multi-stage dilution',
+            hardware: sim.getHardwareSnapshot(),
+          };
+          setLastCmdResult(startRes);
+          toast(startRes.humanMessage);
+
+          void (async () => {
+            const ops = started.ops!;
+            for (let idx = 0; idx < ops.length; idx += 1) {
+              while (sim.isNativeDilutionPaused()) {
+                await new Promise((resolve) => window.setTimeout(resolve, 150));
+              }
+              await simDelay();
+              const { continueJob } = sim.advanceNativeDilutionStep(ops[idx]);
+              syncSimState();
+              if (!continueJob) return;
+            }
+            sim.finishNativeDilution(
+              'completed',
+              `[SIM] Completed all ${ops.length} dilution operations cleanly.`
             );
             syncSimState();
           })();
@@ -890,33 +946,44 @@ export const RobotView: React.FC = () => {
     { tipType: '1000ul' as const, remaining: 96, total: 96, used: 0 },
   ];
 
-  const diluterPythonSnippet = useMemo(() => {
-    const lines = [
-      `# Paste into zeus-pipetter/diluter.py (${diluterInput.vialCount} vials, ${diluterInput.crudeVolumeUl} µL crude in Plate A)`,
-      diluterPlan.pythonVolumesLine,
-      `solvent0 = '${diluterInput.solvent0}'  # jar on plate${diluterInput.solvent0JarPlate}, pos ${diluterInput.solvent0JarPos} (fill >= ${diluterPlan.solvent0WithDeadMl} mL)`,
-    ];
-    if (diluterInput.enableSecondStage) {
-      lines.push(
-        `solvent1 = '${diluterInput.solvent1}'  # jar on plate${diluterInput.solvent1JarPlate}, pos ${diluterInput.solvent1JarPos} (fill >= ${diluterPlan.solvent1WithDeadMl} mL)`
-      );
+  const activeDeckLayout = useMemo(
+    () => resolveActiveDeckLayout(hw, state.hood),
+    [hw, state.hood]
+  );
+  const maxSlotForPlate = getMaxSlotForDeckPlate(activeDeckLayout, targetPlate);
+
+  useEffect(() => {
+    const cur = activeDeckLayout.find((p) => p.plateId === targetPlate);
+    if (activeDeckLayout.length > 0 && (!cur || cur.slotCount <= 0)) {
+      const firstActive =
+        activeDeckLayout.find((p) => p.slotCount > 0 && p.kind === 'bottle') ||
+        activeDeckLayout.find((p) => p.slotCount > 0);
+      if (firstActive) setTargetPlate(firstActive.plateId);
     }
-    lines.push(
-      `# Result: Plate B = ${diluterPlan.totalFactorB}x diluted (${diluterPlan.plateBFinalUl} µL/vial)` +
-        (diluterInput.enableSecondStage
-          ? ` | Plate C = ${diluterPlan.totalFactorC}x diluted (${diluterPlan.plateCFinalUl} µL/vial)`
-          : '')
-    );
-    return lines.join('\n');
-  }, [diluterInput, diluterPlan]);
+  }, [activeDeckLayout, targetPlate]);
+
+  useEffect(() => {
+    if (targetSlot > maxSlotForPlate) {
+      setTargetSlot(0);
+    }
+  }, [maxSlotForPlate, targetSlot]);
+
+  const activeScript = hw?.scriptRun?.active ? hw.scriptRun : null;
+  const activeScriptTab: 'reaction' | 'dilution' | 'spectrum' =
+    activeScript?.script === 'diluter'
+      ? 'dilution'
+      : activeScript?.script === 'measure_spectrum'
+      ? 'spectrum'
+      : 'reaction';
 
   return (
     <div className="wrap robot-page">
-      {/* 1. ALWAYS-VISIBLE PLAIN-ENGLISH LIVE STATUS BANNER */}
+      {/* 1. COMPACT ALWAYS-VISIBLE TOP STATUS, PIN & STOP BAR */}
       <div
         className="card"
         style={{
-          marginBottom: '20px',
+          marginBottom: '14px',
+          padding: '14px 16px',
           background: statusStyle.bg,
           borderColor: statusStyle.border,
         }}
@@ -925,161 +992,167 @@ export const RobotView: React.FC = () => {
           style={{
             display: 'flex',
             justifyContent: 'space-between',
-            alignItems: 'flex-start',
-            gap: '16px',
+            alignItems: 'center',
+            gap: '12px',
             flexWrap: 'wrap',
           }}
         >
-          <div style={{ flex: '1 1 260px', minWidth: 0 }}>
+          {/* Left: Clean status summary + inline telemetry */}
+          <div style={{ flex: '1 1 300px', minWidth: 0 }}>
             <div
               style={{
                 display: 'flex',
                 alignItems: 'center',
                 gap: '8px',
-                fontSize: '12.5px',
+                fontSize: '12px',
                 fontWeight: 700,
                 color: statusStyle.color,
-                marginBottom: '4px',
+                flexWrap: 'wrap',
               }}
             >
               {stateKey === 'running' ? (
-                <Activity size={16} />
+                <Activity size={15} />
               ) : stateKey === 'waiting_user' ? (
-                <PauseCircle size={16} />
+                <PauseCircle size={15} />
               ) : stateKey === 'error' ? (
-                <AlertOctagon size={16} />
+                <AlertOctagon size={15} />
               ) : stateKey === 'idle' ? (
-                <CheckCircle2 size={16} />
+                <CheckCircle2 size={15} />
               ) : (
-                <Server size={16} />
+                <Server size={15} />
               )}
               <span>{statusStyle.label}</span>
               <span style={{ color: 'var(--mut)', fontWeight: 500 }}>
                 · {liveStatus?.robotName || profile.pipetterName}
                 {liveStatus?.relaySource === 'robot_pc_agent'
                   ? liveStatus.agentOnline
-                    ? ' · Live from Robot PC helper'
-                    : ' · Robot PC helper paused'
+                    ? ' · Robot PC online'
+                    : ' · Robot PC paused'
                   : ''}
               </span>
               {liveStatus?.lastUpdatedIso && (
                 <span style={{ color: 'var(--mut)', fontWeight: 400 }}>
-                  · updated {formatTimeAgo(liveStatus.secondsAgo)}
+                  · {formatTimeAgo(liveStatus.secondsAgo)}
                 </span>
               )}
             </div>
 
-            <h2 style={{ margin: '0 0 4px 0', fontSize: '20px' }}>{headline}</h2>
-            <p style={{ margin: 0, fontSize: '13.5px', color: 'var(--fg2)', lineHeight: 1.45 }}>
-              {detail}
-            </p>
-
-            {/* Plain-language at-a-glance facts strip */}
             <div
               style={{
-                marginTop: '10px',
-                fontSize: '12.5px',
+                fontSize: '16px',
+                fontWeight: 700,
+                marginTop: '3px',
+                lineHeight: 1.3,
+              }}
+            >
+              {headline}
+            </div>
+
+            <div
+              style={{
+                marginTop: '4px',
+                fontSize: '12px',
                 color: 'var(--fg2)',
                 display: 'flex',
                 flexWrap: 'wrap',
-                gap: '6px 14px',
+                gap: '4px 10px',
               }}
             >
               <span>
-                <strong>Tip on arm:</strong>{' '}
-                {hw?.currentTip ? hw.currentTip.replace('ul', ' µL') : 'None'}
+                Tip:{' '}
+                <strong className="mono">
+                  {hw?.currentTip ? hw.currentTip.replace('ul', ' µL') : 'None'}
+                </strong>
               </span>
-              <span>·</span>
+              <span aria-hidden="true">·</span>
               <span>
-                <strong>Arm position:</strong> {hw?.currentPosition || 'Unknown / parked'}
-              </span>
-              <span>·</span>
-              <span>
-                <strong>Control mode:</strong>{' '}
-                {simMode
-                  ? 'Virtual Simulator (no hardware motion)'
-                  : hw?.controlEnabled
-                  ? hw?.pinProtected
-                    ? 'PIN-protected live buttons'
-                    : 'Live buttons enabled'
-                  : 'Safe read-only monitor'}
+                Arm: <strong>{hw?.currentPosition || 'Parked / idle'}</strong>
               </span>
               {activeRun && (
                 <>
-                  <span>·</span>
+                  <span aria-hidden="true">·</span>
                   <span>
-                    <strong>Vials done:</strong>{' '}
-                    <span className="mono">
-                      {activeRun.completedVials} / {activeRun.totalVials} ({activeRun.percentComplete}
-                      %)
-                    </span>
+                    Vials:{' '}
+                    <strong className="mono" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                      {activeRun.completedVials}/{activeRun.totalVials} ({activeRun.percentComplete}%)
+                    </strong>
                   </span>
+                </>
+              )}
+              {!isConnected && !simMode && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span style={{ color: 'var(--mut)' }}>{detail}</span>
                 </>
               )}
             </div>
           </div>
 
-          {/* Right side quick actions */}
+          {/* Right: Always-reachable PIN + Simulation + Alerts + Refresh + Software Stop */}
           <div
             className="robot-banner-actions"
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}
+            style={{ display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap' }}
           >
+            {isConnected && !simMode && (
+              <div
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                title="Control PIN required to run scripts or move the robot"
+              >
+                <Lock size={13} style={{ color: 'var(--mut)', flexShrink: 0 }} />
+                <input
+                  type="password"
+                  value={controlPin}
+                  onChange={(e) => setControlPin(e.target.value)}
+                  placeholder="Control PIN"
+                  autoComplete="off"
+                  aria-label="Robot Control PIN"
+                  style={{
+                    width: '126px',
+                    height: '30px',
+                    padding: '0 8px',
+                    borderRadius: '6px',
+                    border: '1px solid var(--line)',
+                    background: 'var(--panel)',
+                    color: 'var(--fg)',
+                    fontSize: '12px',
+                  }}
+                />
+              </div>
+            )}
+
             <button
               type="button"
               className={simMode ? 'btn sm pri' : 'btn sm'}
               onClick={handleToggleSimMode}
-              title="Practice commands, transfers, and full runs on a 1-to-1 virtual deck with crash and overflow detection"
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '5px',
-                borderColor: simMode ? 'var(--acc)' : undefined,
-              }}
+              title="Practice commands and full runs on a 1-to-1 virtual deck with zero hardware motion"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', whiteSpace: 'nowrap' }}
             >
               <FlaskConical size={13} />
-              <span>{simMode ? 'Exit Simulation' : 'Simulation Mode'}</span>
+              <span>{simMode ? 'Exit Simulation' : 'Simulation'}</span>
             </button>
 
             {!isConnected ? (
               <button
                 type="button"
-                className="btn pri"
+                className="btn sm pri"
                 onClick={() => setBackendPanelOpen(true)}
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', whiteSpace: 'nowrap' }}
               >
-                <Server size={14} />
+                <Server size={13} />
                 <span>Connect Lab PC</span>
               </button>
             ) : (
               <>
-                <label
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '6px',
-                    fontSize: '12px',
-                    color: 'var(--fg2)',
-                    cursor: 'pointer',
-                    marginRight: '4px',
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={autoRefresh}
-                    onChange={(e) => setAutoRefresh(e.target.checked)}
-                  />
-                  Auto-refresh (5s)
-                </label>
-
                 <button
                   type="button"
                   className="btn sm"
                   onClick={toggleAlerts}
-                  title="Notify you on your desk PC when a run finishes, pauses, or tips run low"
+                  title="Desktop & sound alerts when runs finish, pause, or tips run low"
                   style={{
                     display: 'inline-flex',
                     alignItems: 'center',
-                    gap: '5px',
+                    gap: '4px',
+                    whiteSpace: 'nowrap',
                     borderColor: alertPrefs.enabled
                       ? 'color-mix(in srgb, var(--ok) 55%, var(--line))'
                       : undefined,
@@ -1087,36 +1160,19 @@ export const RobotView: React.FC = () => {
                   }}
                 >
                   {alertPrefs.enabled ? <Bell size={13} /> : <BellOff size={13} />}
-                  <span>Alerts {alertPrefs.enabled ? 'On' : 'Off'}</span>
+                  <span>{alertPrefs.enabled ? 'Alerts On' : 'Alerts'}</span>
                 </button>
 
                 {alertPrefs.enabled && (
-                  <>
-                    <button
-                      type="button"
-                      className="btn sm"
-                      onClick={() => setAlertPrefs((p) => ({ ...p, sound: !p.sound }))}
-                      title={alertPrefs.sound ? 'Mute alert chime' : 'Turn on alert chime'}
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                    >
-                      {alertPrefs.sound ? <Volume2 size={13} /> : <VolumeX size={13} />}
-                      <span>{alertPrefs.sound ? 'Chime' : 'Muted'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn sm"
-                      onClick={() =>
-                        fireRobotAlert(
-                          'Robowski Alerts Ready',
-                          'You will be alerted here when runs finish, pause, or tips run low.',
-                          'done'
-                        )
-                      }
-                      style={{ fontSize: '11.5px' }}
-                    >
-                      Test
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => setAlertPrefs((p) => ({ ...p, sound: !p.sound }))}
+                    title={alertPrefs.sound ? 'Mute chime' : 'Enable chime'}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                  >
+                    {alertPrefs.sound ? <Volume2 size={13} /> : <VolumeX size={13} />}
+                  </button>
                 )}
 
                 <button
@@ -1124,99 +1180,344 @@ export const RobotView: React.FC = () => {
                   className="btn sm"
                   disabled={loadingStatus}
                   onClick={() => refreshStatus(false)}
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                  title={autoRefresh ? 'Auto-refreshing every 5s (click to refresh now)' : 'Refresh status now'}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap' }}
                 >
                   <RefreshCw size={13} />
                   <span>{loadingStatus ? 'Checking…' : 'Refresh'}</span>
                 </button>
               </>
             )}
+
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => sendSoftwareStop()}
+              title="Immediately send a pre-emptive software stop to the robot and terminate any active script"
+              style={{
+                background: 'var(--bad)',
+                color: '#ffffff',
+                borderColor: 'var(--bad)',
+                fontWeight: 700,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '5px',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              <ShieldAlert size={13} />
+              <span>Software Stop</span>
+            </button>
           </div>
         </div>
 
-        {/* Run file selector when multiple run spreadsheets exist in ROBOCHEM_DATA_PATH */}
-        {isConnected && liveStatus && liveStatus.availableRuns.length > 0 && (
+        {/* Live running script notice bar (visible across all 4 sub-tabs) */}
+        {activeScript && (
           <div
             style={{
-              marginTop: '12px',
+              marginTop: '10px',
               paddingTop: '10px',
               borderTop: '1px solid var(--line2)',
               display: 'flex',
+              justifyContent: 'space-between',
               alignItems: 'center',
               gap: '10px',
               flexWrap: 'wrap',
               fontSize: '12.5px',
             }}
           >
-            <label htmlFor="robot-run-picker" style={{ fontWeight: 600, color: 'var(--fg2)' }}>
-              Watching experiment file:
-            </label>
-            <select
-              id="robot-run-picker"
-              value={selectedRunPath}
-              onChange={(e) => setSelectedRunPath(e.target.value)}
-              className="mono robot-select-full"
-              style={{
-                width: '100%',
-                maxWidth: '460px',
-                minWidth: 0,
-                height: '30px',
-                fontSize: '12px',
-                padding: '0 8px',
-                borderRadius: '6px',
-                border: '1px solid var(--line)',
-                background: 'var(--panel)',
-                color: 'var(--fg)',
-              }}
-            >
-              {liveStatus.availableRuns.map((r) => (
-                <option key={r.relativePath} value={r.relativePath}>
-                  {r.relativePath}
-                </option>
-              ))}
-            </select>
-            {activeRun?.plateBarcode && (
-              <span className="mono" style={{ color: 'var(--mut)', fontSize: '12px' }}>
-                Barcode: {activeRun.plateBarcode}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <Terminal size={14} style={{ color: 'var(--ok)' }} />
+              <strong className="mono">{activeScript.scriptFile}</strong>
+              <span style={{ color: 'var(--ok)', fontWeight: 600 }}>Running</span>
+              <span style={{ color: 'var(--fg2)' }}>· {activeScript.message}</span>
+            </div>
+            <div style={{ display: 'inline-flex', gap: '6px' }}>
+              {robotSubTab !== activeScriptTab && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => setRobotSubTab(activeScriptTab)}
+                >
+                  View Output
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => runCommand('stop_robowski_script', {})}
+                style={{
+                  background: 'var(--bad)',
+                  color: '#fff',
+                  borderColor: 'var(--bad)',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                }}
+              >
+                <Square size={11} />
+                <span>Stop Script</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Live running Native Dilution notice bar (visible across all 4 sub-tabs) */}
+        {hw?.nativeDilution?.active && (
+          <div
+            style={{
+              marginTop: '10px',
+              paddingTop: '10px',
+              borderTop: '1px solid var(--line2)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '10px',
+              flexWrap: 'wrap',
+              fontSize: '12.5px',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <Droplets size={14} style={{ color: 'var(--acc)' }} />
+              <strong>Native Dilution</strong>
+              <span style={{ color: hw.nativeDilution.state === 'paused' ? 'var(--warn)' : 'var(--ok)', fontWeight: 600 }}>
+                {hw.nativeDilution.state === 'paused' ? 'Paused' : 'Running'}
               </span>
-            )}
+              <span style={{ color: 'var(--fg2)' }}>· {hw.nativeDilution.message}</span>
+            </div>
+            <div style={{ display: 'inline-flex', gap: '6px' }}>
+              {robotSubTab !== 'dilution' && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => setRobotSubTab('dilution')}
+                >
+                  View Dilution
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => runCommand('native_dilute_stop', {})}
+                style={{
+                  background: 'var(--bad)',
+                  color: '#fff',
+                  borderColor: 'var(--bad)',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                }}
+              >
+                <Square size={11} />
+                <span>Stop After Well</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Simulation Mode quick jump when viewing non-manual tab */}
+        {simMode && robotSubTab !== 'manual' && (
+          <div
+            style={{
+              marginTop: '10px',
+              paddingTop: '8px',
+              borderTop: '1px solid var(--line2)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '10px',
+              flexWrap: 'wrap',
+              fontSize: '12px',
+              color: 'var(--fg2)',
+            }}
+          >
+            <span>
+              <strong>Simulation Mode is ON</strong> — script launches here show a dry-run preview without touching hardware.
+            </span>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => setRobotSubTab('manual')}
+            >
+              Open Virtual Deck
+            </button>
           </div>
         )}
       </div>
 
-      {/* 1B. INTERACTIVE 1-TO-1 VIRTUAL ROBOT SIMULATOR STAGE (when Simulation Mode is active) */}
-      {simMode && (
-        <RobotSimulatorStage
-          snapshot={simSnapshot}
-          speed={simSpeed}
-          onChangeSpeed={setSimSpeed}
-          hasPlannedRun={Boolean(run && run.rows && run.rows.length > 0)}
-          replayingPlan={replayingPlan}
-          replayProgress={replayProgress}
-          onStartPlanReplay={handleStartPlanReplay}
-          onStopPlanReplay={handleStopPlanReplay}
-          onResetDeck={handleResetSimDeck}
-          onClearLog={handleClearSimLog}
-          onSelectDeckSlot={(pl, sl) => {
-            setTargetPlate(pl);
-            setTargetSlot(sl);
-          }}
-        />
-      )}
+      {/* 2. CLEAN 4-TAB WORKFLOW NAVIGATION */}
+      <div
+        role="tablist"
+        aria-label="Robot workflow sections"
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '10px',
+          flexWrap: 'wrap',
+          marginBottom: '16px',
+          padding: '5px',
+          borderRadius: '10px',
+          background: 'var(--soft)',
+          border: '1px solid var(--line)',
+        }}
+      >
+        <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', flex: '1 1 auto' }}>
+          {(
+            [
+              { id: 'reaction', label: '1. Reaction', icon: <FlaskConical size={14} /> },
+              { id: 'dilution', label: '2. Dilution', icon: <Droplets size={14} /> },
+              { id: 'spectrum', label: '3. Spectrum', icon: <Waves size={14} /> },
+              { id: 'manual', label: '4. Manual & Tools', icon: <Wrench size={14} /> },
+            ] as const
+          ).map((t) => {
+            const active = robotSubTab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setRobotSubTab(t.id)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  padding: '8px 14px',
+                  borderRadius: '7px',
+                  border: active ? '1px solid var(--line)' : '1px solid transparent',
+                  background: active ? 'var(--panel)' : 'transparent',
+                  color: active ? 'var(--fg)' : 'var(--mut)',
+                  fontWeight: active ? 700 : 500,
+                  fontSize: '13px',
+                  cursor: 'pointer',
+                  whiteSpace: 'nowrap',
+                  boxShadow: active ? '0 1px 2px rgba(0,0,0,0.06)' : 'none',
+                  transition: 'background 0.15s ease, color 0.15s ease',
+                }}
+              >
+                <span style={{ color: active ? 'var(--acc)' : 'var(--mut)', display: 'inline-flex' }}>
+                  {t.icon}
+                </span>
+                <span>{t.label}</span>
+              </button>
+            );
+          })}
+        </div>
 
-      {/* 2. LIVE EXPERIMENT PROGRESS & TIP RACKS */}
-      <div className="grid eq" style={{ marginBottom: '20px' }}>
+        {isConnected && (
+          <label
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '6px',
+              fontSize: '11.5px',
+              color: 'var(--mut)',
+              padding: '0 8px',
+              cursor: 'pointer',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={autoRefresh}
+              onChange={(e) => setAutoRefresh(e.target.checked)}
+            />
+            <span>Auto-refresh</span>
+          </label>
+        )}
+      </div>
+
+      {/* =================================================================== */}
+      {/* TAB 1: REACTION (Checklist + main.py Runner + Live Progress + Tips) */}
+      {/* =================================================================== */}
+      {robotSubTab === 'reaction' && (
+        <>
+          <PreRunChecklist
+            isConnected={isConnected}
+            liveStatus={liveStatus}
+            hw={hw}
+            tipRacks={tipRacks}
+            run={run}
+            measuredBottleCount={measuredBottleCount}
+            totalCalibrationBottles={calibrationBottles.length}
+            cmdBusy={cmdBusy}
+            onReleaseUsb={() => runCommand('disconnect_hardware')}
+            onDropTip={() => runCommand('discard_tip')}
+            onOpenHeightWizard={() => {
+              setWizardOpen(true);
+              setRobotSubTab('manual');
+            }}
+          />
+
+          <div style={{ marginBottom: '20px' }}>
+            <ScriptRunnerPanel
+              mode="reaction"
+              state={state}
+              run={run}
+              hw={hw}
+              availableRuns={liveStatus?.availableRuns || []}
+              activeRunRelPath={activeRun?.relativePath}
+              diluterInput={diluterInput}
+              onChangeDiluterInput={setDiluterInput}
+              cmdBusy={cmdBusy}
+              simMode={simMode}
+              onRunCommand={async (command, params) => {
+                await runCommand(command, params);
+              }}
+              onToast={toast}
+            />
+          </div>
+
+          {/* LIVE EXPERIMENT PROGRESS & TIP RACKS */}
+          <div className="grid eq" style={{ marginBottom: '20px' }}>
         {/* Left: Live Plate & Stock Progress */}
         <div className="card" style={{ minWidth: 0 }}>
-          <h2 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Activity size={18} />
-            Live experiment progress
-          </h2>
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '10px',
+              flexWrap: 'wrap',
+              marginBottom: '8px',
+            }}
+          >
+            <h2 style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: 0 }}>
+              <Activity size={18} />
+              Live experiment progress
+            </h2>
+            {isConnected && liveStatus && liveStatus.availableRuns.length > 0 && (
+              <select
+                id="robot-run-picker"
+                aria-label="Watching experiment file"
+                value={selectedRunPath}
+                onChange={(e) => setSelectedRunPath(e.target.value)}
+                className="mono"
+                style={{
+                  maxWidth: '240px',
+                  height: '28px',
+                  fontSize: '11.5px',
+                  padding: '0 8px',
+                  borderRadius: '6px',
+                  border: '1px solid var(--line)',
+                  background: 'var(--soft)',
+                  color: 'var(--fg)',
+                }}
+              >
+                {liveStatus.availableRuns.map((r) => (
+                  <option key={r.relativePath} value={r.relativePath}>
+                    {r.relativePath}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
           {activeRun ? (
             <>
               <p className="sub" style={{ marginBottom: '12px' }}>
-                Reading <span className="mono">{activeRun.fileName}</span> directly from your
-                Robowski data folder.
+                Reading <span className="mono">{activeRun.fileName}</span>
+                {activeRun.plateBarcode ? ` · Barcode ${activeRun.plateBarcode}` : ''}
               </p>
 
               {/* Overall progress bar */}
@@ -1630,24 +1931,163 @@ export const RobotView: React.FC = () => {
           </div>
         </div>
       </div>
+        </>
+      )}
 
-      {/* 2.5 READY FOR MAIN.PY PRE-RUN CHECKLIST */}
-      <PreRunChecklist
-        isConnected={isConnected}
-        liveStatus={liveStatus}
-        hw={hw}
-        tipRacks={tipRacks}
-        run={run}
-        measuredBottleCount={measuredBottleCount}
-        totalCalibrationBottles={calibrationBottles.length}
-        cmdBusy={cmdBusy}
-        onReleaseUsb={() => runCommand('disconnect_hardware')}
-        onDropTip={() => runCommand('discard_tip')}
-        onOpenHeightWizard={() => setWizardOpen(true)}
-      />
+      {/* =================================================================== */}
+      {/* TAB 2: DILUTION (Native Multi-Stage Diluter + Legacy fallback)      */}
+      {/* =================================================================== */}
+      {robotSubTab === 'dilution' && (
+        <div style={{ marginBottom: '20px' }}>
+          <NativeDiluterPanel
+            liveStatus={liveStatus}
+            hw={hw}
+            deckLayout={activeDeckLayout}
+            defaultSolvent={run?.reactionSolvent || diluterInput.solvent0 || 'ethanol'}
+            defaultCrudeVolumeUl={diluterInput.crudeVolumeUl || 500}
+            defaultVialCount={run?.rows?.length || 54}
+            simMode={simMode}
+            isConnected={isConnected}
+            cmdBusy={cmdBusy}
+            onRunCommand={runCommand}
+          />
 
-      {/* 3. REPLICATED PYTHON ROBOT COMMANDS */}
-      <div className="card" style={{ marginBottom: '20px' }}>
+          <details
+            style={{
+              marginTop: '14px',
+              border: '1px solid var(--line)',
+              borderRadius: '10px',
+              background: 'var(--panel)',
+              padding: '10px 14px',
+            }}
+          >
+            <summary
+              style={{
+                cursor: 'pointer',
+                fontSize: '12.5px',
+                fontWeight: 600,
+                color: 'var(--fg2)',
+                listStyle: 'none',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+              }}
+            >
+              <span>Legacy diluter.py script runner (optional fallback)</span>
+              <span style={{ fontSize: '11.5px', color: 'var(--mut)' }}>Expand if you want the original Excel-based script</span>
+            </summary>
+            <div style={{ marginTop: '12px' }}>
+              <ScriptRunnerPanel
+                mode="diluter"
+                state={state}
+                run={run}
+                hw={hw}
+                availableRuns={liveStatus?.availableRuns || []}
+                activeRunRelPath={activeRun?.relativePath}
+                diluterInput={diluterInput}
+                onChangeDiluterInput={setDiluterInput}
+                cmdBusy={cmdBusy}
+                simMode={simMode}
+                onRunCommand={async (command, params) => {
+                  await runCommand(command, params);
+                }}
+                onToast={toast}
+              />
+            </div>
+          </details>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* TAB 3: SPECTRUM (measure_spectrum.py + NanoDrop Hardware & Viewer)  */}
+      {/* =================================================================== */}
+      {robotSubTab === 'spectrum' && (
+        <>
+          <div style={{ marginBottom: '20px' }}>
+            <ScriptRunnerPanel
+              mode="spectrum"
+              state={state}
+              run={run}
+              hw={hw}
+              availableRuns={liveStatus?.availableRuns || []}
+              activeRunRelPath={activeRun?.relativePath}
+              diluterInput={diluterInput}
+              onChangeDiluterInput={setDiluterInput}
+              cmdBusy={cmdBusy}
+              simMode={simMode}
+              onRunCommand={async (command, params) => {
+                await runCommand(command, params);
+              }}
+              onToast={toast}
+            />
+          </div>
+
+          <NanoDropPanel
+            hw={hw}
+            cmdBusy={cmdBusy}
+            onRunCommand={runCommand}
+            onToast={toast}
+          />
+        </>
+      )}
+
+      {/* =================================================================== */}
+      {/* TAB 4: MANUAL & TOOLS (Simulator + Jog + Wizard + Deck + Transfer)  */}
+      {/* =================================================================== */}
+      {robotSubTab === 'manual' && (
+        <>
+          {simMode ? (
+            <RobotSimulatorStage
+              snapshot={simSnapshot}
+              speed={simSpeed}
+              onChangeSpeed={setSimSpeed}
+              hasPlannedRun={Boolean(run && run.rows && run.rows.length > 0)}
+              replayingPlan={replayingPlan}
+              replayProgress={replayProgress}
+              onStartPlanReplay={handleStartPlanReplay}
+              onStopPlanReplay={handleStopPlanReplay}
+              onResetDeck={handleResetSimDeck}
+              onClearLog={handleClearSimLog}
+              onSelectDeckSlot={(pl, sl) => {
+                setTargetPlate(pl);
+                setTargetSlot(sl);
+              }}
+            />
+          ) : (
+            <div
+              className="card"
+              style={{
+                marginBottom: '16px',
+                padding: '12px 16px',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: '12px',
+                flexWrap: 'wrap',
+              }}
+            >
+              <div>
+                <div style={{ fontWeight: 700, fontSize: '13.5px' }}>
+                  Virtual 1-to-1 Robot Simulator
+                </div>
+                <div style={{ fontSize: '12px', color: 'var(--mut)', marginTop: '2px' }}>
+                  Dry-run your planned protocol, test jog/transfers, and catch collisions or overflows offline without touching hardware.
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn sm pri"
+                onClick={handleToggleSimMode}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+              >
+                <FlaskConical size={13} />
+                <span>Launch Virtual Simulator</span>
+              </button>
+            </div>
+          )}
+
+          {/* MANUAL ROBOT COMMANDS */}
+          <div className="card" style={{ marginBottom: '20px' }}>
         <div
           style={{
             display: 'flex',
@@ -1965,9 +2405,16 @@ export const RobotView: React.FC = () => {
               border: '1px solid var(--line)',
             }}
           >
-            <div style={{ fontWeight: 700, fontSize: '13px', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-              <Move size={14} />
-              <span>Move Arm to Deck &amp; Jog</span>
+            <div style={{ fontWeight: 700, fontSize: '13px', marginBottom: '8px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', flexWrap: 'wrap' }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                <Move size={14} />
+                <span>Move Arm to Deck &amp; Jog</span>
+              </span>
+              <span style={{ fontSize: '11px', fontWeight: 500, color: 'var(--mut)' }}>
+                {hw?.deckLayoutLive
+                  ? 'Live from breadboard.py'
+                  : `${profile.pipetterName} layout`}
+              </span>
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', marginBottom: '8px' }}>
               <select
@@ -1983,14 +2430,11 @@ export const RobotView: React.FC = () => {
                   fontSize: '12px',
                 }}
               >
-                <option value={0}>plate0 (Vials 0–53)</option>
-                <option value={1}>plate1 (Vials 0–53)</option>
-                <option value={2}>plate2 (Vials 0–53)</option>
-                <option value={3}>plate3 (Bottles 0–7)</option>
-                <option value={4}>plate4 (Bottles 0–7)</option>
-                <option value={5}>plate5 (Bottles 0–7)</option>
-                <option value={6}>plate6 (Jars 0–1)</option>
-                <option value={7}>plate7 (Jars 0–1)</option>
+                {activeDeckLayout.map((pl) => (
+                  <option key={pl.plateId} value={pl.plateId} disabled={pl.slotCount <= 0}>
+                    {pl.label}
+                  </option>
+                ))}
               </select>
               <input
                 type="number"
@@ -2682,6 +3126,7 @@ export const RobotView: React.FC = () => {
         {/* Clickable Breadboard Deck Map */}
         <ClickableDeckMap
           run={run}
+          deckLayout={activeDeckLayout}
           measuredSurfaceZ={state.measuredSurfaceZ}
           selectedPlate={targetPlate}
           selectedSlot={targetSlot}
@@ -2703,6 +3148,7 @@ export const RobotView: React.FC = () => {
           run={run}
           measuredSurfaceZ={state.measuredSurfaceZ}
           hw={hw}
+          deckLayout={activeDeckLayout}
           tipRacks={tipRacks}
           cmdBusy={cmdBusy}
           selectedPlate={targetPlate}
@@ -2765,432 +3211,9 @@ export const RobotView: React.FC = () => {
             )}
           </div>
         )}
-      </div>
-
-      {/* 3.5 NANODROP UV-VIS STUDIO (HARDWARE + XML VIEWER & DECONVOLUTION) */}
-      <NanoDropPanel
-        hw={hw}
-        cmdBusy={cmdBusy}
-        onRunCommand={runCommand}
-        onToast={toast}
-      />
-
-      {/* 4. POST-REACTION DILUTION PLANNER (diluter.py ONLY) */}
-      <div className="card">
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'flex-start',
-            gap: '12px',
-            flexWrap: 'wrap',
-            marginBottom: '12px',
-          }}
-        >
-          <div>
-            <h2 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <Droplets size={18} />
-              Post-Reaction Dilution Planner (<span className="mono">diluter.py</span>)
-            </h2>
-            <p className="sub" style={{ margin: '2px 0 0 0' }}>
-              Plans the exact 6-volume routine in <span className="mono">zeus-pipetter/diluter.py</span>{' '}
-              for transferring crude reactions from Plate A (plate0) into Plate B (plate1) and
-              optionally Plate C (plate2).
-            </p>
           </div>
-          <button
-            type="button"
-            className="btn sm pri"
-            onClick={() => copyText(diluterPythonSnippet, 'diluter.py volumes')}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-          >
-            <ClipboardCopy size={13} />
-            <span>Copy diluter.py snippet</span>
-          </button>
-        </div>
-
-        {/* Plate A baseline row */}
-        <div className="row" style={{ marginBottom: '12px' }}>
-          <div className="fld">
-            <label className="lbl">Vials to dilute (1–54)</label>
-            <input
-              type="number"
-              min={1}
-              max={54}
-              className="mono"
-              value={diluterInput.vialCount}
-              onChange={(e) =>
-                setDiluterInput((p) => ({
-                  ...p,
-                  vialCount: Math.max(1, Math.min(54, Math.round(Number(e.target.value) || 1))),
-                }))
-              }
-            />
-          </div>
-          <div className="fld">
-            <label className="lbl">Crude volume in Plate A (µL)</label>
-            <input
-              type="number"
-              min={0}
-              max={2000}
-              step={50}
-              className="mono"
-              value={diluterInput.crudeVolumeUl}
-              onChange={(e) =>
-                setDiluterInput((p) => ({
-                  ...p,
-                  crudeVolumeUl: Math.max(0, Number(e.target.value) || 0),
-                }))
-              }
-            />
-          </div>
-          <div className="fld">
-            <label className="lbl">Stage 1 solvent (A → B)</label>
-            <select
-              value={diluterInput.solvent0}
-              onChange={(e) => setDiluterInput((p) => ({ ...p, solvent0: e.target.value }))}
-            >
-              {DILUTER_SOLVENTS.map((s) => (
-                <option key={s} value={s}>
-                  {s}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="fld">
-            <label className="lbl">Stage 1 jar location</label>
-            <select
-              value={`${diluterInput.solvent0JarPlate}:${diluterInput.solvent0JarPos}`}
-              onChange={(e) => {
-                const [pl, pos] = e.target.value.split(':').map(Number);
-                setDiluterInput((p) => ({
-                  ...p,
-                  solvent0JarPlate: pl as 6 | 7,
-                  solvent0JarPos: pos as 0 | 1,
-                }));
-              }}
-            >
-              <option value="6:0">plate6 · jar 0</option>
-              <option value="6:1">plate6 · jar 1</option>
-              <option value="7:0">plate7 · jar 0</option>
-              <option value="7:1">plate7 · jar 1</option>
-            </select>
-          </div>
-        </div>
-
-        {/* Stage 1 volumes[0..2] */}
-        <div
-          style={{
-            padding: '12px 14px',
-            borderRadius: '8px',
-            background: 'var(--soft)',
-            border: '1px solid var(--line)',
-            marginBottom: '12px',
-          }}
-        >
-          <div style={{ fontWeight: 700, fontSize: '13px', marginBottom: '8px' }}>
-            Stage 1: Plate A (plate0) → Plate B (plate1)
-          </div>
-          <div className="row">
-            <div className="fld">
-              <label className="lbl">Step 0 · Solvent → Plate A (µL)</label>
-              <input
-                type="number"
-                min={0}
-                max={1999}
-                step={50}
-                className="mono"
-                value={diluterInput.volSolventToA}
-                onChange={(e) =>
-                  setDiluterInput((p) => ({
-                    ...p,
-                    volSolventToA: Math.max(0, Number(e.target.value) || 0),
-                  }))
-                }
-              />
-            </div>
-            <div className="fld">
-              <label className="lbl">Step 1 · Sample A → B (µL)</label>
-              <input
-                type="number"
-                min={0}
-                max={1999}
-                step={10}
-                className="mono"
-                value={diluterInput.volAToB}
-                onChange={(e) =>
-                  setDiluterInput((p) => ({
-                    ...p,
-                    volAToB: Math.max(0, Number(e.target.value) || 0),
-                  }))
-                }
-              />
-            </div>
-            <div className="fld">
-              <label className="lbl">Step 2 · Solvent → Plate B (µL)</label>
-              <input
-                type="number"
-                min={0}
-                max={1999}
-                step={50}
-                className="mono"
-                value={diluterInput.volSolventToB}
-                onChange={(e) =>
-                  setDiluterInput((p) => ({
-                    ...p,
-                    volSolventToB: Math.max(0, Number(e.target.value) || 0),
-                  }))
-                }
-              />
-            </div>
-          </div>
-        </div>
-
-        {/* Optional Stage 2 toggle */}
-        <label
-          className="chk"
-          style={{ display: 'flex', gap: '8px', cursor: 'pointer', marginBottom: '10px' }}
-        >
-          <input
-            type="checkbox"
-            checked={diluterInput.enableSecondStage}
-            onChange={(e) =>
-              setDiluterInput((p) => ({ ...p, enableSecondStage: e.target.checked }))
-            }
-          />
-          <span>Add Stage 2 serial dilution: Plate B (plate1) → Plate C (plate2)</span>
-        </label>
-
-        {diluterInput.enableSecondStage && (
-          <div
-            style={{
-              padding: '12px 14px',
-              borderRadius: '8px',
-              background: 'var(--soft)',
-              border: '1px solid var(--line)',
-              marginBottom: '12px',
-            }}
-          >
-            <div className="row" style={{ marginBottom: '8px' }}>
-              <div className="fld">
-                <label className="lbl">Stage 2 solvent (B → C)</label>
-                <select
-                  value={diluterInput.solvent1}
-                  onChange={(e) => setDiluterInput((p) => ({ ...p, solvent1: e.target.value }))}
-                >
-                  {DILUTER_SOLVENTS.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="fld">
-                <label className="lbl">Stage 2 jar location</label>
-                <select
-                  value={`${diluterInput.solvent1JarPlate}:${diluterInput.solvent1JarPos}`}
-                  onChange={(e) => {
-                    const [pl, pos] = e.target.value.split(':').map(Number);
-                    setDiluterInput((p) => ({
-                      ...p,
-                      solvent1JarPlate: pl as 6 | 7,
-                      solvent1JarPos: pos as 0 | 1,
-                    }));
-                  }}
-                >
-                  <option value="6:0">plate6 · jar 0</option>
-                  <option value="6:1">plate6 · jar 1</option>
-                  <option value="7:0">plate7 · jar 0</option>
-                  <option value="7:1">plate7 · jar 1</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="row">
-              <div className="fld">
-                <label className="lbl">Step 3 · Extra solvent → B (µL)</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={1999}
-                  step={50}
-                  className="mono"
-                  value={diluterInput.volSolventToBExtra}
-                  onChange={(e) =>
-                    setDiluterInput((p) => ({
-                      ...p,
-                      volSolventToBExtra: Math.max(0, Number(e.target.value) || 0),
-                    }))
-                  }
-                />
-              </div>
-              <div className="fld">
-                <label className="lbl">Step 4 · Sample B → C (µL)</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={1999}
-                  step={10}
-                  className="mono"
-                  value={diluterInput.volBToC}
-                  onChange={(e) =>
-                    setDiluterInput((p) => ({
-                      ...p,
-                      volBToC: Math.max(0, Number(e.target.value) || 0),
-                    }))
-                  }
-                />
-              </div>
-              <div className="fld">
-                <label className="lbl">Step 5 · Solvent → Plate C (µL)</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={1999}
-                  step={50}
-                  className="mono"
-                  value={diluterInput.volSolventToC}
-                  onChange={(e) =>
-                    setDiluterInput((p) => ({
-                      ...p,
-                      volSolventToC: Math.max(0, Number(e.target.value) || 0),
-                    }))
-                  }
-                />
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Warnings */}
-        {diluterPlan.warnings.length > 0 && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '12px' }}>
-            {diluterPlan.warnings.map((w, idx) => (
-              <div key={idx} className="issue bad">
-                <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: '1px' }} />
-                <span>{w}</span>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {/* Summary metrics bar */}
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 165px), 1fr))',
-            gap: '10px',
-            marginBottom: '14px',
-          }}
-        >
-          <div style={{ padding: '10px 12px', borderRadius: '8px', background: 'var(--soft)', border: '1px solid var(--line)' }}>
-            <div style={{ fontSize: '11.5px', color: 'var(--mut)' }}>Plate B dilution</div>
-            <div className="mono" style={{ fontSize: '18px', fontWeight: 700 }}>
-              {diluterPlan.totalFactorB}×
-            </div>
-            <div style={{ fontSize: '11.5px', color: 'var(--fg2)' }}>
-              {diluterPlan.plateBFinalUl} µL/vial final
-            </div>
-          </div>
-
-          {diluterInput.enableSecondStage && (
-            <div style={{ padding: '10px 12px', borderRadius: '8px', background: 'var(--soft)', border: '1px solid var(--line)' }}>
-              <div style={{ fontSize: '11.5px', color: 'var(--mut)' }}>Plate C dilution</div>
-              <div className="mono" style={{ fontSize: '18px', fontWeight: 700 }}>
-                {diluterPlan.totalFactorC}×
-              </div>
-              <div style={{ fontSize: '11.5px', color: 'var(--fg2)' }}>
-                {diluterPlan.plateCFinalUl} µL/vial final
-              </div>
-            </div>
-          )}
-
-          <div style={{ padding: '10px 12px', borderRadius: '8px', background: 'var(--soft)', border: '1px solid var(--line)' }}>
-            <div style={{ fontSize: '11.5px', color: 'var(--mut)' }}>Solvent jar fill</div>
-            <div className="mono" style={{ fontSize: '18px', fontWeight: 700 }}>
-              {diluterPlan.solvent0WithDeadMl} mL
-            </div>
-            <div style={{ fontSize: '11.5px', color: 'var(--fg2)' }}>
-              {diluterInput.solvent0} (incl. 7.4 mL dead)
-              {diluterInput.enableSecondStage && diluterPlan.solvent1TotalMl > 0
-                ? ` · Stage 2: ${diluterPlan.solvent1WithDeadMl} mL`
-                : ''}
-            </div>
-          </div>
-
-          <div style={{ padding: '10px 12px', borderRadius: '8px', background: 'var(--soft)', border: '1px solid var(--line)' }}>
-            <div style={{ fontSize: '11.5px', color: 'var(--mut)' }}>Tips &amp; run time</div>
-            <div className="mono" style={{ fontSize: '18px', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '5px' }}>
-              <Clock size={15} />
-              <span>{diluterPlan.estimatedLabel}</span>
-            </div>
-            <div className="mono" style={{ fontSize: '11.5px', color: 'var(--fg2)' }}>
-              50µL: {diluterPlan.tips[50]} · 300µL: {diluterPlan.tips[300]} · 1000µL:{' '}
-              {diluterPlan.tips[1000]}
-            </div>
-          </div>
-        </div>
-
-        {/* Step breakdown table */}
-        <div style={{ overflowX: 'auto', marginBottom: '12px' }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12.5px' }}>
-            <thead>
-              <tr style={{ borderBottom: '1px solid var(--line)', textAlign: 'left', color: 'var(--mut)', fontSize: '11.5px' }}>
-                <th style={{ padding: '7px 10px 7px 0' }}>Stage</th>
-                <th style={{ padding: '7px 10px' }}>Action</th>
-                <th style={{ padding: '7px 10px', textAlign: 'right' }}>Per Vial</th>
-                <th style={{ padding: '7px 10px', textAlign: 'right' }}>Total Liquid</th>
-                <th style={{ padding: '7px 10px', textAlign: 'right' }}>Tips Needed</th>
-              </tr>
-            </thead>
-            <tbody>
-              {diluterPlan.steps
-                .filter((s) => s.stage === 'A->B' || diluterInput.enableSecondStage)
-                .map((s) => (
-                  <tr
-                    key={`${s.stage}-${s.stepId}`}
-                    style={{
-                      borderBottom: '1px solid var(--line2)',
-                      opacity: s.active ? 1 : 0.45,
-                    }}
-                  >
-                    <td className="mono" style={{ padding: '7px 10px 7px 0' }}>
-                      {s.stage} #{s.stepId}
-                    </td>
-                    <td style={{ padding: '7px 10px' }}>{s.label}</td>
-                    <td className="mono" style={{ padding: '7px 10px', textAlign: 'right' }}>
-                      {s.active ? `${s.volumeUl} µL` : 'Skipped'}
-                    </td>
-                    <td className="mono" style={{ padding: '7px 10px', textAlign: 'right' }}>
-                      {s.active ? `${s.totalVolumeMl} mL` : '—'}
-                    </td>
-                    <td className="mono" style={{ padding: '7px 10px', textAlign: 'right' }}>
-                      {s.active && s.tipType
-                        ? `${s.tipsNeeded} × ${s.tipType.replace('ul', ' µL')}`
-                        : '0'}
-                    </td>
-                  </tr>
-                ))}
-            </tbody>
-          </table>
-        </div>
-
-        {/* Ready-to-copy Python snippet */}
-        <pre
-          className="mono"
-          style={{
-            margin: 0,
-            padding: '10px 12px',
-            borderRadius: '8px',
-            background: 'var(--soft)',
-            border: '1px solid var(--line)',
-            fontSize: '12px',
-            overflowX: 'auto',
-          }}
-        >
-          {diluterPythonSnippet}
-        </pre>
-      </div>
+        </>
+      )}
 
       {/* Mobile-only sticky benchside quick-dock (hidden on desktop PC) */}
       <div className="robot-mobile-dock" aria-label="Quick benchside mobile controls">

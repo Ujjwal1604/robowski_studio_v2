@@ -7,11 +7,14 @@ import {
   robotProfileForHood,
 } from './constants';
 import { surfaceHeightExact } from './deckTiming';
+import { defaultDeckLayoutForHood } from './robotDeckLayout';
 import type { RunResult } from '../types';
 import type {
   RobotCommandResult,
   RobotHardwareState,
   RobotLiveStatus,
+  RobotNativeDilutionStageProgress,
+  RobotNativeDilutionState,
   RobotPlatePreset,
   RobotPlateTransferState,
   RobotTipRackSummary,
@@ -343,6 +346,9 @@ export class RobotSimulator {
   private platePresets: RobotPlatePreset[] = [];
   private plateTransfer: RobotPlateTransferState | null = null;
   private plateTransferStopRequested = false;
+  private nativeDilution: RobotNativeDilutionState | null = null;
+  private nativeDilutionStopRequested = false;
+  private nativeDilutionPaused = false;
 
   private trail: SimTrailPoint[] = [];
   private accidents: SimAccident[] = [];
@@ -400,6 +406,9 @@ export class RobotSimulator {
     this.balanceMassMg = 0;
     this.plateTransfer = null;
     this.plateTransferStopRequested = false;
+    this.nativeDilution = null;
+    this.nativeDilutionStopRequested = false;
+    this.nativeDilutionPaused = false;
     this.trail = [];
     this.accidents = [];
     this.log = [];
@@ -616,9 +625,19 @@ export class RobotSimulator {
     return this.plateTransferStopRequested || this.emergencyStopped;
   }
 
+  public isNativeDilutionStopRequested(): boolean {
+    return this.nativeDilutionStopRequested || this.emergencyStopped;
+  }
+
+  public isNativeDilutionPaused(): boolean {
+    return this.nativeDilutionPaused && !this.isNativeDilutionStopRequested();
+  }
+
   public requestEmergencyStop(): RobotCommandResult {
     this.emergencyStopped = true;
     this.plateTransferStopRequested = true;
+    this.nativeDilutionStopRequested = true;
+    this.nativeDilutionPaused = false;
     this.activeLiquidPhase = 'idle';
     this.busy = false;
     if (this.plateTransfer && this.plateTransfer.active) {
@@ -627,6 +646,14 @@ export class RobotSimulator {
         active: false,
         state: 'stopped',
         message: 'Software Stop triggered — virtual arm halted immediately.',
+      };
+    }
+    if (this.nativeDilution && this.nativeDilution.active) {
+      this.nativeDilution = {
+        ...this.nativeDilution,
+        active: false,
+        state: 'stopped',
+        message: 'Software Stop triggered — virtual native dilution halted immediately.',
       };
     }
     this.lastCommand = 'emergency_stop';
@@ -669,7 +696,17 @@ export class RobotSimulator {
       idleReleaseSeconds: 300,
       idleSecondsRemaining: this.connected ? 300 : null,
       plateTransfer: this.plateTransfer ? { ...this.plateTransfer } : null,
+      nativeDilution: this.nativeDilution
+        ? {
+            ...this.nativeDilution,
+            stages: this.nativeDilution.stages.map((s) => ({ ...s })),
+            wellStatuses: this.nativeDilution.wellStatuses ? { ...this.nativeDilution.wellStatuses } : undefined,
+            logTail: [...this.nativeDilution.logTail],
+          }
+        : null,
       platePresets: [...this.platePresets],
+      deckLayout: defaultDeckLayoutForHood(this.hood),
+      deckLayoutLive: false,
     };
   }
 
@@ -699,14 +736,16 @@ export class RobotSimulator {
 
   public toLiveStatus(): RobotLiveStatus {
     const hw = this.getHardwareSnapshot();
-    const isWorking = Boolean(hw.busy || hw.plateTransfer?.active);
+    const isWorking = Boolean(hw.busy || hw.plateTransfer?.active || hw.nativeDilution?.active);
     const hasCrash = this.accidents.some((a) => a.severity === 'crash');
     return {
       ok: true,
       robotName: `${robotProfileForHood(this.hood).pipetterName} (Simulator)`,
       state: hasCrash && this.emergencyStopped ? 'error' : isWorking ? 'running' : 'idle',
       headline: isWorking
-        ? hw.plateTransfer?.active
+        ? hw.nativeDilution?.active
+          ? hw.nativeDilution.message
+          : hw.plateTransfer?.active
           ? hw.plateTransfer.message
           : `Simulating ${this.lastCommand || 'robot motion'}…`
         : this.homed
@@ -1099,9 +1138,41 @@ export class RobotSimulator {
       return this.cmdRes(true, true, command, '[SIM] No plate transfer is currently running.');
     }
 
+    if (command === 'native_dilute_pause') {
+      if (this.nativeDilution && this.nativeDilution.active) {
+        this.nativeDilutionPaused = true;
+        this.nativeDilution.state = 'paused';
+        this.nativeDilution.message = '[SIM] Paused — click Resume to continue.';
+        return this.cmdRes(true, true, command, '[SIM] Native dilution paused.');
+      }
+      return this.cmdRes(true, true, command, '[SIM] No native dilution is currently running.');
+    }
+
+    if (command === 'native_dilute_resume') {
+      if (this.nativeDilution && this.nativeDilution.active) {
+        this.nativeDilutionPaused = false;
+        this.nativeDilution.state = 'running';
+        this.nativeDilution.message = '[SIM] Resumed virtual native dilution…';
+        return this.cmdRes(true, true, command, '[SIM] Native dilution resumed.');
+      }
+      return this.cmdRes(true, true, command, '[SIM] No paused native dilution to resume.');
+    }
+
+    if (command === 'native_dilute_stop') {
+      if (this.nativeDilution && this.nativeDilution.active) {
+        this.nativeDilutionStopRequested = true;
+        this.nativeDilutionPaused = false;
+        this.nativeDilution.message = '[SIM] Stop requested — finishing current well cleanly…';
+        return this.cmdRes(true, true, command, '[SIM] Stop requested — finishing current well cleanly.');
+      }
+      return this.cmdRes(true, true, command, '[SIM] No native dilution is currently running.');
+    }
+
     if (command === 'kill_alarm') {
       this.emergencyStopped = false;
       this.plateTransferStopRequested = false;
+      this.nativeDilutionStopRequested = false;
+      this.nativeDilutionPaused = false;
       this.pushLog('ok', command, 'Cleared virtual alarm / Software Stop state.');
       return this.cmdRes(true, true, command, '[SIM] Virtual alarm cleared — ready for motion.');
     }
@@ -1654,6 +1725,324 @@ export class RobotSimulator {
       };
     }
     this.pushLog(state === 'completed' ? 'ok' : state === 'stopped' ? 'warning' : 'crash', 'plate_transfer_start', message);
+  }
+
+  public initNativeDilutionJob(params: Record<string, any>): {
+    ok: boolean;
+    error?: string;
+    ops?: Array<{
+      stageIndex: number;
+      phase: 'pre_dilute' | 'solvent' | 'transfer';
+      wellOffset: number;
+      well: number;
+      isFirstInPhase: boolean;
+      isLastPhaseOfStage: boolean;
+      srcPlate: number;
+      srcSlot: number;
+      srcPresetId: string;
+      dstPlate: number;
+      dstSlot: number;
+      dstPresetId: string;
+      volumeUl: number;
+      solvent: string;
+      freshTip: boolean;
+      prewet: boolean;
+      mixAfter: boolean;
+      dropTipAfter: boolean;
+    }>;
+  } {
+    if (!this.connected || !this.homed) {
+      const msg = 'Connect & Home the virtual robot before starting a native dilution.';
+      this.recordAccident('warning', 'unhomed_move', 'native_dilute_start', 'Native dilution blocked before homing', msg);
+      return { ok: false, error: msg };
+    }
+    const stagesRaw: any[] = Array.isArray(params.stages) ? params.stages : [];
+    const wells: number[] = Array.isArray(params.wells) ? params.wells.map((w: any) => Number(w)) : [];
+    const crudeUl = Math.max(10, Number(params.crude_volume_ul ?? 500));
+    const resumeFrom = params.resume_from && typeof params.resume_from === 'object' ? params.resume_from : null;
+    if (!stagesRaw.length || !wells.length) {
+      return { ok: false, error: 'Provide at least 1 dilution stage and 1 well.' };
+    }
+
+    // Seed virtual source jars/bottles and initial crude vials so liquid drops realistically
+    const initSrcPlate = Number(stagesRaw[0].src_plate ?? 0);
+    for (const w of wells) {
+      const key = `${initSrcPlate}:${w}`;
+      const c = this.containers.get(key);
+      if (c && c.volumeUl < crudeUl) {
+        c.volumeUl = crudeUl;
+        c.label = `Crude #${w}`;
+      }
+    }
+    for (const st of stagesRaw) {
+      const sp = Number(st.source_plate ?? 6);
+      const spos = Number(st.source_pos ?? 0);
+      const fillUl = Number(st.source_fill_ml ?? 80) * 1000;
+      const key = `${sp}:${spos}`;
+      const c = this.containers.get(key);
+      if (c) {
+        c.volumeUl = Math.min(c.capacityUl, fillUl);
+        c.label = `${st.solvent || 'Solvent'} (${st.source_kind || 'jar'})`;
+      }
+    }
+
+    const plateVol: Record<number, number> = { 0: 0, 1: 0, 2: 0 };
+    plateVol[initSrcPlate] = crudeUl;
+    const plateFac: Record<number, number> = { 0: 1, 1: 1, 2: 1 };
+
+    const stagesProgress: RobotNativeDilutionStageProgress[] = [];
+    const ops: Array<any> = [];
+
+    stagesRaw.forEach((st, sIdx) => {
+      const sp = Number(st.src_plate ?? 0);
+      const dp = Number(st.dst_plate ?? 1);
+      const aliq = Number(st.aliquot_ul ?? 50);
+      const solvV = Number(st.solvent_ul ?? 950);
+      const preV = Number(st.pre_dilute_source_ul ?? 0);
+      const srcBefore = plateVol[sp] || 0;
+      const srcAfter = srcBefore + preV;
+      const preFac = preV > 0 && srcBefore > 0 ? srcAfter / srcBefore : 1;
+      const xferFac = aliq > 0 ? (aliq + solvV) / aliq : 1;
+      const stageFac = Number((preFac * xferFac).toFixed(2));
+      const parentFac = (plateFac[sp] || 1) * preFac;
+      const cumFac = Number((parentFac * xferFac).toFixed(2));
+      plateVol[sp] = Math.max(0, srcAfter - aliq);
+      plateFac[sp] = parentFac;
+      plateVol[dp] = aliq + solvV;
+      plateFac[dp] = cumFac;
+
+      const phases: Array<'pre_dilute' | 'solvent' | 'transfer'> = [];
+      if (preV >= 0.5) phases.push('pre_dilute');
+      if (String(st.dispense_order || 'solvent_first') === 'solvent_first') {
+        if (solvV >= 0.5) phases.push('solvent');
+        if (aliq >= 0.5) phases.push('transfer');
+      } else {
+        if (aliq >= 0.5) phases.push('transfer');
+        if (solvV >= 0.5) phases.push('solvent');
+      }
+
+      stagesProgress.push({
+        index: sIdx,
+        label: String(st.label || `Stage ${sIdx + 1}`),
+        srcPlate: sp,
+        dstPlate: dp,
+        solvent: String(st.solvent || 'ethanol'),
+        aliquotUl: aliq,
+        solventUl: solvV,
+        preDiluteSourceUl: preV,
+        stageFactor: stageFac,
+        cumulativeFactor: cumFac,
+        state: 'pending',
+        completedWells: 0,
+        totalWells: wells.length,
+        phase: phases[0] || 'solvent',
+      });
+
+      const resumeStage = resumeFrom ? Number(resumeFrom.stage_index ?? 0) : 0;
+      const resumePhase = resumeFrom ? String(resumeFrom.phase ?? '') : '';
+      const resumeOffset = resumeFrom ? Number(resumeFrom.well_offset ?? 0) : 0;
+
+      if (resumeFrom && sIdx < resumeStage) {
+        stagesProgress[sIdx].state = 'completed';
+        stagesProgress[sIdx].completedWells = wells.length;
+        stagesProgress[sIdx].phase = 'done';
+        return;
+      }
+
+      phases.forEach((ph, pIdx) => {
+        let startOff = 0;
+        if (resumeFrom && sIdx === resumeStage) {
+          const rIdx = phases.indexOf(resumePhase as any);
+          if (rIdx >= 0 && pIdx < rIdx) return;
+          if (rIdx >= 0 && pIdx === rIdx) startOff = resumeOffset;
+        }
+        const isLastPhase = pIdx === phases.length - 1;
+        for (let wOff = startOff; wOff < wells.length; wOff += 1) {
+          const w = wells[wOff];
+          const isSolventPhase = ph === 'pre_dilute' || ph === 'solvent';
+          ops.push({
+            stageIndex: sIdx,
+            phase: ph,
+            wellOffset: wOff,
+            well: w,
+            isFirstInPhase: wOff === startOff,
+            isLastPhaseOfStage: isLastPhase,
+            srcPlate: isSolventPhase ? Number(st.source_plate ?? 6) : sp,
+            srcSlot: isSolventPhase ? Number(st.source_pos ?? 0) : w,
+            srcPresetId: isSolventPhase ? 'default_54' : String(st.src_preset_id || 'default_54'),
+            dstPlate: ph === 'pre_dilute' ? sp : dp,
+            dstSlot: w,
+            dstPresetId: ph === 'pre_dilute' ? String(st.src_preset_id || 'default_54') : String(st.dst_preset_id || 'default_54'),
+            volumeUl: ph === 'pre_dilute' ? preV : ph === 'solvent' ? solvV : aliq,
+            solvent: isSolventPhase ? String(st.solvent || 'ethanol') : String(st.sample_solvent || st.solvent || 'ethanol'),
+            freshTip: isSolventPhase ? false : st.fresh_tip_per_vial !== false,
+            prewet: Boolean(st.prewet),
+            mixAfter: !isSolventPhase && Boolean(st.mix_after),
+            dropTipAfter: false,
+          });
+        }
+      });
+    });
+
+    if (ops.length > 0 && params.drop_tip_at_end !== false) {
+      ops[ops.length - 1].dropTipAfter = true;
+    }
+
+    this.nativeDilutionStopRequested = false;
+    this.nativeDilutionPaused = false;
+    this.busy = true;
+    const wellStatuses: Record<number, 'pending' | 'solvent' | 'transfer' | 'done' | 'failed'> = {};
+    for (const w of wells) wellStatuses[w] = 'pending';
+
+    this.nativeDilution = {
+      active: true,
+      state: 'running',
+      totalStages: stagesRaw.length,
+      currentStageIndex: ops[0]?.stageIndex ?? 0,
+      currentPhase: ops[0]?.phase ?? 'solvent',
+      currentWell: ops[0]?.well ?? null,
+      failedWell: null,
+      failedStageIndex: null,
+      wells,
+      totalOps: Math.max(1, ops.length),
+      completedOps: 0,
+      stages: stagesProgress,
+      wellStatuses,
+      resumePoint: null,
+      logTail: [`[SIM Native Diluter] Starting ${stagesRaw.length}-stage dilution across ${wells.length} well(s).`],
+      excelLogPath: params.log_excel_path || null,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      message: `[SIM] Starting ${stagesRaw.length}-stage native dilution (${wells.length} wells)…`,
+      error: null,
+    };
+    this.pushLog('info', 'native_dilute_start', this.nativeDilution.message);
+    return { ok: true, ops };
+  }
+
+  public advanceNativeDilutionStep(op: NonNullable<ReturnType<RobotSimulator['initNativeDilutionJob']>['ops']>[number]): {
+    continueJob: boolean;
+  } {
+    if (!this.nativeDilution) return { continueJob: false };
+    if (this.isNativeDilutionStopRequested()) {
+      this.nativeDilution.resumePoint = {
+        stageIndex: op.stageIndex,
+        phase: op.phase,
+        wellOffset: op.wellOffset,
+      };
+      this.finishNativeDilution('stopped', `[SIM] Stopped cleanly at Stage ${op.stageIndex + 1}, well #${op.well}.`);
+      return { continueJob: false };
+    }
+
+    const st = this.nativeDilution.stages[op.stageIndex];
+    if (this.nativeDilution.currentStageIndex !== op.stageIndex) {
+      const prev = this.nativeDilution.stages[this.nativeDilution.currentStageIndex];
+      if (prev && prev.state === 'running') {
+        prev.state = 'completed';
+        prev.phase = 'done';
+      }
+      this.nativeDilution.currentStageIndex = op.stageIndex;
+      const freshMap: Record<number, 'pending' | 'solvent' | 'transfer' | 'done' | 'failed'> = {};
+      for (const w of this.nativeDilution.wells) freshMap[w] = 'pending';
+      this.nativeDilution.wellStatuses = freshMap;
+    }
+
+    st.state = 'running';
+    st.phase = op.phase;
+    this.nativeDilution.currentPhase = op.phase;
+    this.nativeDilution.currentWell = op.well;
+    if (this.nativeDilution.wellStatuses) {
+      this.nativeDilution.wellStatuses[op.well] = op.phase === 'transfer' ? 'transfer' : 'solvent';
+    }
+    this.nativeDilution.message = `[SIM] Stage ${op.stageIndex + 1}/${this.nativeDilution.totalStages} (${op.phase}): ${op.volumeUl} µL ${op.solvent} → plate${op.dstPlate} #${op.dstSlot}`;
+
+    const passes = splitIntoTipPasses(op.volumeUl);
+    for (let k = 0; k < passes.length; k += 1) {
+      const pv = passes[k];
+      const tipType = requiredTipForVolume(pv);
+      const srcC = this.containers.get(`${op.srcPlate}:${op.srcSlot}`);
+      const dstC = this.containers.get(`${op.dstPlate}:${op.dstSlot}`);
+      const srcZ = srcC ? surfaceHeightExact(srcC.kind, srcC.volumeUl) : 1850;
+      const dstZ = dstC ? surfaceHeightExact(dstC.kind, dstC.volumeUl + pv) : 2050;
+      const needPick = op.freshTip ? k === 0 : (op.isFirstInPhase && k === 0) || this.currentTip !== tipType;
+      const res = this.executeSingleTransferStep(
+        {
+          src_plate: op.srcPlate,
+          src_slot: op.srcSlot,
+          src_preset_id: op.srcPresetId,
+          dst_plate: op.dstPlate,
+          dst_slot: op.dstSlot,
+          dst_preset_id: op.dstPresetId,
+          volume_ul: pv,
+          solvent: op.solvent,
+          tip_type: tipType,
+          src_z: srcZ,
+          dst_z: dstZ,
+          pick_tip: needPick,
+          prewet: op.prewet && k === 0 && (op.freshTip || op.isFirstInPhase),
+          mix_after: op.mixAfter && k === passes.length - 1,
+          drop_tip: (op.freshTip && k === passes.length - 1) || (op.dropTipAfter && k === passes.length - 1),
+        },
+        'native_dilute_start'
+      );
+      if (!res.ok) {
+        this.nativeDilution.failedStageIndex = op.stageIndex;
+        this.nativeDilution.failedWell = op.well;
+        this.nativeDilution.error = res.error || res.message;
+        this.nativeDilution.resumePoint = {
+          stageIndex: op.stageIndex,
+          phase: op.phase,
+          wellOffset: op.wellOffset,
+        };
+        if (this.nativeDilution.wellStatuses) {
+          this.nativeDilution.wellStatuses[op.well] = 'failed';
+        }
+        st.state = 'error';
+        this.finishNativeDilution('error', `[SIM] Halted at Stage ${op.stageIndex + 1}, well #${op.well}: ${res.error || res.message}`);
+        return { continueJob: false };
+      }
+    }
+
+    this.nativeDilution.completedOps += 1;
+    if (op.isLastPhaseOfStage) {
+      if (this.nativeDilution.wellStatuses) {
+        this.nativeDilution.wellStatuses[op.well] = 'done';
+      }
+      st.completedWells = Math.min(st.totalWells, st.completedWells + 1);
+      if (st.completedWells >= st.totalWells) {
+        st.state = 'completed';
+        st.phase = 'done';
+        this.nativeDilution.logTail.push(
+          `[SIM Stage ${op.stageIndex + 1}] Completed ${st.totalWells} wells (${st.stageFactor}×, cum ${st.cumulativeFactor}×).`
+        );
+      }
+    }
+    return { continueJob: true };
+  }
+
+  public finishNativeDilution(state: RobotNativeDilutionState['state'], message: string): void {
+    this.busy = false;
+    this.activeLiquidPhase = 'idle';
+    if (this.nativeDilution) {
+      if (state === 'completed') {
+        this.nativeDilution.stages.forEach((s) => {
+          s.state = 'completed';
+          s.phase = 'done';
+          s.completedWells = s.totalWells;
+        });
+      }
+      this.nativeDilution = {
+        ...this.nativeDilution,
+        active: false,
+        state,
+        currentWell: null,
+        currentPhase: state === 'completed' ? 'done' : this.nativeDilution.currentPhase,
+        finishedAt: new Date().toISOString(),
+        message,
+        logTail: [...this.nativeDilution.logTail, `[SIM Native Diluter] ${message}`].slice(-120),
+      };
+    }
+    this.pushLog(state === 'completed' ? 'ok' : state === 'stopped' ? 'warning' : 'crash', 'native_dilute_start', message);
   }
 }
 

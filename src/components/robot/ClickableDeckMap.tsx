@@ -1,9 +1,12 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Check, Grid3X3, Move } from 'lucide-react';
+import type { RobotDeckPlateInfo } from '../../engine/predictor/backendClient';
+import { defaultDeckLayoutForHood } from '../../engine/robotDeckLayout';
 import type { RunResult } from '../../types';
 
 interface ClickableDeckMapProps {
   run: RunResult | null;
+  deckLayout?: RobotDeckPlateInfo[];
   measuredSurfaceZ?: Record<string, number>;
   selectedPlate: number;
   selectedSlot: number;
@@ -19,10 +22,11 @@ interface SlotMeta {
   isSolvent?: boolean;
 }
 
-const VIAL_ROWS = ['A', 'B', 'C', 'D', 'E', 'F'];
+const WELL_ROW_LETTERS = 'ABCDEFGHIJKLMNOP';
 
 export const ClickableDeckMap: React.FC<ClickableDeckMapProps> = ({
   run,
+  deckLayout,
   measuredSurfaceZ,
   selectedPlate,
   selectedSlot,
@@ -30,9 +34,34 @@ export const ClickableDeckMap: React.FC<ClickableDeckMapProps> = ({
   onSelectSlot,
   onMoveSelected,
 }) => {
+  const layout = useMemo(
+    () => (deckLayout && deckLayout.length > 0 ? deckLayout : defaultDeckLayoutForHood('right')),
+    [deckLayout]
+  );
+  const vialLikePlates = useMemo(
+    () => layout.filter((p) => p.slotCount > 0 && (p.kind === 'vial' || p.kind === 'well')),
+    [layout]
+  );
+  const rackPlates = useMemo(
+    () => layout.filter((p) => p.slotCount > 0 && (p.kind === 'bottle' || p.kind === 'tube' || p.kind === 'other')),
+    [layout]
+  );
+  const jarPlates = useMemo(() => layout.filter((p) => p.slotCount > 0 && p.kind === 'jar'), [layout]);
+
   const [open, setOpen] = useState<boolean>(false);
   const [clickMovesArm, setClickMovesArm] = useState<boolean>(false);
-  const [activeVialPlate, setActiveVialPlate] = useState<0 | 1 | 2>(0);
+  const [activeVialPlate, setActiveVialPlate] = useState<number>(() => vialLikePlates[0]?.plateId ?? 0);
+
+  useEffect(() => {
+    if (vialLikePlates.length > 0 && !vialLikePlates.some((p) => p.plateId === activeVialPlate)) {
+      setActiveVialPlate(vialLikePlates[0].plateId);
+    }
+  }, [vialLikePlates, activeVialPlate]);
+
+  const activeVialInfo =
+    vialLikePlates.find((p) => p.plateId === activeVialPlate) || vialLikePlates[0];
+  const activeVialCount = activeVialInfo?.slotCount || 54;
+  const activeVialCols = activeVialCount === 96 ? 12 : activeVialCount === 24 ? 6 : 9;
 
   // Map "plate:slot" -> run reagent/solvent metadata
   const slotMap = useMemo(() => {
@@ -148,10 +177,10 @@ export const ClickableDeckMap: React.FC<ClickableDeckMapProps> = ({
             gap: '14px',
           }}
         >
-          {/* Left: Bottle Racks (plate3, plate4, plate5) + Solvent Jars (plate6, plate7) */}
+          {/* Left: Stock Bottle / Tube Racks + Solvent Jars */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', minWidth: 0 }}>
             <div style={{ fontSize: '12px', fontWeight: 700, color: 'var(--fg2)' }}>
-              Stock Bottles (plate3–5) &amp; Solvent Jars (plate6–7)
+              Stock Racks &amp; Solvent Jars
             </div>
 
             <div
@@ -161,7 +190,10 @@ export const ClickableDeckMap: React.FC<ClickableDeckMapProps> = ({
                 gap: '8px',
               }}
             >
-              {[3, 4, 5].map((plateId) => (
+              {rackPlates.map((plateInfo) => {
+                const plateId = plateInfo.plateId;
+                const gridCols = plateInfo.slotCount >= 16 ? 5 : 4;
+                return (
                 <div
                   key={plateId}
                   style={{
@@ -175,16 +207,16 @@ export const ClickableDeckMap: React.FC<ClickableDeckMapProps> = ({
                     className="mono"
                     style={{ fontSize: '11px', fontWeight: 700, color: 'var(--mut)', marginBottom: '6px' }}
                   >
-                    plate{plateId} (Bottles 0–7)
+                    {plateInfo.label}
                   </div>
                   <div
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+                      gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))`,
                       gap: '5px',
                     }}
                   >
-                    {Array.from({ length: 8 }, (_, slot) => {
+                    {Array.from({ length: plateInfo.slotCount }, (_, slot) => {
                       const meta = slotMap.get(`${plateId}:${slot}`);
                       const isSel = selectedPlate === plateId && selectedSlot === slot;
                       const isMeasured = meta?.savedZ != null;
@@ -252,10 +284,12 @@ export const ClickableDeckMap: React.FC<ClickableDeckMapProps> = ({
                     })}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
 
-            {/* Jars plate6 & plate7 */}
+            {/* Solvent Jars */}
+            {jarPlates.length > 0 && (
             <div
               style={{
                 display: 'grid',
@@ -263,7 +297,9 @@ export const ClickableDeckMap: React.FC<ClickableDeckMapProps> = ({
                 gap: '8px',
               }}
             >
-              {[6, 7].map((plateId) => (
+              {jarPlates.map((plateInfo) => {
+                const plateId = plateInfo.plateId;
+                return (
                 <div
                   key={plateId}
                   style={{
@@ -277,10 +313,10 @@ export const ClickableDeckMap: React.FC<ClickableDeckMapProps> = ({
                     className="mono"
                     style={{ fontSize: '11px', fontWeight: 700, color: 'var(--mut)', marginBottom: '6px' }}
                   >
-                    plate{plateId} (Jars 0–1)
+                    {plateInfo.label}
                   </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
-                    {[0, 1].map((slot) => {
+                  <div style={{ display: 'grid', gridTemplateColumns: `repeat(${Math.min(4, Math.max(1, plateInfo.slotCount))}, 1fr)`, gap: '6px' }}>
+                    {Array.from({ length: plateInfo.slotCount }, (_, slot) => {
                       const meta = slotMap.get(`${plateId}:${slot}`);
                       const isSel = selectedPlate === plateId && selectedSlot === slot;
                       const isMeasured = meta?.savedZ != null;
@@ -334,11 +370,13 @@ export const ClickableDeckMap: React.FC<ClickableDeckMapProps> = ({
                     })}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
+            )}
           </div>
 
-          {/* Right: 54-Vial Reaction Plate Picker (plate0, plate1, plate2) */}
+          {/* Right: Reaction Vial / Well Plate Picker */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
             <div
               style={{
@@ -350,18 +388,20 @@ export const ClickableDeckMap: React.FC<ClickableDeckMapProps> = ({
               }}
             >
               <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--fg2)' }}>
-                Reaction Vials (0–53)
+                {activeVialInfo
+                  ? `Reaction ${activeVialInfo.kindLabel} (0–${activeVialInfo.maxSlot})`
+                  : 'Reaction Vials (0–53)'}
               </span>
-              <div style={{ display: 'flex', gap: '4px' }}>
-                {([0, 1, 2] as const).map((p) => (
+              <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                {vialLikePlates.map((p) => (
                   <button
-                    key={p}
+                    key={p.plateId}
                     type="button"
-                    className={activeVialPlate === p ? 'btn sm pri' : 'btn sm'}
-                    onClick={() => setActiveVialPlate(p)}
+                    className={activeVialPlate === p.plateId ? 'btn sm pri' : 'btn sm'}
+                    onClick={() => setActiveVialPlate(p.plateId)}
                     style={{ fontSize: '11px', padding: '2px 8px' }}
                   >
-                    plate{p}
+                    plate{p.plateId}
                   </button>
                 ))}
               </div>
@@ -378,14 +418,14 @@ export const ClickableDeckMap: React.FC<ClickableDeckMapProps> = ({
               <div
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(9, minmax(0, 1fr))',
+                  gridTemplateColumns: `repeat(${activeVialCols}, minmax(0, 1fr))`,
                   gap: '4px',
                 }}
               >
-                {Array.from({ length: 54 }, (_, idx) => {
-                  const row = Math.floor(idx / 9);
-                  const col = (idx % 9) + 1;
-                  const well = `${VIAL_ROWS[row]}${col}`;
+                {Array.from({ length: activeVialCount }, (_, idx) => {
+                  const row = Math.floor(idx / activeVialCols);
+                  const col = (idx % activeVialCols) + 1;
+                  const well = `${WELL_ROW_LETTERS[row] || `R${row + 1}`}${col}`;
                   const isSel = selectedPlate === activeVialPlate && selectedSlot === idx;
                   return (
                     <button
@@ -393,13 +433,13 @@ export const ClickableDeckMap: React.FC<ClickableDeckMapProps> = ({
                       type="button"
                       disabled={cmdBusy && clickMovesArm}
                       onClick={() => handleTap(activeVialPlate, idx)}
-                      title={`plate${activeVialPlate}, vial ${idx} (${well})`}
+                      title={`plate${activeVialPlate}, slot ${idx} (${well})`}
                       className="mono robot-vial-cell"
                       style={{
-                        height: '28px',
+                        height: activeVialCount > 60 ? '24px' : '28px',
                         padding: 0,
                         borderRadius: '5px',
-                        fontSize: '10px',
+                        fontSize: activeVialCount > 60 ? '9px' : '10px',
                         cursor: 'pointer',
                         touchAction: 'manipulation',
                         border: isSel ? '2px solid var(--acc)' : '1px solid var(--line)',

@@ -88,8 +88,11 @@ from robot_safety import (  # noqa: E402
     PinRateLimiter,
     apply_custom_xy_to_container as _apply_custom_xy_to_container,
     compute_preset_well_xy as _compute_preset_well_xy,
+    default_deck_layout_for_robot as _default_deck_layout_for_robot,
     format_well_name as _format_well_name,
+    introspect_deck_layout as _introspect_deck_layout,
     normalize_plate_preset as _normalize_plate_preset_raw,
+    read_config_text_file as _read_config_text_file_shared,
     resolve_and_validate_tip_and_volume,
     sign_relay_command,
     validate_robot_command_params,
@@ -546,7 +549,7 @@ class BulkLibraryRequest(BaseModel):
 
 class IllustratedElnRequest(BaseModel):
     runName: str = "Robowski Run"
-    hood: str = "left"
+    hood: str = "right"
     mode: str = "grid"
     date: Optional[str] = None
     conditions: Dict[str, Any] = Field(default_factory=dict)
@@ -1194,17 +1197,23 @@ def api_export_tlc_csv() -> str:
 # 9. Live Robot Status Monitor, Excel Progress & Safe Hardware Command Bridge
 # ---------------------------------------------------------------------------
 def _read_optional_config_file(filename: str) -> str:
-    p = BASE_DIR / filename
-    if not p.exists() or not p.is_file():
-        return ""
-    try:
-        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-            clean = line.strip()
-            if clean and not clean.startswith("#"):
-                return clean
-    except OSError:
-        return ""
-    return ""
+    return _read_config_text_file_shared(filename, [BASE_DIR, Path.cwd(), BASE_DIR.parent])
+
+
+def _get_control_pin() -> str:
+    return (
+        os.environ.get("ROBOWSKI_CONTROL_PIN", "").strip()
+        or _read_optional_config_file("robot_pin.txt")
+        or ROBOWSKI_CONTROL_PIN
+    )
+
+
+def _get_relay_token() -> str:
+    return (
+        os.environ.get("ROBOWSKI_RELAY_TOKEN", "").strip()
+        or _read_optional_config_file("relay_token.txt")
+        or ROBOWSKI_RELAY_TOKEN
+    )
 
 
 ROBOT_NAME = os.environ.get("PIPETTER_NAME", "Robowski#2").strip() or "Robowski#2"
@@ -1325,25 +1334,34 @@ def _get_local_preset(preset_id: str) -> Optional[Dict[str, Any]]:
 def _resolve_local_plate_container(
     brb: Any, plate_id: int, slot_id: int, preset_id: str = ""
 ) -> Tuple[Any, str, int, int, str]:
+    plate_list = getattr(brb, "plate_list", None) or []
+    if not (0 <= plate_id < len(plate_list)):
+        raise RuntimeError(f"plate{plate_id} does not exist on this breadboard.")
+    containers = getattr(plate_list[plate_id], "containers", None) or []
+    if not containers:
+        raise RuntimeError(f"plate{plate_id} has no containers defined in breadboard.py.")
     pid = (preset_id or "").strip()
-    if plate_id <= 2 and pid and pid != "default_54":
+    if pid and pid != "default_54":
         preset = _get_local_preset(pid)
         if preset is None:
             raise RuntimeError(f"Plate preset '{pid}' was not found.")
         if int(preset.get("plateSlot", -1)) != plate_id:
             raise RuntimeError(f"Preset '{preset['name']}' is for plate{preset['plateSlot']}, not plate{plate_id}.")
         xy = _compute_preset_well_xy(preset, slot_id)
-        c = copy.deepcopy(brb.plate_list[plate_id].containers[0])
+        c = copy.deepcopy(containers[0])
         orig_xy = getattr(c, "xy", None)
         c.xy = [xy[0], xy[1]] if isinstance(orig_xy, list) else (xy[0], xy[1])
         return (c, f"{_format_well_name(slot_id, int(preset['cols']))} (#{slot_id})", int(preset["rows"]), int(preset["cols"]), str(preset["name"]))
-    max_c = 53 if plate_id <= 2 else (7 if plate_id <= 5 else 1)
+    slot_count = len(containers)
+    max_c = slot_count - 1
     if not (0 <= slot_id <= max_c):
-        raise RuntimeError(f"Slot {slot_id} out of range for plate{plate_id}.")
-    c = copy.deepcopy(brb.plate_list[plate_id].containers[slot_id])
-    if plate_id <= 2:
+        raise RuntimeError(f"Slot {slot_id} out of range for plate{plate_id} (0–{max_c}).")
+    c = copy.deepcopy(containers[slot_id])
+    if slot_count == 54:
         return (c, f"{_format_well_name(slot_id, 9)} (#{slot_id})", 6, 9, "54-vial (6×9)")
-    return (c, f"pos {slot_id}", 1, max_c + 1, f"plate{plate_id}")
+    if slot_count == 96:
+        return (c, f"{_format_well_name(slot_id, 12)} (#{slot_id})", 8, 12, "96-well (8×12)")
+    return (c, f"pos {slot_id}", 1, slot_count, f"plate{plate_id}")
 
 
 def _read_local_gantry_xy(gt: Any) -> Optional[List[float]]:
@@ -1856,10 +1874,14 @@ def _hardware_state_snapshot() -> Dict[str, Any]:
         elapsed = max(0.0, time.monotonic() - last_mono) if last_mono > 0 else 0.0
         idle_rem = max(0, int(round(ROBOWSKI_IDLE_RELEASE_SEC - elapsed)))
     pt_job = _ROBOT_HW.get("plateTransfer")
+    local_brb = _ROBOT_HW.get("brb")
+    local_deck = _introspect_deck_layout(local_brb) if local_brb is not None else _default_deck_layout_for_robot(ROBOT_NAME)
+    cur_pin = _get_control_pin()
+    cur_token = _get_relay_token()
     return {
-        "controlEnabled": bool(ROBOWSKI_ENABLE_HARDWARE and ROBOWSKI_CONTROL_PIN),
-        "pinProtected": bool(ROBOWSKI_CONTROL_PIN),
-        "relayTokenConfigured": bool(ROBOWSKI_RELAY_TOKEN),
+        "controlEnabled": bool(ROBOWSKI_ENABLE_HARDWARE and cur_pin),
+        "pinProtected": bool(cur_pin),
+        "relayTokenConfigured": bool(cur_token),
         "connected": bool(_ROBOT_HW["connected"]),
         "homed": bool(_ROBOT_HW.get("homed", False)),
         "nanodropConnected": bool(_ROBOT_HW.get("nanodropConnected")),
@@ -1877,6 +1899,8 @@ def _hardware_state_snapshot() -> Dict[str, Any]:
         "idleSecondsRemaining": idle_rem,
         "plateTransfer": copy.deepcopy(pt_job) if isinstance(pt_job, dict) else None,
         "platePresets": _load_local_plate_presets(),
+        "deckLayout": local_deck,
+        "deckLayoutLive": local_brb is not None,
     }
 
 
@@ -1890,7 +1914,8 @@ def _client_key(request: Request) -> str:
 
 
 def _verify_control_pin(request: Request) -> None:
-    if not ROBOWSKI_CONTROL_PIN:
+    expected_pin = _get_control_pin()
+    if not expected_pin:
         raise HTTPException(
             status_code=503,
             detail=(
@@ -1907,7 +1932,7 @@ def _verify_control_pin(request: Request) -> None:
             detail=f"Too many wrong PIN attempts. Locked for {locked_sec} seconds.",
         )
     supplied = (request.headers.get("X-Robowski-Pin") or "").strip()
-    if not supplied or not hmac.compare_digest(supplied, ROBOWSKI_CONTROL_PIN):
+    if not supplied or not hmac.compare_digest(supplied, expected_pin):
         tries, lock_now = _PIN_RATE_LIMITER.record_failure(ck)
         if lock_now is not None:
             raise HTTPException(
@@ -1923,7 +1948,8 @@ def _verify_control_pin(request: Request) -> None:
 
 
 def _verify_relay_token(request: Request) -> None:
-    if not ROBOWSKI_RELAY_TOKEN:
+    expected_token = _get_relay_token()
+    if not expected_token:
         raise HTTPException(
             status_code=503,
             detail=(
@@ -1932,7 +1958,7 @@ def _verify_relay_token(request: Request) -> None:
             ),
         )
     supplied = (request.headers.get("X-Robowski-Agent-Token") or "").strip()
-    if not supplied or not hmac.compare_digest(supplied, ROBOWSKI_RELAY_TOKEN):
+    if not supplied or not hmac.compare_digest(supplied, expected_token):
         raise HTTPException(status_code=403, detail="Invalid Robot PC helper token.")
 
 
@@ -2355,6 +2381,19 @@ def _command_snippet(cmd: str, p: Dict[str, Any]) -> tuple[str, str]:
         )
     if cmd == "plate_transfer_stop":
         return ("Stop plate-to-plate transfer cleanly after current vial", "# Stop signal sent to active plate-to-plate transfer loop")
+    if cmd == "native_dilute_start":
+        stages = p.get("stages") if isinstance(p.get("stages"), list) else []
+        wells = p.get("wells") if isinstance(p.get("wells"), list) else list(range(54))
+        return (
+            f"Native {len(stages)}-stage dilution across {len(wells)} well(s)",
+            f"# Native Multi-Stage Diluter: {len(stages)} stage(s), {len(wells)} well(s)\n# Live Z tracking, multi-pass >1000 uL splitting, pre-wet & mix via Zeus driver",
+        )
+    if cmd == "native_dilute_pause":
+        return ("Pause native dilution safely after current well", "# Pause signal sent to active native dilution worker")
+    if cmd == "native_dilute_resume":
+        return ("Resume paused native dilution", "# Resume signal sent to paused native dilution worker")
+    if cmd == "native_dilute_stop":
+        return ("Stop native dilution cleanly after current well", "# Stop signal sent to active native dilution worker")
     if cmd == "save_plate_preset":
         name = str(p.get("name", "Custom plate")).strip()
         r = int(p.get("rows", 8))
@@ -2423,12 +2462,38 @@ def _command_snippet(cmd: str, p: Dict[str, Any]) -> tuple[str, str]:
         return ("Run full NanoDrop wash, vacuum dry & blower cycle", "nd.wash_nanodrop_pedestal_with_blower()")
     if cmd == "nanodrop_close_all":
         return ("Close NanoDrop lid and all wash/vacuum/air/blower valves", "nd.close_all(); nd.close_blower()")
+    if cmd == "run_robowski_script":
+        script = str(p.get("script", "main_auto_liquid_height"))
+        return (
+            f"Run {script}.py on the Robot PC",
+            f"python {script}.py  # launched via robowski_script_runner.py (unmodified repo)",
+        )
+    if cmd == "stop_robowski_script":
+        return (
+            "Stop running Robowski script immediately",
+            "# Terminates the active main.py / diluter.py / measure_spectrum.py process",
+        )
     raise HTTPException(status_code=400, detail=f"Unknown or unsupported robot command: {cmd}")
+
+
+def _active_deck_layout() -> Optional[List[Dict[str, Any]]]:
+    with _RELAY_LOCK:
+        st = _RELAY_STATE.get("status")
+        if isinstance(st, dict):
+            hw = st.get("hardware")
+            if isinstance(hw, dict) and isinstance(hw.get("deckLayout"), list) and hw["deckLayout"]:
+                return hw["deckLayout"]
+    local_brb = _ROBOT_HW.get("brb")
+    if local_brb is not None:
+        live = _introspect_deck_layout(local_brb)
+        if live:
+            return live
+    return None
 
 
 def _validate_command_params(cmd: str, params: Dict[str, Any]) -> Dict[str, Any]:
     try:
-        return validate_robot_command_params(cmd, params)
+        return validate_robot_command_params(cmd, params, deck_layout=_active_deck_layout())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -2567,7 +2632,8 @@ def api_robot_command(req: RobotCommandRequest, request: Request) -> Dict[str, A
 
         # Verify user's PIN locally on Personal PC (with 5-try / 5-min lockout) and NEVER send the PIN over the relay
         _verify_control_pin(request)
-        if not ROBOWSKI_RELAY_TOKEN:
+        relay_tok = _get_relay_token()
+        if not relay_tok:
             raise HTTPException(
                 status_code=503,
                 detail="Relay token is not configured on this Personal PC. Save it in python_backend/relay_token.txt.",
@@ -2575,9 +2641,9 @@ def api_robot_command(req: RobotCommandRequest, request: Request) -> Dict[str, A
 
         cmd_id = uuid.uuid4().hex
         issued_at = round(now, 3)
-        signature = sign_relay_command(ROBOWSKI_RELAY_TOKEN, cmd_id, cmd, clean, issued_at)
+        signature = sign_relay_command(relay_tok, cmd_id, cmd, clean, issued_at)
         ev = threading.Event()
-        is_stop_cmd = cmd in {"emergency_stop", "plate_transfer_stop"}
+        is_stop_cmd = cmd in {"emergency_stop", "plate_transfer_stop", "stop_robowski_script"}
 
         with _RELAY_LOCK:
             if not is_stop_cmd:

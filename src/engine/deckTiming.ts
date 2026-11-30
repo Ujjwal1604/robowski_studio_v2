@@ -20,6 +20,7 @@ import {
   defaultPlates,
   num,
 } from './constants';
+import { defaultDeckLayoutForHood } from './robotDeckLayout';
 
 export function assignDeckPositions(
   hood: 'left' | 'right',
@@ -27,9 +28,17 @@ export function assignDeckPositions(
   cfg?: Partial<DeckConfig> | null
 ): DeckLayout {
   const rawCfg = { ...defaultPlates(hood), ...(cfg || {}) };
-  // Enforce physical deck holder type: plate3-5 hold 20/40 mL bottles, plate6-7 hold 100 mL jars.
+  // Enforce physical deck holder type from the active hood's breadboard layout.
+  const hoodLayout = defaultDeckLayoutForHood(hood);
+  const solventPlateInfo = hoodLayout.find((p) => p.plateId === rawCfg.solventPlate);
   const normalizedSolventKind: 'jar' | 'bottle' =
-    rawCfg.solventPlate >= 6 ? 'jar' : 'bottle';
+    solventPlateInfo?.kind === 'jar'
+      ? 'jar'
+      : solventPlateInfo?.kind === 'bottle'
+      ? 'bottle'
+      : rawCfg.solventPlate >= 6
+      ? 'jar'
+      : 'bottle';
   const normalizedSolventPos =
     normalizedSolventKind === 'jar'
       ? Math.max(0, Math.min(1, Number(rawCfg.solventPos) || 0))

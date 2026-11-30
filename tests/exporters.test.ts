@@ -30,7 +30,7 @@ describe('Exporters & Safety', () => {
     expect(text.startsWith('\ufeff')).toBe(true); // UTF-8 BOM
   });
 
-  it('generates five standard worksheets for a valid run', () => {
+  it('generates standard worksheets including stock_solutions_dilution for a valid run', () => {
     const run = buildRun({
       vialVolume: 500,
       threshold: 50,
@@ -44,14 +44,32 @@ describe('Exporters & Safety', () => {
     });
 
     const sheets = workbookSheets(run);
-    expect(sheets.length).toBe(6);
+    expect(sheets.length).toBe(7);
     expect(sheets.map((s) => s.name)).toEqual([
       'reactions_with_run_info',
       'stock_solutions',
       'stock_solution_concentration',
+      'stock_solutions_dilution',
       'description',
       'version',
       'robowski_meta',
+    ]);
+
+    const dilSheet = sheets.find((s) => s.name === 'stock_solutions_dilution')!;
+    expect(dilSheet.rows[0]).toEqual([
+      'substance',
+      'breadboard_plate_id',
+      'container_id',
+      'solvent',
+      'density',
+      'volume',
+      'liquid_surface_height',
+      'pipetting_mode',
+    ]);
+    expect(dilSheet.rows.slice(1).map((r) => r[0])).toEqual([
+      'reaction_crude',
+      'diluting_solvent_0',
+      'diluting_solvent_1',
     ]);
   });
 

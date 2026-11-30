@@ -19,7 +19,7 @@ export function exampleState(): RunState {
     id: null,
     name: 'new-run',
     mode: 'equivalence',
-    hood: 'left',
+    hood: 'right',
     vialVolume: 500,
     threshold: 50,
     dilutionFactor: 5,

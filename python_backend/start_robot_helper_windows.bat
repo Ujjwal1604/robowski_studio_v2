@@ -38,7 +38,7 @@ if exist "%PID_FILE%" (
             echo.
             echo ======================================================
             echo   Robowski Helper is ALREADY running in the background!
-            echo   (PID !OLD_PID! - use stop_robot_helper_windows.bat to stop)
+            echo   ^(PID !OLD_PID! - use stop_robot_helper_windows.bat to stop^)
             echo ======================================================
             timeout /t 3 >nul
             exit /b 0
@@ -53,8 +53,8 @@ if not "!PYTHON_EXE!"=="" goto :launch_helper
 REM 1. Check .venv / venv inside ROBOWSKI_MAIN_FOLDER (or robowski_folder.txt)
 set "HINT_DIR=!ROBOWSKI_MAIN_FOLDER!"
 for %%F in ("%SCRIPT_DIR%robowski_folder.txt" "%SCRIPT_DIR%robowski_folder.txt.txt" "%SCRIPT_DIR%robowski_repo.txt") do (
-    if "!HINT_DIR!"=="" if exist %%~F (
-        for /f "usebackq delims=" %%L in (%%~F) do (
+    if "!HINT_DIR!"=="" if exist "%%~F" (
+        for /f "usebackq delims=" %%L in ("%%~F") do (
             if "!HINT_DIR!"=="" set "HINT_DIR=%%L"
         )
         set "HINT_DIR=!HINT_DIR:"=!"
@@ -120,10 +120,10 @@ if "!PYTHON_EXE!"=="" (
         "C:\Python310\python.exe"
         "C:\Python39\python.exe"
     ) do (
-        if exist %%~C (
+        if exist "%%~C" (
             if "!FALLBACK_PYTHON!"=="" set "FALLBACK_PYTHON=%%~C"
             if "!PYTHON_EXE!"=="" (
-                %%~C -c "import serial" >nul 2>nul
+                "%%~C" -c "import serial" >nul 2>nul
                 if !ERRORLEVEL!==0 set "PYTHON_EXE=%%~C"
             )
         )
@@ -165,11 +165,27 @@ for %%F in ("%PYTHON_EXE%") do (
 )
 
 set "AGENT_SCRIPT=%SCRIPT_DIR%robot_pc_agent.py"
+if not exist "%AGENT_SCRIPT%" (
+    echo.
+    echo [ERROR] robot_pc_agent.py was not found in: %SCRIPT_DIR%
+    echo Copy robot_pc_agent.py, robot_safety.py, and robowski_script_runner.py into this folder.
+    echo.
+    pause
+    exit /b 1
+)
+if not exist "%SCRIPT_DIR%robot_safety.py" (
+    echo.
+    echo [ERROR] robot_safety.py was not found in: %SCRIPT_DIR%
+    echo Copy robot_safety.py from python_backend/ into this same folder and try again.
+    echo.
+    pause
+    exit /b 1
+)
 if exist "%LOG_FILE%" del /f /q "%LOG_FILE%" >nul 2>nul
 
 echo Using Python: !PYTHON_EXE!
 echo Starting Robowski Helper in the background...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath $env:LAUNCH_EXE -ArgumentList @($env:AGENT_SCRIPT, '--background') -WindowStyle Hidden"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$q=[char]34; Start-Process -FilePath $env:LAUNCH_EXE -ArgumentList ($q + $env:AGENT_SCRIPT + $q + ' --background') -WorkingDirectory $env:SCRIPT_DIR -WindowStyle Hidden"
 
 REM Wait briefly and verify the helper actually started and stayed alive
 set "STARTED_PID="
@@ -192,7 +208,7 @@ if not "%STARTED_PID%"=="" (
         echo   Use stop_robot_helper_windows.bat anytime to stop.
         echo ======================================================
         echo.
-        echo (This confirmation window will close in 3 seconds...)
+        echo ^(This confirmation window will close in 3 seconds...^)
         timeout /t 3 >nul
         exit /b 0
     )
@@ -206,8 +222,14 @@ if exist "%LOG_FILE%" (
     echo.
     type "%LOG_FILE%"
 ) else (
-    echo Tried running: "%LAUNCH_EXE%" "%SCRIPT_DIR%robot_pc_agent.py"
-    echo Please check that Python is installed and robot_pc_agent.py is in the same folder.
+    echo Tried running: "%LAUNCH_EXE%" "%AGENT_SCRIPT%" --background
+    echo Running quick diagnostic with console Python:
+    echo.
+    "!PYTHON_EXE!" "!AGENT_SCRIPT!" --help
+    if !ERRORLEVEL!==0 (
+        echo.
+        echo Note: Python imported robot_pc_agent.py cleanly, so check robot_safety.py version or antivirus/PowerShell policy.
+    )
 )
 echo.
 pause

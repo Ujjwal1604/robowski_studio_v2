@@ -1506,3 +1506,145 @@ def verify_relay_command(
     if not hmac.compare_digest(sig, expected):
         return (False, "Invalid command signature — check that relay_token.txt matches on both PCs.")
     return (True, "OK")
+
+
+_COMMAND_DISPLAY_NAMES: Dict[str, str] = {
+    "init_hardware": "Connect & Home",
+    "disconnect_hardware": "Release for main.py",
+    "home_xy": "Home XY",
+    "move_idle": "Park Arm",
+    "move_z_traverse": "Raise to Safe Height",
+    "kill_alarm": "Clear Alarm",
+    "emergency_stop": "Software Stop",
+    "pick_tip": "Pick Tip",
+    "discard_tip": "Drop Tip",
+    "change_tip": "Change Tip",
+    "check_tip_status": "Check Tip Sensor",
+    "reload_tip_rack": "Reload Tip Rack",
+    "mark_tips_used": "Skip Used Tips",
+    "move_to_container": "Move Over Slot",
+    "move_to_plate_well": "Move Over Well",
+    "read_xy_position": "Read Position",
+    "move_to_trash": "Move to Trash",
+    "move_to_balance": "Move to Balance",
+    "move_to_nanodrop": "Move to NanoDrop",
+    "move_xy_rel": "XY Jog",
+    "move_z": "Move Z",
+    "move_z_rel": "Z Jog",
+    "check_liquid_level": "Check Liquid Level",
+    "balance_door_open": "Open Balance Door",
+    "balance_door_close": "Close Balance Door",
+    "balance_tare": "Tare Balance",
+    "balance_read": "Read Balance",
+    "read_instrument_status": "Read Zeus Status",
+    "single_transfer": "Quick Transfer",
+    "plate_transfer_start": "Plate Transfer",
+    "native_dilute_start": "Native Diluter",
+    "run_robowski_script": "Run Robowski Script",
+    "nanodrop_connect": "Connect NanoDrop",
+    "nanodrop_disconnect": "Release NanoDrop",
+    "nanodrop_lid_open": "Open NanoDrop Lid",
+    "nanodrop_lid_close": "Close NanoDrop Lid",
+    "nanodrop_lid_half_open": "Half-Open NanoDrop Lid",
+    "nanodrop_flush": "Flush NanoDrop",
+    "nanodrop_dry": "Dry NanoDrop",
+    "nanodrop_wash_cycle": "NanoDrop Wash Cycle",
+    "nanodrop_close_all": "Close NanoDrop Valves",
+}
+
+
+def _describe_com_port(port: str) -> str:
+    up = port.upper()
+    if up == "COM5":
+        return f"{up} (XY gantry)"
+    if up in {"COM4", "COM6"}:
+        return f"{up} (NanoDrop Arduino)"
+    return up
+
+
+def format_friendly_hardware_error(command: str, exc: Any) -> str:
+    """
+    Translates raw Windows / pyserial / Kvaser CAN / Zeus / GRBL exceptions into
+    clear, legible plain-English messages with actionable recovery steps.
+    """
+    label = _COMMAND_DISPLAY_NAMES.get((command or "").strip(), (command or "Robot command").replace("_", " ").title())
+    raw = str(exc or "").strip()
+    low = raw.lower()
+    exc_type = type(exc).__name__ if isinstance(exc, BaseException) else ""
+
+    # 1. Windows serial port already locked by main.py / diluter.py / IDE / duplicate helper
+    com_match = re.search(r"\b(COM\d+)\b", raw, re.IGNORECASE)
+    port_desc = _describe_com_port(com_match.group(1)) if com_match else "the robot USB serial port"
+    if (
+        "permissionerror" in low
+        or "access is denied" in low
+        or "resource busy" in low
+        or "errno 13" in low
+        or "device or resource busy" in low
+    ) and ("com" in low or "port" in low or "serial" in low):
+        return (
+            f"{label} failed: Port {port_desc} is already in use by another program. "
+            "Close main.py, diluter.py, PyCharm/Spyder, or any extra robot helper window on the Robot PC, then try again."
+        )
+
+    # 2. Serial port missing / cable unplugged / controller powered off
+    if (
+        "filenotfounderror" in low
+        or "cannot find the file specified" in low
+        or "no such file or directory" in low
+    ) and ("com" in low or "port" in low or "serial" in low):
+        return (
+            f"{label} failed: Port {port_desc} was not found on the Robot PC. "
+            "Check that the USB cable is plugged in and the controller is powered on."
+        )
+
+    # 3. USB dropped mid-command (ClearCommError / WriteFile / SerialException)
+    if (
+        "clearcommerror" in low
+        or "writefile failed" in low
+        or "device does not recognize" in low
+        or "attempting to use a port that is not open" in low
+        or "port is not open" in low
+    ):
+        return (
+            f"{label} failed: Lost USB connection to {port_desc}. "
+            "Check the USB cable, click 'Release for main.py', and reconnect."
+        )
+
+    # 4. Kvaser CAN / Zeus connection failure
+    if any(k in low for k in ("canlib", "kvaser", "canerror", "busoff", "can bus", "can_err", "no channels")):
+        return (
+            f"{label} failed: Could not connect to Zeus over the Kvaser CAN adapter. "
+            "Make sure Zeus is powered ON, the Kvaser USB cable is plugged in, and no other script (like main.py) is using Zeus."
+        )
+
+    # 5. Tip pickup sensor did not detect a tip
+    if "no tip is picked up" in low:
+        return (
+            f"{label} failed: Zeus tried to pick a tip, but the tip sensor says no tip was attached. "
+            "Check that tips are physically present at that rack slot, or click 'Skip Used Tips' / 'Reload Tip Rack' to sync the rack."
+        )
+
+    # 6. GRBL Alarm / limit switch
+    if any(k in low for k in ("alarm:", "hard limit", "soft limit", "homing fail", "grbl")):
+        return (
+            f"{label} failed: The XY gantry is in an Alarm lock (limit switch or interrupted move). "
+            "Make sure the deck is clear, click 'Clear Alarm', then click 'Connect & Home'."
+        )
+
+    # 7. Zeus hardware errors (e.g. empty tube 81, Z collision, E-stop latch)
+    if "zeuserror" in exc_type.lower() or "zeuserror" in low or "zeus can not go deeper" in low:
+        if "can not go deeper" in low:
+            return f"{label} failed: Requested Z depth is below the safe vial bottom floor (max 2200)."
+        if "81" in low and ("empty" in low or "er81" in low):
+            return f"{label} failed: Zeus reported an empty vial / no liquid detected during aspiration."
+        return (
+            f"{label} failed: Zeus reported a hardware error ({raw or 'check Zeus status'}). "
+            "Click 'Clear Alarm' — or power-cycle Zeus if its red error latch stays on."
+        )
+
+    # 8. Already clear human-readable message from our own guards
+    if raw:
+        return f"{label} failed: {raw}"
+    return f"{label} failed due to an unexpected {exc_type or 'hardware'} error on the Robot PC."
+

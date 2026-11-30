@@ -89,6 +89,7 @@ from robot_safety import (  # noqa: E402
     apply_custom_xy_to_container as _apply_custom_xy_to_container,
     compute_preset_well_xy as _compute_preset_well_xy,
     default_deck_layout_for_robot as _default_deck_layout_for_robot,
+    format_friendly_hardware_error as _format_friendly_hardware_error,
     format_well_name as _format_well_name,
     introspect_deck_layout as _introspect_deck_layout,
     normalize_plate_preset as _normalize_plate_preset_raw,
@@ -2524,21 +2525,35 @@ def _connect_local_robot_hardware_only() -> None:
     import pipetter  # type: ignore
     import zeus  # type: ignore
 
-    zm = zeus.ZeusModule(id=1)
-    time.sleep(3)
-    gt = pipetter.Gantry(zeus=zm)
-    time.sleep(3)
+    zm: Any = None
+    gt: Any = None
     try:
-        ser = getattr(gt, "serial", None)
-        if ser is not None and hasattr(ser, "reset_input_buffer"):
-            ser.reset_input_buffer()
-            ser.write(b"\r\n\r\n")
-            time.sleep(0.3)
-            ser.reset_input_buffer()
+        zm = zeus.ZeusModule(id=1)
+        time.sleep(3)
+        gt = pipetter.Gantry(zeus=zm)
+        time.sleep(3)
+        try:
+            ser = getattr(gt, "serial", None)
+            if ser is not None and hasattr(ser, "reset_input_buffer"):
+                ser.reset_input_buffer()
+                ser.write(b"\r\n\r\n")
+                time.sleep(0.3)
+                ser.reset_input_buffer()
+        except Exception:
+            pass
+        pt = pipetter.Pipetter(zeus=zm, gantry=gt)
+        time.sleep(1)
     except Exception:
-        pass
-    pt = pipetter.Pipetter(zeus=zm, gantry=gt)
-    time.sleep(1)
+        for fn in (
+            lambda: gt.serial.close() if gt is not None and getattr(gt, "serial", None) is not None else None,
+            lambda: zm.remoteFrameNotifier.stop() if zm is not None and getattr(zm, "remoteFrameNotifier", None) is not None else None,
+            lambda: zm.CANBus.shutdown() if zm is not None and getattr(zm, "CANBus", None) is not None else None,
+        ):
+            try:
+                fn()
+            except Exception:
+                pass
+        raise
     _ROBOT_HW.update(
         {
             "zm": zm,
@@ -3371,14 +3386,15 @@ def api_robot_command(req: RobotCommandRequest, request: Request) -> Dict[str, A
             "hardware": _hardware_state_snapshot(),
         }
     except Exception as exc:
-        _ROBOT_HW["lastError"] = str(exc)
+        friendly = _format_friendly_hardware_error(cmd, exc)
+        _ROBOT_HW["lastError"] = friendly
         return {
             "ok": False,
             "executed": True,
             "command": cmd,
-            "humanMessage": f"Could not complete '{desc}': {exc}",
+            "humanMessage": friendly,
             "pythonSnippet": snippet,
-            "error": str(exc),
+            "error": friendly,
             "hardware": _hardware_state_snapshot(),
         }
     finally:

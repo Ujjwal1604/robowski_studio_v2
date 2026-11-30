@@ -1542,6 +1542,36 @@ with open({str(out_json)!r}, 'w') as f:
             self.assertTrue(res_stat["ok"])
             self.assertEqual(res_stat["data"]["errorCode"], "REid0001er00")
 
+        # 7. Friendly plain-English error messages for COM5 PermissionError, missing port, Kvaser CAN, and Alarm
+        com5_msg = robot_safety.format_friendly_hardware_error(
+            "init_hardware",
+            RuntimeError("could not open port 'COM5': PermissionError(13, 'Access is denied.', None, 5)"),
+        )
+        self.assertIn("Connect & Home failed", com5_msg)
+        self.assertIn("COM5 (XY gantry)", com5_msg)
+        self.assertIn("already in use", com5_msg)
+        self.assertIn("main.py", com5_msg)
+        self.assertNotIn("PermissionError(13", com5_msg)
+
+        missing_msg = robot_safety.format_friendly_hardware_error(
+            "nanodrop_connect",
+            RuntimeError("could not open port 'COM6': FileNotFoundError(2, 'The system cannot find the file specified.')"),
+        )
+        self.assertIn("COM6 (NanoDrop Arduino)", missing_msg)
+        self.assertIn("not found", missing_msg)
+
+        can_msg = robot_safety.format_friendly_hardware_error(
+            "init_hardware",
+            RuntimeError("canlib.exceptions.CanNotFound: Specified device not found"),
+        )
+        self.assertIn("Kvaser CAN", can_msg)
+
+        alarm_msg = robot_safety.format_friendly_hardware_error(
+            "move_xy_rel",
+            RuntimeError("ALARM:1 Hard limit triggered"),
+        )
+        self.assertIn("Clear Alarm", alarm_msg)
+
 
 if __name__ == "__main__":
     unittest.main()

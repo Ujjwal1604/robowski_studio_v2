@@ -57,6 +57,7 @@ from robot_safety import (  # noqa: E402
     apply_custom_xy_to_container as _apply_custom_xy_to_container,
     compute_preset_well_xy as _compute_preset_well_xy,
     default_deck_layout_for_robot as _default_deck_layout_for_robot,
+    format_friendly_hardware_error as _format_friendly_hardware_error,
     format_well_name as _format_well_name,
     introspect_deck_layout as _introspect_deck_layout,
     is_protected_system_path as _is_protected_system_path,
@@ -1470,24 +1471,39 @@ class RobotPcAgent:
         # Match main.py initiate_hardware() 1-to-1: Zeus and Arduino/GRBL MUST have
         # their 3-second boot waits after opening CAN/COM5 or GRBL drops $H during DTR reset
         # and pipetter.py's send_to_xy_stage() hangs forever waiting for 'ok'.
-        zm = zeus.ZeusModule(id=1)
-        time.sleep(3)
-        gt = pipetter.Gantry(zeus=zm)
-        time.sleep(3)
+        zm: Any = None
+        gt: Any = None
         try:
-            ser = getattr(gt, "serial", None)
-            if ser is not None:
-                if hasattr(ser, "reset_input_buffer"):
-                    ser.reset_input_buffer()
-                # Wake GRBL banner & verify port is responsive before any blocking send_to_xy_stage
-                ser.write(b"\r\n\r\n")
-                time.sleep(0.3)
-                if hasattr(ser, "reset_input_buffer"):
-                    ser.reset_input_buffer()
+            zm = zeus.ZeusModule(id=1)
+            time.sleep(3)
+            gt = pipetter.Gantry(zeus=zm)
+            time.sleep(3)
+            try:
+                ser = getattr(gt, "serial", None)
+                if ser is not None:
+                    if hasattr(ser, "reset_input_buffer"):
+                        ser.reset_input_buffer()
+                    # Wake GRBL banner & verify port is responsive before any blocking send_to_xy_stage
+                    ser.write(b"\r\n\r\n")
+                    time.sleep(0.3)
+                    if hasattr(ser, "reset_input_buffer"):
+                        ser.reset_input_buffer()
+            except Exception:
+                pass
+            pt = pipetter.Pipetter(zeus=zm, gantry=gt)
+            time.sleep(1)
         except Exception:
-            pass
-        pt = pipetter.Pipetter(zeus=zm, gantry=gt)
-        time.sleep(1)
+            # Never leak an open Zeus CAN bus or COM port if a later step (like busy COM5) fails!
+            for fn in (
+                lambda: gt.serial.close() if gt is not None and getattr(gt, "serial", None) is not None else None,
+                lambda: zm.remoteFrameNotifier.stop() if zm is not None and getattr(zm, "remoteFrameNotifier", None) is not None else None,
+                lambda: zm.CANBus.shutdown() if zm is not None and getattr(zm, "CANBus", None) is not None else None,
+            ):
+                try:
+                    fn()
+                except Exception:
+                    pass
+            raise
         self.hw.update(
             {
                 "zm": zm,
@@ -3822,14 +3838,15 @@ class RobotPcAgent:
                 "hardware": self._hardware_snapshot(),
             }
         except Exception as exc:
-            self.hw["lastError"] = str(exc)
+            friendly = _format_friendly_hardware_error(cmd, exc)
+            self.hw["lastError"] = friendly
             return {
                 "commandId": cmd_id,
                 "ok": False,
                 "executed": True,
                 "command": cmd,
-                "humanMessage": f"Could not run {cmd}: {exc}",
-                "error": str(exc),
+                "humanMessage": friendly,
+                "error": friendly,
                 "hardware": self._hardware_snapshot(),
             }
         finally:

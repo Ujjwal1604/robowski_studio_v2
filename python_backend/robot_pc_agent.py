@@ -39,6 +39,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -463,6 +464,8 @@ class RobotPcAgent:
         base_name = os.environ.get("PIPETTER_NAME", "Robowski#2").strip() or "Robowski#2"
         self.robot_name = f"{base_name} (Dry-Run Simulator)" if self.simulate else base_name
         self.requested_run_path: Optional[str] = None
+        self.extra_watch_folders: List[Path] = []
+        self._extra_watch_raw: List[str] = []
         try:
             self.idle_release_sec = max(0, int(os.environ.get("ROBOWSKI_IDLE_RELEASE_SEC", "300").strip() or "300"))
         except ValueError:
@@ -634,13 +637,78 @@ class RobotPcAgent:
 
     def _watch_roots(self) -> List[Path]:
         roots: List[Path] = []
-        d = self._data_dir()
-        if d is not None:
-            roots.append(d)
+        seen: set[str] = set()
+
+        def _add(p: Optional[Path]) -> None:
+            if p is None:
+                return
+            try:
+                resolved = p.resolve()
+                if not resolved.exists() or not resolved.is_dir():
+                    return
+                key = str(resolved).lower()
+                if key not in seen:
+                    seen.add(key)
+                    roots.append(resolved)
+            except OSError:
+                pass
+
+        _add(self._data_dir())
         for extra in _read_optional_folder_list("watch_folders.txt"):
-            if extra not in roots:
-                roots.append(extra)
+            _add(extra)
+        for extra in self.extra_watch_folders:
+            _add(extra)
+        # Include custom default save folder if it already exists on disk
+        try:
+            raw_save = (
+                os.environ.get("ROBOWSKI_SAVE_FOLDER", "").strip().strip('"').strip("'")
+                or _read_optional_text_file("save_folder.txt")
+            )
+            if raw_save and not _is_protected_system_path(raw_save):
+                _add(Path(raw_save).expanduser())
+        except Exception:
+            pass
         return roots
+
+    def _sync_extra_watch_folders(self, raw_items: List[Any]) -> None:
+        cleaned = [str(x).strip().strip('"').strip("'") for x in raw_items if isinstance(x, str) and str(x).strip()]
+        if cleaned == self._extra_watch_raw:
+            return
+        self._extra_watch_raw = cleaned
+        resolved_dirs: List[Path] = []
+        seen: set[str] = set()
+        for item in cleaned:
+            if _is_protected_system_path(item):
+                continue
+            try:
+                cand = Path(item).expanduser().resolve()
+                if _is_protected_system_path(str(cand)):
+                    continue
+                target_dir = cand.parent if cand.is_file() else cand
+                if target_dir.exists() and target_dir.is_dir():
+                    key = str(target_dir).lower()
+                    if key not in seen:
+                        seen.add(key)
+                        resolved_dirs.append(target_dir)
+            except OSError:
+                continue
+        self.extra_watch_folders = resolved_dirs
+        self._disk_scan_cache = None
+        # Persist to watch_folders.txt next to this script when writable (e.g. USB stick)
+        try:
+            wf_path = SCRIPT_DIR / "watch_folders.txt"
+            if resolved_dirs:
+                existing = _read_optional_folder_list("watch_folders.txt")
+                merged: List[str] = []
+                m_seen: set[str] = set()
+                for p in list(existing) + resolved_dirs:
+                    k = str(p).lower()
+                    if k not in m_seen:
+                        m_seen.add(k)
+                        merged.append(str(p))
+                wf_path.write_text("\n".join(merged) + "\n", encoding="utf-8")
+        except OSError:
+            pass
 
     def _find_tip_rack_json(self, data_dir: Optional[Path]) -> Optional[Path]:
         sub = "roboski1" if "1" in self.robot_name else "roboski2"
@@ -669,35 +737,109 @@ class RobotPcAgent:
             p = Path(log_env).expanduser()
             if p.exists() and p.is_file():
                 return p.resolve()
-        candidates: List[Path] = []
+        search_dirs: List[Path] = []
         if data_dir is not None:
-            for pf in (data_dir.parent / "pipetter_files", data_dir / "pipetter_files"):
-                if pf.exists() and pf.is_dir():
-                    candidates.extend(
-                        [pf / "main_roboski2.log", pf / "main_roboski1.log", pf / "main.log"]
-                    )
-                    candidates.extend(
-                        sorted(pf.glob("*.log"), key=lambda x: x.stat().st_mtime, reverse=True)
-                    )
-        for c in candidates:
-            if c.exists() and c.is_file():
-                return c.resolve()
-        return None
+            search_dirs.extend([data_dir / "pipetter_files", data_dir.parent / "pipetter_files"])
+        zeus_dir = self._find_zeus_dir()
+        if zeus_dir is not None:
+            search_dirs.extend([zeus_dir, zeus_dir.parent / "pipetter_files"])
 
-    def _extract_logged_excel_path(self, raw_log_lines: List[str]) -> Optional[Path]:
-        """Reads the exact Excel file path that Robowski's planner.py logged it is currently running."""
-        for line in reversed(raw_log_lines):
-            m = re.search(r"Interpretating dataframe_filename from\s+(.+?\.xlsx)", line, re.IGNORECASE)
-            if not m:
+        # Match this robot's hood first (Roboski#1 -> main_roboski1.log, Robowski#2 -> main_roboski2.log)
+        prefer_name = "main_roboski1.log" if "1" in self.robot_name else "main_roboski2.log"
+        preferred_hits: List[Path] = []
+        generic_hits: List[Path] = []
+        other_hits: List[Path] = []
+        seen: set[str] = set()
+        for d in search_dirs:
+            if not d.exists() or not d.is_dir():
                 continue
-            raw_path = m.group(1).strip().strip('"').strip("'")
-            cand = Path(raw_path).expanduser()
             try:
-                resolved = cand.resolve()
-                if resolved.exists() and resolved.is_file() and resolved.suffix.lower() == ".xlsx":
-                    return resolved
+                for lf in d.glob("*.log"):
+                    if not lf.is_file():
+                        continue
+                    res = lf.resolve()
+                    key = str(res).lower()
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    lname = res.name.lower()
+                    if lname == prefer_name:
+                        preferred_hits.append(res)
+                    elif lname == "main.log":
+                        generic_hits.append(res)
+                    else:
+                        other_hits.append(res)
             except OSError:
                 continue
+
+        def _newest(paths: List[Path]) -> Optional[Path]:
+            best: Optional[Path] = None
+            best_m = -1.0
+            for p in paths:
+                try:
+                    m = p.stat().st_mtime
+                    if m > best_m:
+                        best_m = m
+                        best = p
+                except OSError:
+                    continue
+            return best
+
+        return _newest(preferred_hits) or _newest(generic_hits) or _newest(other_hits)
+
+    @staticmethod
+    def _is_robowski_run_xlsx(fp: Path) -> bool:
+        """Fast (~0.3 ms) check whether an .xlsx workbook contains Robowski reaction run sheets."""
+        try:
+            with zipfile.ZipFile(fp, "r") as zf:
+                if "xl/workbook.xml" not in zf.namelist():
+                    return False
+                xml_bytes = zf.read("xl/workbook.xml")
+            return (
+                b"reactions_with_run_info" in xml_bytes
+                or b'name="reactions"' in xml_bytes
+                or b"name='reactions'" in xml_bytes
+            )
+        except Exception:
+            return False
+
+    def _extract_logged_excel_path(
+        self, log_file: Optional[Path], raw_log_lines: List[str]
+    ) -> Optional[Path]:
+        """Reads the exact Excel file path that Robowski's planner.py logged it is currently running.
+
+        Scans up to the last 2 MB of the log file (not just the last 80 lines) so the active
+        workbook is still detected hours into a 54-vial run after thousands of pipetting lines.
+        """
+        lines_to_scan: List[str] = list(raw_log_lines)
+        if log_file is not None:
+            try:
+                with log_file.open("rb") as f:
+                    f.seek(0, os.SEEK_END)
+                    size = f.tell()
+                    f.seek(max(0, size - 2 * 1024 * 1024), os.SEEK_SET)
+                    chunk = f.read().decode("utf-8", errors="replace")
+                lines_to_scan = [ln for ln in chunk.splitlines() if ln.strip()]
+            except Exception:
+                pass
+
+        patterns = (
+            r"Interpretating dataframe_filename from\s+(.+?\.xlsx)",
+            r"dataframe_filename\s*[=:]\s*[\"']?(.+?\.xlsx)",
+        )
+        for line in reversed(lines_to_scan):
+            for pat in patterns:
+                m = re.search(pat, line, re.IGNORECASE)
+                if not m:
+                    continue
+                raw_path = m.group(1).strip().strip('"').strip("'")
+                cand = Path(raw_path).expanduser()
+                try:
+                    resolved = cand.resolve()
+                    if resolved.exists() and resolved.is_file() and resolved.suffix.lower() == ".xlsx":
+                        return resolved
+                except OSError:
+                    continue
         return None
 
     def _read_tip_racks(self, data_dir: Optional[Path]) -> List[Dict[str, Any]]:
@@ -719,44 +861,91 @@ class RobotPcAgent:
             out.append({"tipType": tt, "remaining": rem, "total": total, "used": max(0, total - rem)})
         return out
 
-    def _list_recent_runs(self, roots: List[Path], logged_xlsx: Optional[Path], limit: int = 12) -> List[Dict[str, Any]]:
+    def _list_recent_runs(
+        self,
+        roots: List[Path],
+        logged_xlsx: Optional[Path],
+        script_xlsx: Optional[Path] = None,
+        requested_xlsx: Optional[Path] = None,
+        limit: int = 40,
+    ) -> List[Dict[str, Any]]:
+        pinned: List[tuple[float, Path, Optional[Path]]] = []
         found: List[tuple[float, Path, Path]] = []
         seen_paths: set[str] = set()
 
-        if logged_xlsx is not None:
+        def _try_pin(fp: Optional[Path], boost: float) -> None:
+            if fp is None:
+                return
             try:
-                seen_paths.add(str(logged_xlsx))
-                found.append((logged_xlsx.stat().st_mtime + 1.0, logged_xlsx, logged_xlsx.parent))
+                res = fp.resolve()
+                key = str(res).lower()
+                if key in seen_paths or not res.is_file() or res.suffix.lower() != ".xlsx":
+                    return
+                seen_paths.add(key)
+                base_match: Optional[Path] = None
+                for r in roots:
+                    try:
+                        res.relative_to(r)
+                        base_match = r
+                        break
+                    except ValueError:
+                        continue
+                pinned.append((res.stat().st_mtime + boost, res, base_match))
             except OSError:
                 pass
 
+        _try_pin(script_xlsx, 3.0)
+        _try_pin(logged_xlsx, 2.0)
+        _try_pin(requested_xlsx, 1.0)
+
+        skip_dirs = {"__pycache__", "node_modules", ".git", ".venv", "venv", "$recycle.bin", "system volume information"}
         for root_dir in roots:
             root_depth = len(root_dir.parts)
             for root, dirs, files in os.walk(root_dir):
                 cur = Path(root)
-                if len(cur.parts) - root_depth > 4:
+                if len(cur.parts) - root_depth > 8:
                     dirs[:] = []
                     continue
-                dirs[:] = [d for d in dirs if not d.startswith(".") and d not in {"__pycache__", "node_modules"}]
+                dirs[:] = [d for d in dirs if not d.startswith(".") and d.lower() not in skip_dirs]
                 for fname in files:
                     if not fname.lower().endswith(".xlsx") or fname.startswith("~$"):
                         continue
                     fp = (cur / fname).resolve()
-                    if str(fp) in seen_paths:
+                    key = str(fp).lower()
+                    if key in seen_paths:
                         continue
                     try:
-                        seen_paths.add(str(fp))
+                        seen_paths.add(key)
                         found.append((fp.stat().st_mtime, fp, root_dir))
                     except OSError:
                         continue
 
         found.sort(key=lambda item: item[0], reverse=True)
+
+        # Prioritize real Robowski run workbooks so unrelated Excel files don't crowd out runs
+        robowski_runs: List[tuple[float, Path, Optional[Path]]] = []
+        other_xlsx: List[tuple[float, Path, Optional[Path]]] = []
+        for mtime, fp, base in found[:200]:
+            if self._is_robowski_run_xlsx(fp):
+                robowski_runs.append((mtime, fp, base))
+                if len(robowski_runs) >= limit:
+                    break
+            elif len(other_xlsx) < 12:
+                other_xlsx.append((mtime, fp, base))
+
+        combined: List[tuple[float, Path, Optional[Path]]] = list(pinned) + robowski_runs
+        if len(combined) < 12:
+            combined.extend(other_xlsx[: max(0, 12 - len(combined))])
+
         out: List[Dict[str, Any]] = []
-        for _, fp, base in found[:limit]:
-            try:
-                rel = str(fp.relative_to(base)).replace("\\", "/")
-            except ValueError:
-                rel = fp.name
+        for _, fp, base in combined[:limit]:
+            if base is not None:
+                try:
+                    rel = str(fp.relative_to(base)).replace("\\", "/")
+                except ValueError:
+                    rel = str(fp)
+            else:
+                rel = str(fp)
             try:
                 mtime = fp.stat().st_mtime
             except OSError:
@@ -765,26 +954,50 @@ class RobotPcAgent:
                 {
                     "fileName": fp.name,
                     "relativePath": rel,
+                    "fullPath": str(fp),
                     "updatedIso": datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat(),
                 }
             )
         return out
 
     def _resolve_allowed_xlsx(
-        self, roots: List[Path], logged_xlsx: Optional[Path], rel_path: str
+        self,
+        roots: List[Path],
+        logged_xlsx: Optional[Path],
+        rel_path: str,
+        script_xlsx: Optional[Path] = None,
     ) -> Optional[Path]:
         if not rel_path or "\x00" in rel_path:
             return None
-        if logged_xlsx is not None and (rel_path == logged_xlsx.name or rel_path == str(logged_xlsx)):
+        cleaned = rel_path.strip().strip('"').strip("'")
+        if logged_xlsx is not None and (cleaned == logged_xlsx.name or cleaned == str(logged_xlsx)):
             return logged_xlsx
+        if script_xlsx is not None and (cleaned == script_xlsx.name or cleaned == str(script_xlsx)):
+            return script_xlsx
         for base in roots:
-            cand = (base / rel_path).resolve()
-            root_str = str(base)
-            cand_str = str(cand)
-            if not (cand_str == root_str or cand_str.startswith(root_str + os.sep)):
+            try:
+                cand = (base / cleaned).resolve()
+                root_str = str(base)
+                cand_str = str(cand)
+                if not (cand_str == root_str or cand_str.startswith(root_str + os.sep)):
+                    continue
+                if cand.exists() and cand.is_file() and cand.suffix.lower() == ".xlsx":
+                    return cand
+            except OSError:
                 continue
-            if cand.exists() and cand.is_file() and cand.suffix.lower() == ".xlsx":
-                return cand
+        # Also allow explicit full .xlsx file paths pasted by the user (excluding OS system paths)
+        if not _is_protected_system_path(cleaned):
+            try:
+                direct = Path(cleaned).expanduser().resolve()
+                if (
+                    not _is_protected_system_path(str(direct))
+                    and direct.exists()
+                    and direct.is_file()
+                    and direct.suffix.lower() == ".xlsx"
+                ):
+                    return direct
+            except OSError:
+                pass
         return None
 
     def _parse_run_xlsx(self, xlsx_path: Path, base_dir: Optional[Path]) -> Optional[Dict[str, Any]]:
@@ -1129,23 +1342,62 @@ class RobotPcAgent:
             raw_tail = cached["raw_tail"]
             last_updated_iso = cached["last_updated_iso"]
             seconds_ago = cached["seconds_ago"]
+            watched_folders = cached["watched_folders"]
         else:
             roots = self._watch_roots()
+            watched_folders = [str(r) for r in roots]
             log_file = self._find_log_file(data_dir)
             tip_racks = self._read_tip_racks(data_dir)
 
             raw_tail = self._tail_log(log_file, max_lines=80) if log_file is not None else []
-            logged_xlsx = self._extract_logged_excel_path(raw_tail)
-            available_runs = self._list_recent_runs(roots, logged_xlsx)
+            logged_xlsx = self._extract_logged_excel_path(log_file, raw_tail)
+
+            script_xlsx: Optional[Path] = None
+            sr_cur = self.hw.get("scriptRun")
+            if isinstance(sr_cur, dict) and sr_cur.get("excelPath"):
+                try:
+                    sc = Path(str(sr_cur["excelPath"])).expanduser().resolve()
+                    if sc.is_file() and sc.suffix.lower() == ".xlsx":
+                        script_xlsx = sc
+                except OSError:
+                    pass
+
+            requested_xlsx: Optional[Path] = None
+            if self.requested_run_path:
+                requested_xlsx = self._resolve_allowed_xlsx(
+                    roots, logged_xlsx, self.requested_run_path, script_xlsx=script_xlsx
+                )
+
+            available_runs = self._list_recent_runs(
+                roots, logged_xlsx, script_xlsx=script_xlsx, requested_xlsx=requested_xlsx
+            )
 
             active_run = None
-            target: Optional[Path] = None
-            if self.requested_run_path:
-                target = self._resolve_allowed_xlsx(roots, logged_xlsx, self.requested_run_path)
+            target: Optional[Path] = requested_xlsx
+            if target is None and script_xlsx is not None and isinstance(sr_cur, dict) and sr_cur.get("active"):
+                target = script_xlsx
             if target is None and logged_xlsx is not None:
                 target = logged_xlsx
+            if target is None and script_xlsx is not None:
+                target = script_xlsx
             if target is None and available_runs:
-                target = self._resolve_allowed_xlsx(roots, logged_xlsx, available_runs[0]["relativePath"])
+                for cand_run in available_runs:
+                    cand_p = self._resolve_allowed_xlsx(
+                        roots,
+                        logged_xlsx,
+                        cand_run.get("fullPath") or cand_run["relativePath"],
+                        script_xlsx=script_xlsx,
+                    )
+                    if cand_p is not None and self._is_robowski_run_xlsx(cand_p):
+                        target = cand_p
+                        break
+                if target is None:
+                    target = self._resolve_allowed_xlsx(
+                        roots,
+                        logged_xlsx,
+                        available_runs[0].get("fullPath") or available_runs[0]["relativePath"],
+                        script_xlsx=script_xlsx,
+                    )
             if target is not None:
                 active_run = self._parse_run_xlsx(target, data_dir)
 
@@ -1170,6 +1422,7 @@ class RobotPcAgent:
                 "raw_tail": raw_tail,
                 "last_updated_iso": last_updated_iso,
                 "seconds_ago": seconds_ago,
+                "watched_folders": watched_folders,
             }
             self._disk_scan_cache_req = self.requested_run_path
             self._disk_scan_cache_mono = now_mono
@@ -1246,6 +1499,7 @@ class RobotPcAgent:
             "tipRacks": tip_racks,
             "activeRun": active_run,
             "availableRuns": available_runs,
+            "watchedFolders": watched_folders,
             "recentActivity": recent_activity,
             "rawLogTail": raw_tail[-40:],
             "hardware": self._hardware_snapshot(),
@@ -1752,7 +2006,7 @@ class RobotPcAgent:
         roots = self._watch_roots()
         log_file = self._find_log_file(data_dir)
         raw_tail = self._tail_log(log_file, max_lines=80) if log_file is not None else []
-        logged_xlsx = self._extract_logged_excel_path(raw_tail)
+        logged_xlsx = self._extract_logged_excel_path(log_file, raw_tail)
 
         if excel_source == "existing":
             rel_path = str(params.get("excel_rel_path") or "").strip()
@@ -4150,9 +4404,14 @@ class RobotPcAgent:
                         print("[Robowski Helper] Reconnected to personal PC!")
                         was_offline = False
 
-                    req_path = reply.get("requestedRunPath")
-                    if isinstance(req_path, str) and req_path.strip():
-                        self.requested_run_path = req_path.strip()
+                    if "requestedRunPath" in reply:
+                        req_path = reply.get("requestedRunPath")
+                        new_req = req_path.strip() if isinstance(req_path, str) and req_path.strip() else None
+                        if new_req != self.requested_run_path:
+                            self.requested_run_path = new_req
+                            self._disk_scan_cache = None
+                    if "watchFolders" in reply and isinstance(reply.get("watchFolders"), list):
+                        self._sync_extra_watch_folders(reply.get("watchFolders"))
 
                     # Priority 1: Handle stop signals immediately on the main polling thread
                     stop_sig = reply.get("stopSignal")

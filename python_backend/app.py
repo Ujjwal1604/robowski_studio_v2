@@ -34,6 +34,7 @@ import sys
 import threading
 import time
 import uuid
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1422,6 +1423,7 @@ _RELAY_STATE: Dict[str, Any] = {
     "status": None,
     "pushedAt": 0.0,
     "requestedRunPath": None,
+    "watchFolders": [],
     "pendingCommand": None,  # signed dict: id, command, params, issuedAt, signature, createdAt, description
     "stopSignal": None,      # high-priority signed dict for emergency_stop / plate_transfer_stop
     "activeCommandId": None,
@@ -1516,8 +1518,9 @@ def _find_robot_log_file() -> Optional[Path]:
     pf = _get_pipetter_files_dir()
     if pf is None:
         return None
-    preferred = [pf / "main_roboski2.log", pf / "main_roboski1.log", pf / "main.log"]
-    for cand in preferred:
+    prefer = "main_roboski1.log" if "1" in ROBOT_NAME else "main_roboski2.log"
+    other = "main_roboski2.log" if prefer == "main_roboski1.log" else "main_roboski1.log"
+    for cand in (pf / prefer, pf / "main.log", pf / other):
         if cand.exists() and cand.is_file():
             return cand.resolve()
     logs = sorted(pf.glob("*.log"), key=lambda x: x.stat().st_mtime, reverse=True)
@@ -1649,43 +1652,117 @@ def _tail_log_lines(log_path: Path, max_lines: int = 80) -> List[str]:
         return []
 
 
-def _list_recent_robot_runs(data_dir: Path, limit: int = 25) -> List[Dict[str, Any]]:
-    found: List[tuple[float, Path]] = []
+def _is_robowski_run_xlsx_file(fp: Path) -> bool:
     try:
-        for p in data_dir.rglob("*.xlsx"):
-            if p.name.startswith("~$"):
-                continue
-            try:
-                found.append((p.stat().st_mtime, p))
-            except OSError:
-                continue
+        with zipfile.ZipFile(fp, "r") as zf:
+            if "xl/workbook.xml" not in zf.namelist():
+                return False
+            xml_bytes = zf.read("xl/workbook.xml")
+        return (
+            b"reactions_with_run_info" in xml_bytes
+            or b'name="reactions"' in xml_bytes
+            or b"name='reactions'" in xml_bytes
+        )
     except Exception:
-        return []
-    found.sort(key=lambda pair: pair[0], reverse=True)
-    out: List[Dict[str, Any]] = []
-    for mtime, p in found[:limit]:
+        return False
+
+
+def _list_recent_robot_runs(
+    data_dir: Optional[Path], extra_roots: Optional[List[Path]] = None, limit: int = 40
+) -> List[Dict[str, Any]]:
+    roots: List[Path] = []
+    seen_roots: set[str] = set()
+    for r in ([data_dir] if data_dir is not None else []) + list(extra_roots or []):
+        if r is None:
+            continue
         try:
-            rel = str(p.resolve().relative_to(data_dir.resolve())).replace("\\", "/")
+            rr = r.resolve()
+            if rr.exists() and rr.is_dir():
+                k = str(rr).lower()
+                if k not in seen_roots:
+                    seen_roots.add(k)
+                    roots.append(rr)
+        except OSError:
+            continue
+
+    found: List[tuple[float, Path, Path]] = []
+    seen_files: set[str] = set()
+    skip_dirs = {"__pycache__", "node_modules", ".git", ".venv", "venv"}
+    for root_dir in roots:
+        root_depth = len(root_dir.parts)
+        try:
+            for root, dirs, files in os.walk(root_dir):
+                cur = Path(root)
+                if len(cur.parts) - root_depth > 8:
+                    dirs[:] = []
+                    continue
+                dirs[:] = [d for d in dirs if not d.startswith(".") and d.lower() not in skip_dirs]
+                for fname in files:
+                    if not fname.lower().endswith(".xlsx") or fname.startswith("~$"):
+                        continue
+                    p = (cur / fname).resolve()
+                    fk = str(p).lower()
+                    if fk in seen_files:
+                        continue
+                    try:
+                        seen_files.add(fk)
+                        found.append((p.stat().st_mtime, p, root_dir))
+                    except OSError:
+                        continue
         except Exception:
             continue
+
+    found.sort(key=lambda item: item[0], reverse=True)
+    robowski_runs: List[tuple[float, Path, Path]] = []
+    other_runs: List[tuple[float, Path, Path]] = []
+    for mtime, p, base in found[:200]:
+        if _is_robowski_run_xlsx_file(p):
+            robowski_runs.append((mtime, p, base))
+            if len(robowski_runs) >= limit:
+                break
+        elif len(other_runs) < 12:
+            other_runs.append((mtime, p, base))
+
+    combined = robowski_runs
+    if len(combined) < 12:
+        combined = combined + other_runs[: max(0, 12 - len(combined))]
+
+    out: List[Dict[str, Any]] = []
+    for mtime, p, base in combined[:limit]:
+        try:
+            rel = str(p.relative_to(base)).replace("\\", "/")
+        except Exception:
+            rel = str(p)
         out.append(
             {
                 "fileName": p.name,
                 "relativePath": rel,
+                "fullPath": str(p),
                 "updatedIso": datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat(),
             }
         )
     return out
 
 
-def _resolve_confined_run_xlsx(data_dir: Path, rel_path: str) -> Path:
+def _resolve_confined_run_xlsx(
+    data_dir: Optional[Path], rel_path: str, extra_roots: Optional[List[Path]] = None
+) -> Optional[Path]:
     if not rel_path or not rel_path.lower().endswith(".xlsx"):
-        raise HTTPException(status_code=400, detail="Invalid run file path")
-    base = data_dir.resolve()
-    target = (base / rel_path).resolve()
-    if not str(target).startswith(str(base) + os.sep) or not target.exists() or not target.is_file():
-        raise HTTPException(status_code=404, detail="Run Excel file not found inside ROBOCHEM_DATA_PATH")
-    return target
+        return None
+    cleaned = rel_path.strip().strip('"').strip("'")
+    roots = ([data_dir] if data_dir is not None else []) + list(extra_roots or [])
+    for r in roots:
+        if r is None:
+            continue
+        try:
+            base = r.resolve()
+            cand_raw = Path(cleaned)
+            target = cand_raw.resolve() if cand_raw.is_absolute() else (base / cleaned).resolve()
+            if str(target).startswith(str(base) + os.sep) and target.exists() and target.is_file():
+                return target
+        except OSError:
+            continue
+    return None
 
 
 def _parse_robot_run_xlsx(xlsx_path: Path, data_dir: Path) -> Optional[Dict[str, Any]]:
@@ -1694,9 +1771,14 @@ def _parse_robot_run_xlsx(xlsx_path: Path, data_dir: Path) -> Optional[Dict[str,
     except Exception:
         return None
     try:
-        if "reactions_with_run_info" not in wb.sheetnames:
+        sheet_name = None
+        for cand in ("reactions_with_run_info", "reactions"):
+            if cand in wb.sheetnames:
+                sheet_name = cand
+                break
+        if sheet_name is None:
             return None
-        ws_rx = wb["reactions_with_run_info"]
+        ws_rx = wb[sheet_name]
         rx_rows = list(ws_rx.iter_rows(values_only=True))
         if len(rx_rows) < 2:
             return None
@@ -2121,6 +2203,7 @@ def api_robot_relay_push(payload: RelayPushPayload, request: Request) -> Dict[st
         now_iso = datetime.now(timezone.utc).isoformat()
         _RELAY_STATE["pushedAt"] = now
         req_run = _RELAY_STATE["requestedRunPath"]
+        watch_folders = list(_RELAY_STATE.get("watchFolders") or [])
 
         # Only the active long-poll (or a non-waiting push) pops queued commands
         if _RELAY_STATE.get("pollGen") == my_gen or wait_sec <= 0.0:
@@ -2174,6 +2257,7 @@ def api_robot_relay_push(payload: RelayPushPayload, request: Request) -> Dict[st
         "ok": True,
         "longPollSupported": True,
         "requestedRunPath": req_run,
+        "watchFolders": watch_folders,
         "pendingCommand": pending_out,
         "stopSignal": stop_out,
     }
@@ -2423,15 +2507,74 @@ def api_robot_sim_agent_stop(request: Request) -> Dict[str, Any]:
     }
 
 
+class WatchFolderPayload(BaseModel):
+    path: str
+    action: str = Field(default="add")
+
+
+@app.post("/api/robot/watch-folder")
+def api_robot_watch_folder(payload: WatchFolderPayload, request: Request) -> Dict[str, Any]:
+    """Adds or removes an extra run folder (or direct .xlsx path) to scan on the Robot PC — no CLI needed."""
+    if _get_control_pin():
+        _verify_control_pin(request)
+    raw = (payload.path or "").strip().strip('"').strip("'")
+    action = (payload.action or "add").strip().lower()
+    if not raw or "\x00" in raw:
+        raise HTTPException(status_code=400, detail="Please enter a folder path or .xlsx file path.")
+    if len(raw) > 500:
+        raise HTTPException(status_code=400, detail="Path is too long.")
+
+    low = raw.lower().replace("/", "\\")
+    blocked_prefixes = ("c:\\windows", "c:\\program files", "/etc", "/bin", "/usr", "/sbin", "/proc", "/sys", "\\\\")
+    if any(low.startswith(bp) for bp in blocked_prefixes):
+        raise HTTPException(status_code=400, detail="System or network UNC paths cannot be watched.")
+
+    is_xlsx = raw.lower().endswith(".xlsx")
+    with _RELAY_LOCK:
+        cur_list: List[str] = list(_RELAY_STATE.get("watchFolders") or [])
+        if action == "remove":
+            cur_list = [p for p in cur_list if p.lower() != raw.lower()]
+            _RELAY_STATE["watchFolders"] = cur_list
+            if isinstance(_RELAY_STATE.get("requestedRunPath"), str) and _RELAY_STATE["requestedRunPath"].lower() == raw.lower():
+                _RELAY_STATE["requestedRunPath"] = None
+            msg = f"Removed watch path: {raw}"
+        else:
+            folder_entry = str(Path(raw).parent) if is_xlsx and ("\\" in raw or "/" in raw) else raw
+            if folder_entry and all(p.lower() != folder_entry.lower() for p in cur_list):
+                cur_list.append(folder_entry)
+            _RELAY_STATE["watchFolders"] = cur_list[:12]
+            if is_xlsx:
+                _RELAY_STATE["requestedRunPath"] = raw
+                msg = f"Watching workbook directly: {Path(raw).name} (and its folder)"
+            else:
+                _RELAY_STATE["requestedRunPath"] = None
+                msg = f"Added folder to scan: {folder_entry}"
+        _RELAY_STATE["pollGen"] = int(_RELAY_STATE.get("pollGen") or 0) + 1
+        _RELAY_COND.notify_all()
+
+    return {
+        "ok": True,
+        "watchFolders": cur_list,
+        "requestedRunPath": _RELAY_STATE.get("requestedRunPath"),
+        "humanMessage": msg,
+    }
+
+
 @app.get("/api/robot/status")
 def api_robot_status(run_path: Optional[str] = Query(default=None)) -> Dict[str, Any]:
     # Prefer live status pushed from the Robot PC helper if it has checked in
     with _RELAY_LOCK:
         if run_path is not None:
-            _RELAY_STATE["requestedRunPath"] = run_path.strip() or None
+            cleaned_rp = run_path.strip()
+            next_rp = None if (not cleaned_rp or cleaned_rp == "__auto__") else cleaned_rp
+            if next_rp != _RELAY_STATE.get("requestedRunPath"):
+                _RELAY_STATE["requestedRunPath"] = next_rp
+                _RELAY_STATE["pollGen"] = int(_RELAY_STATE.get("pollGen") or 0) + 1
+                _RELAY_COND.notify_all()
         relayed = copy.deepcopy(_RELAY_STATE["status"]) if _RELAY_STATE["status"] else None
         pushed_at = float(_RELAY_STATE["pushedAt"] or 0.0)
         active_cmd = _active_command_snapshot_locked()
+        custom_watch_folders = list(_RELAY_STATE.get("watchFolders") or [])
 
     sim_managed = _is_sim_agent_running()
     if relayed is not None and pushed_at > 0:
@@ -2442,6 +2585,7 @@ def api_robot_status(run_path: Optional[str] = Query(default=None)) -> Dict[str,
         relayed["agentLastSeenSecondsAgo"] = age
         relayed["activeCommand"] = active_cmd
         relayed["simAgentManaged"] = sim_managed
+        relayed["customWatchFolders"] = custom_watch_folders
         if not agent_online:
             relayed["state"] = "not_configured"
             mins = max(1, age // 60)
@@ -2453,19 +2597,20 @@ def api_robot_status(run_path: Optional[str] = Query(default=None)) -> Dict[str,
         return relayed
 
     data_dir = _get_robot_data_dir()
+    extra_roots = [Path(p).expanduser() for p in custom_watch_folders if p]
     log_file = _find_robot_log_file()
     tip_racks = _read_tip_racks()
-    available_runs = _list_recent_robot_runs(data_dir) if data_dir is not None else []
+    available_runs = _list_recent_robot_runs(data_dir, extra_roots=extra_roots) if (data_dir is not None or extra_roots) else []
 
     active_run: Optional[Dict[str, Any]] = None
-    if data_dir is not None:
+    if data_dir is not None or extra_roots:
         target_xlsx: Optional[Path] = None
-        if run_path:
-            target_xlsx = _resolve_confined_run_xlsx(data_dir, run_path)
+        if run_path and run_path.strip() and run_path.strip() != "__auto__":
+            target_xlsx = _resolve_confined_run_xlsx(data_dir, run_path.strip(), extra_roots=extra_roots)
         elif available_runs:
-            target_xlsx = _resolve_confined_run_xlsx(data_dir, available_runs[0]["relativePath"])
+            target_xlsx = _resolve_confined_run_xlsx(data_dir, available_runs[0]["relativePath"], extra_roots=extra_roots)
         if target_xlsx is not None:
-            active_run = _parse_robot_run_xlsx(target_xlsx, data_dir)
+            active_run = _parse_robot_run_xlsx(target_xlsx, data_dir or target_xlsx.parent)
 
     raw_tail = _tail_log_lines(log_file, max_lines=60) if log_file is not None else []
     recent_activity = [_translate_log_line(ln) for ln in raw_tail[-25:]][::-1]
@@ -2534,6 +2679,7 @@ def api_robot_status(run_path: Optional[str] = Query(default=None)) -> Dict[str,
             headline = f"{ROBOT_NAME} is ready — {active_run['totalVials']} vials queued"
             detail = f"Latest workbook: {active_run['fileName']}"
 
+    watched_local = [str(p) for p in ([data_dir] if data_dir else []) + extra_roots if p is not None and p.exists()]
     return {
         "ok": True,
         "robotName": ROBOT_NAME,
@@ -2547,6 +2693,8 @@ def api_robot_status(run_path: Optional[str] = Query(default=None)) -> Dict[str,
         "tipRacks": tip_racks,
         "activeRun": active_run,
         "availableRuns": available_runs,
+        "watchedFolders": watched_local,
+        "customWatchFolders": custom_watch_folders,
         "recentActivity": recent_activity,
         "rawLogTail": raw_tail[-40:],
         "hardware": _hardware_state_snapshot(),

@@ -48,6 +48,7 @@ import {
   sendRobotCommand,
   startSimulatedRobotAgent,
   stopSimulatedRobotAgent,
+  updateRobotWatchFolder,
   type RobotCommandResult,
   type RobotLiveStatus,
 } from '../../engine/predictor/backendClient';
@@ -216,6 +217,9 @@ export const RobotView: React.FC = () => {
   const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [selectedRunPath, setSelectedRunPath] = useState<string>('');
+  const [watchPathOpen, setWatchPathOpen] = useState<boolean>(false);
+  const [watchPathInput, setWatchPathInput] = useState<string>('');
+  const [watchPathBusy, setWatchPathBusy] = useState<boolean>(false);
 
   // Desktop & audio alert preferences
   const [alertPrefs, setAlertPrefs] = useState<AlertPrefs>(loadAlertPrefs);
@@ -435,16 +439,54 @@ export const RobotView: React.FC = () => {
         return;
       }
       if (!silent) setLoadingStatus(true);
-      const data = await fetchRobotLiveStatus(selectedRunPath || undefined, backendUrl);
+      const data = await fetchRobotLiveStatus(selectedRunPath || '__auto__', backendUrl);
       if (data) {
         setLiveStatus(data);
-        if (!selectedRunPath && data.activeRun?.relativePath) {
-          setSelectedRunPath(data.activeRun.relativePath);
-        }
       }
       if (!silent) setLoadingStatus(false);
     },
     [isConnected, backendUrl, selectedRunPath]
+  );
+
+  const handleAddWatchPath = useCallback(async () => {
+    const cleaned = watchPathInput.trim().replace(/^["']|["']$/g, '');
+    if (!cleaned || !isConnected || !backendUrl || watchPathBusy) return;
+    setWatchPathBusy(true);
+    try {
+      const res = await updateRobotWatchFolder(cleaned, 'add', backendUrl, controlPin || undefined);
+      toast(res.humanMessage);
+      if (res.ok) {
+        setWatchPathInput('');
+        if (cleaned.toLowerCase().endsWith('.xlsx')) {
+          setSelectedRunPath(cleaned);
+        } else {
+          setSelectedRunPath('');
+        }
+        // Wait briefly for the Robot PC helper to complete its instant wakeup rescan
+        await new Promise((r) => setTimeout(r, 900));
+        await refreshStatus(false);
+      }
+    } finally {
+      setWatchPathBusy(false);
+    }
+  }, [watchPathInput, isConnected, backendUrl, watchPathBusy, controlPin, toast, refreshStatus]);
+
+  const handleRemoveWatchFolder = useCallback(
+    async (folderPath: string) => {
+      if (!isConnected || !backendUrl || watchPathBusy) return;
+      setWatchPathBusy(true);
+      try {
+        const res = await updateRobotWatchFolder(folderPath, 'remove', backendUrl, controlPin || undefined);
+        toast(res.humanMessage);
+        if (res.ok) {
+          await new Promise((r) => setTimeout(r, 600));
+          await refreshStatus(false);
+        }
+      } finally {
+        setWatchPathBusy(false);
+      }
+    },
+    [isConnected, backendUrl, watchPathBusy, controlPin, toast, refreshStatus]
   );
 
   useEffect(() => {
@@ -1542,38 +1584,192 @@ export const RobotView: React.FC = () => {
               <Activity size={18} />
               Live experiment progress
             </h2>
-            {isConnected && liveStatus && liveStatus.availableRuns.length > 0 && (
-              <select
-                id="robot-run-picker"
-                aria-label="Watching experiment file"
-                value={selectedRunPath}
-                onChange={(e) => setSelectedRunPath(e.target.value)}
-                className="mono"
-                style={{
-                  maxWidth: '240px',
-                  height: '28px',
-                  fontSize: '11.5px',
-                  padding: '0 8px',
-                  borderRadius: '6px',
-                  border: '1px solid var(--line)',
-                  background: 'var(--soft)',
-                  color: 'var(--fg)',
-                }}
-              >
-                {liveStatus.availableRuns.map((r) => (
-                  <option key={r.relativePath} value={r.relativePath}>
-                    {r.relativePath}
-                  </option>
-                ))}
-              </select>
+            {isConnected && liveStatus && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                <select
+                  id="robot-run-picker"
+                  aria-label="Watching experiment file"
+                  value={selectedRunPath}
+                  onChange={(e) => setSelectedRunPath(e.target.value)}
+                  className="mono"
+                  style={{
+                    maxWidth: '280px',
+                    height: '28px',
+                    fontSize: '11.5px',
+                    padding: '0 8px',
+                    borderRadius: '6px',
+                    border: '1px solid var(--line)',
+                    background: 'var(--soft)',
+                    color: 'var(--fg)',
+                  }}
+                >
+                  <option value="">Auto — follow live run (latest)</option>
+                  {selectedRunPath &&
+                    !liveStatus.availableRuns.some(
+                      (r) => (r.fullPath || r.relativePath) === selectedRunPath || r.relativePath === selectedRunPath
+                    ) && (
+                      <option value={selectedRunPath}>{selectedRunPath}</option>
+                    )}
+                  {liveStatus.availableRuns.map((r) => {
+                    const val = r.fullPath || r.relativePath;
+                    const dt = r.updatedIso ? new Date(r.updatedIso) : null;
+                    const dateTag =
+                      dt && !Number.isNaN(dt.getTime())
+                        ? ` · ${dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} ${dt.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`
+                        : '';
+                    return (
+                      <option key={val} value={val}>
+                        {r.relativePath}
+                        {dateTag}
+                      </option>
+                    );
+                  })}
+                </select>
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => setWatchPathOpen((v) => !v)}
+                  style={{ whiteSpace: 'nowrap', height: '28px', fontSize: '11.5px', padding: '0 8px' }}
+                  title="Add a Robot PC folder or paste an .xlsx workbook path"
+                >
+                  {watchPathOpen ? 'Hide path' : '+ Folder / .xlsx'}
+                </button>
+              </div>
             )}
           </div>
+          {isConnected && watchPathOpen && (
+            <div
+              style={{
+                marginBottom: '12px',
+                padding: '10px 12px',
+                borderRadius: '8px',
+                border: '1px solid var(--line)',
+                background: 'var(--soft)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+              }}
+            >
+              <div style={{ fontSize: '11.5px', color: 'var(--muted)' }}>
+                Paste a <strong>folder path</strong> on the Robot PC (to list its runs in the dropdown) or a direct{' '}
+                <strong>.xlsx workbook path</strong> to watch immediately:
+              </div>
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                <input
+                  type="text"
+                  value={watchPathInput}
+                  onChange={(e) => setWatchPathInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleAddWatchPath();
+                  }}
+                  placeholder="e.g. D:\Experiments\Ujjwal  or  C:\Users\Lab\Desktop\my_run.xlsx"
+                  className="mono"
+                  style={{
+                    flex: '1 1 240px',
+                    height: '30px',
+                    fontSize: '11.5px',
+                    padding: '0 8px',
+                    borderRadius: '6px',
+                    border: '1px solid var(--line)',
+                    background: 'var(--panel)',
+                    color: 'var(--fg)',
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn sm primary"
+                  disabled={watchPathBusy || !watchPathInput.trim()}
+                  onClick={handleAddWatchPath}
+                  style={{ whiteSpace: 'nowrap', height: '30px' }}
+                >
+                  {watchPathBusy ? 'Updating…' : 'Watch path'}
+                </button>
+              </div>
+              {liveStatus?.watchedFolders && liveStatus.watchedFolders.length > 0 && (
+                <div style={{ fontSize: '11px', color: 'var(--muted)' }}>
+                  Scanning on Robot PC:{' '}
+                  <span className="mono">{liveStatus.watchedFolders.join('  |  ')}</span>
+                </div>
+              )}
+              {liveStatus?.customWatchFolders && liveStatus.customWatchFolders.length > 0 && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
+                  <span style={{ fontSize: '11px', color: 'var(--muted)' }}>Added folders:</span>
+                  {liveStatus.customWatchFolders.map((fp) => (
+                    <span
+                      key={fp}
+                      className="mono"
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '5px',
+                        fontSize: '11px',
+                        padding: '2px 7px',
+                        borderRadius: '5px',
+                        border: '1px solid var(--line)',
+                        background: 'var(--panel)',
+                      }}
+                    >
+                      {fp}
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveWatchFolder(fp)}
+                        disabled={watchPathBusy}
+                        aria-label={`Remove ${fp}`}
+                        style={{
+                          background: 'none',
+                          border: 'none',
+                          color: 'var(--muted)',
+                          cursor: 'pointer',
+                          padding: 0,
+                          lineHeight: 1,
+                          fontSize: '13px',
+                        }}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           {activeRun ? (
             <>
-              <p className="sub" style={{ marginBottom: '12px' }}>
-                Reading <span className="mono">{activeRun.fileName}</span>
-                {activeRun.plateBarcode ? ` · Barcode ${activeRun.plateBarcode}` : ''}
-              </p>
+              {(() => {
+                const updatedDate = activeRun.updatedIso ? new Date(activeRun.updatedIso) : null;
+                const ageMins =
+                  updatedDate && !Number.isNaN(updatedDate.getTime())
+                    ? Math.max(0, Math.round((Date.now() - updatedDate.getTime()) / 60000))
+                    : null;
+                const ageText =
+                  ageMins === null
+                    ? ''
+                    : ageMins < 2
+                      ? 'updated just now'
+                      : ageMins < 60
+                        ? `updated ${ageMins}m ago`
+                        : ageMins < 60 * 24
+                          ? `updated ${Math.round(ageMins / 60)}h ago`
+                          : `last modified ${Math.round(ageMins / (60 * 24))}d ago (previous run)`;
+                const isOldRun = ageMins !== null && ageMins >= 60 * 12;
+                return (
+                  <p className="sub" style={{ marginBottom: '12px' }}>
+                    Reading <span className="mono">{activeRun.fileName}</span>
+                    {activeRun.plateBarcode ? ` · Barcode ${activeRun.plateBarcode}` : ''}
+                    {ageText ? (
+                      <span
+                        style={{
+                          marginLeft: '8px',
+                          color: isOldRun ? 'var(--warn)' : 'var(--muted)',
+                          fontWeight: isOldRun ? 600 : 400,
+                        }}
+                      >
+                        · {ageText}
+                      </span>
+                    ) : null}
+                  </p>
+                );
+              })()}
 
               {/* Overall progress bar */}
               <div style={{ marginBottom: '14px' }}>

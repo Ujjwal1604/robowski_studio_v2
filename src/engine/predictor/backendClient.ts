@@ -767,7 +767,9 @@ export interface RobotLiveStatus {
   logFileName?: string | null;
   tipRacks: RobotTipRackSummary[];
   activeRun: RobotRunProgress | null;
-  availableRuns: Array<{ fileName: string; relativePath: string; updatedIso: string }>;
+  availableRuns: Array<{ fileName: string; relativePath: string; fullPath?: string; updatedIso: string }>;
+  watchedFolders?: string[];
+  customWatchFolders?: string[];
   recentActivity: RobotActivityEntry[];
   rawLogTail: string[];
   hardware: RobotHardwareState;
@@ -799,12 +801,60 @@ export async function fetchRobotLiveStatus(
   const url = (overrideUrl ?? getPythonBackendUrl()).trim().replace(/\/+$/, '');
   if (!url) return null;
   try {
-    const qs = runPath ? `?run_path=${encodeURIComponent(runPath)}` : '';
+    const qs = runPath !== undefined ? `?run_path=${encodeURIComponent(runPath || '__auto__')}` : '';
     const resp = await fetchWithTimeout(`${url}/api/robot/status${qs}`, { method: 'GET' }, 7000);
     if (!resp.ok) return null;
     return (await resp.json()) as RobotLiveStatus;
   } catch {
     return null;
+  }
+}
+
+export async function updateRobotWatchFolder(
+  path: string,
+  action: 'add' | 'remove' = 'add',
+  overrideUrl?: string,
+  controlPin?: string
+): Promise<{
+  ok: boolean;
+  watchFolders?: string[];
+  requestedRunPath?: string | null;
+  humanMessage: string;
+}> {
+  const url = (overrideUrl ?? getPythonBackendUrl()).trim().replace(/\/+$/, '');
+  if (!url) {
+    return { ok: false, humanMessage: 'Lab PC server is not connected.' };
+  }
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (controlPin) headers['X-Robowski-Pin'] = controlPin;
+    const resp = await fetchWithTimeout(
+      `${url}/api/robot/watch-folder`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ path, action }),
+      },
+      7000
+    );
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      return {
+        ok: false,
+        humanMessage: data?.detail || data?.humanMessage || `Could not update watch path (HTTP ${resp.status}).`,
+      };
+    }
+    return {
+      ok: true,
+      watchFolders: Array.isArray(data?.watchFolders) ? data.watchFolders : undefined,
+      requestedRunPath: data?.requestedRunPath ?? null,
+      humanMessage: data?.humanMessage || 'Updated watch path.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      humanMessage: err instanceof Error ? err.message : 'Could not reach Lab PC server.',
+    };
   }
 }
 

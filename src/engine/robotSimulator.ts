@@ -1471,13 +1471,14 @@ export class RobotSimulator {
     if (command === 'move_xy_rel') {
       const dx = Math.max(-100, Math.min(100, Number(params.dx) || 0));
       const dy = Math.max(-100, Math.min(100, Number(params.dy) || 0));
+      const allowLowZ = Boolean(params.allow_low_z) && Math.abs(dx) <= 10 && Math.abs(dy) <= 10;
       const nextXY: [number, number] = [this.currentXY[0] + dx, this.currentXY[1] + dy];
-      if (!this.moveXYTo(nextXY, command)) {
+      if (!this.moveXYTo(nextXY, command, allowLowZ)) {
         return this.cmdRes(
           false,
           false,
           command,
-          '[SIM] XY jog blocked — see Accident Log (raise Z to safe height or stay within deck limits).',
+          '[SIM] XY jog blocked — raise Z to safe height (880) or use ≤ 10 mm Plate Calibration jog buttons.',
           { error: 'XY jog blocked' }
         );
       }

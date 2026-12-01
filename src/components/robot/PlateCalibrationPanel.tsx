@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -9,7 +9,9 @@ import {
   Compass,
   Crosshair,
   Edit3,
+  Keyboard,
   Navigation,
+  Plus,
   RefreshCw,
   Save,
   Trash2,
@@ -22,6 +24,7 @@ import {
   analyzeThreeCorners,
   rowLetter,
 } from '../../utils/plateFormats';
+import { NumericInput } from './NumericInput';
 
 interface PlateCalibrationPanelProps {
   hw: RobotHardwareState | null;
@@ -29,14 +32,39 @@ interface PlateCalibrationPanelProps {
   ptActive: boolean;
   initialSlot?: 0 | 1 | 2;
   onRunCommand: (command: string, params?: Record<string, any>) => Promise<any>;
-  onPresetSaved?: (presetId: string, slot: 0 | 1 | 2) => void;
+  onPresetSaved?: (presetId: string, slot: 0 | 1 | 2, defaultZ: number) => void;
+  onUseInTransfer?: (presetId: string, slot: 0 | 1 | 2, defaultZ: number) => void;
 }
 
+type CornerKey = 'a1' | 'tr' | 'bl';
+
 const TEMPLATES = [
-  { label: '96-well (8×12)', name: '96-well microplate', rows: 8, cols: 12, defaultZ: 1850, pitch: 9.0 },
-  { label: '24-well (4×6)', name: '24-well plate', rows: 4, cols: 6, defaultZ: 1950, pitch: 19.3 },
-  { label: '48-well (6×8)', name: '48-well plate', rows: 6, cols: 8, defaultZ: 1900, pitch: 13.08 },
+  { id: '96', label: '96-well', sub: '8×12', name: '96-well microplate', rows: 8, cols: 12, defaultZ: 1850, pitch: 9.0 },
+  { id: '24', label: '24-well', sub: '4×6', name: '24-well plate', rows: 4, cols: 6, defaultZ: 1950, pitch: 19.3 },
+  { id: '48', label: '48-well', sub: '6×8', name: '48-well plate', rows: 6, cols: 8, defaultZ: 1900, pitch: 13.08 },
 ] as const;
+
+const XY_STEPS_MM = [0.2, 0.5, 1, 2, 5, 10] as const;
+const Z_STEPS = [
+  { dz: 5, label: '0.5 mm' },
+  { dz: 10, label: '1 mm' },
+  { dz: 20, label: '2 mm' },
+  { dz: 50, label: '5 mm' },
+  { dz: 100, label: '10 mm' },
+] as const;
+
+function clamp(n: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, n));
+}
+
+function defaultPitchForGrid(rows: number, cols: number): number {
+  if (rows === 8 && cols === 12) return 9.0;
+  if (rows === 4 && cols === 6) return 19.3;
+  if (rows === 6 && cols === 8) return 13.08;
+  if (cols >= 10) return 9.0;
+  if (cols >= 7) return 13.0;
+  return 18.0;
+}
 
 export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
   hw,
@@ -45,12 +73,17 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
   initialSlot = 1,
   onRunCommand,
   onPresetSaved,
+  onUseInTransfer,
 }) => {
   const presets = hw?.platePresets || [];
   const liveXY = hw?.currentXY || null;
   const liveZ = hw?.currentZ ?? null;
+  const isConnected = Boolean(hw?.connected);
+  const isHomed = Boolean(hw?.homed);
+  const hardwareReady = isConnected && isHomed;
 
   const [editingId, setEditingId] = useState<string>('');
+  const [lastSaved, setLastSaved] = useState<{ id: string; name: string; slot: 0 | 1 | 2; defaultZ: number } | null>(null);
   const [name, setName] = useState<string>('96-well microplate');
   const [plateSlot, setPlateSlot] = useState<0 | 1 | 2>(initialSlot);
   const [rows, setRows] = useState<number>(8);
@@ -59,19 +92,23 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
 
   const [a1X, setA1X] = useState<number>(0);
   const [a1Y, setA1Y] = useState<number>(0);
-  const [trX, setTrX] = useState<number>(99);
+  const [trX, setTrX] = useState<number>(0);
   const [trY, setTrY] = useState<number>(0);
   const [blX, setBlX] = useState<number>(0);
-  const [blY, setBlY] = useState<number>(63);
+  const [blY, setBlY] = useState<number>(0);
   const [capturedFlags, setCapturedFlags] = useState<{ a1: boolean; tr: boolean; bl: boolean }>({
     a1: false,
     tr: false,
     bl: false,
   });
 
+  const [activeCorner, setActiveCorner] = useState<CornerKey>('a1');
   const [jogStepMm, setJogStepMm] = useState<number>(2);
-  const [jogStepZ, setJogStepZ] = useState<number>(10);
+  const [jogStepZ, setJogStepZ] = useState<number>(20);
+  const [flipDeckAxes, setFlipDeckAxes] = useState<boolean>(false);
+  const [keyboardNudge, setKeyboardNudge] = useState<boolean>(false);
   const [localHint, setLocalHint] = useState<string>('');
+  const [showManualCoords, setShowManualCoords] = useState<boolean>(false);
 
   useEffect(() => {
     setPlateSlot(initialSlot);
@@ -79,31 +116,70 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
 
   const topRightLabel = `A${cols}`;
   const bottomLeftLabel = `${rowLetter(rows - 1)}1`;
+  const oppositeLabel = `${rowLetter(rows - 1)}${cols}`;
   const oppositeWellIdx = rows * cols - 1;
+  const estPitch = defaultPitchForGrid(rows, cols);
+
+  const capturedCount =
+    (capturedFlags.a1 ? 1 : 0) + (capturedFlags.tr ? 1 : 0) + (capturedFlags.bl ? 1 : 0);
+  const allCornersCaptured = capturedFlags.a1 && capturedFlags.tr && capturedFlags.bl;
 
   const geometry = useMemo(
     () => analyzeThreeCorners(rows, cols, [a1X, a1Y], [trX, trY], [blX, blY]),
     [rows, cols, a1X, a1Y, trX, trY, blX, blY]
   );
 
+  // Predicted TR and BL from A1 using Robowski deck orientation (-X right, -Y front by default)
+  const dirSign = flipDeckAxes ? 1 : -1;
+  const estimatedTrXY = useMemo<[number, number]>(() => {
+    const colSpan = Math.max(0, cols - 1) * estPitch;
+    return [
+      Number(clamp(a1X + dirSign * colSpan, -435, 5).toFixed(2)),
+      Number(clamp(a1Y, -415, 5).toFixed(2)),
+    ];
+  }, [a1X, a1Y, cols, estPitch, dirSign]);
+
+  const estimatedBlXY = useMemo<[number, number]>(() => {
+    const rowSpan = Math.max(0, rows - 1) * estPitch;
+    return [
+      Number(clamp(a1X, -435, 5).toFixed(2)),
+      Number(clamp(a1Y + dirSign * rowSpan, -415, 5).toFixed(2)),
+    ];
+  }, [a1X, a1Y, rows, estPitch, dirSign]);
+
+  const disabled = cmdBusy || ptActive;
+  const motionDisabled = disabled || !hardwareReady;
+  const isLowZ = liveZ !== null && liveZ > 950;
+
+  const resetForNewPlate = () => {
+    setEditingId('');
+    setLastSaved(null);
+    setCapturedFlags({ a1: false, tr: false, bl: false });
+    setActiveCorner('a1');
+    setA1X(0);
+    setA1Y(0);
+    setTrX(0);
+    setTrY(0);
+    setBlX(0);
+    setBlY(0);
+    setLocalHint('Ready for a new plate. Jump over A1, align the tip, and capture the 3 corners.');
+  };
+
   const applyTemplate = (tpl: (typeof TEMPLATES)[number]) => {
     setEditingId('');
+    setLastSaved(null);
     setName(tpl.name);
     setRows(tpl.rows);
     setCols(tpl.cols);
     setDefaultZ(tpl.defaultZ);
-    // Keep current A1 if already captured and preview standard span
-    const baseX = capturedFlags.a1 ? a1X : 0;
-    const baseY = capturedFlags.a1 ? a1Y : 0;
-    setTrX(Number((baseX + (tpl.cols - 1) * tpl.pitch).toFixed(2)));
-    setTrY(baseY);
-    setBlX(baseX);
-    setBlY(Number((baseY + (tpl.rows - 1) * tpl.pitch).toFixed(2)));
     setCapturedFlags((prev) => ({ a1: prev.a1, tr: false, bl: false }));
+    setActiveCorner(capturedFlags.a1 ? 'tr' : 'a1');
+    setLocalHint(`Selected ${tpl.label} (${tpl.sub}, ~${tpl.pitch} mm pitch).`);
   };
 
   const loadPresetForEdit = (p: RobotPlatePreset) => {
     setEditingId(p.id);
+    setLastSaved(null);
     setName(p.name);
     setPlateSlot(p.plateSlot);
     setRows(p.rows);
@@ -116,66 +192,205 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
     setBlX(p.cornerBottomLeft[0]);
     setBlY(p.cornerBottomLeft[1]);
     setCapturedFlags({ a1: true, tr: true, bl: true });
-    setLocalHint(`Editing '${p.name}' on plate${p.plateSlot}.`);
+    setActiveCorner('a1');
+    setLocalHint(`Loaded "${p.name}" on plate${p.plateSlot} for editing.`);
   };
 
-  const readAndCapture = async (corner: 'a1' | 'tr' | 'bl', includeZ = false) => {
+  const readAndCapture = useCallback(
+    async (corner: CornerKey) => {
+      const res = await onRunCommand('read_xy_position');
+      const xy: [number, number] | null =
+        Array.isArray(res?.data?.xy) && res.data.xy.length === 2
+          ? [Number(res.data.xy[0]), Number(res.data.xy[1])]
+          : Array.isArray(res?.hardware?.currentXY) && res.hardware.currentXY.length === 2
+          ? [Number(res.hardware.currentXY[0]), Number(res.hardware.currentXY[1])]
+          : liveXY;
+
+      if (!xy) {
+        setLocalHint('Connect & home the robot first so it can report live X, Y coordinates.');
+        return;
+      }
+
+      const cx = Number(xy[0].toFixed(2));
+      const cy = Number(xy[1].toFixed(2));
+
+      if (corner === 'a1') {
+        setA1X(cx);
+        setA1Y(cy);
+        setCapturedFlags((prev) => ({ ...prev, a1: true }));
+        setActiveCorner('tr');
+        setLocalHint(
+          `Captured A1 (${cx.toFixed(2)}, ${cy.toFixed(2)} mm). Next: click "Jump near ${topRightLabel}" to move across the top row.`
+        );
+      } else if (corner === 'tr') {
+        setTrX(cx);
+        setTrY(cy);
+        setCapturedFlags((prev) => ({ ...prev, tr: true }));
+        setActiveCorner('bl');
+        setLocalHint(
+          `Captured ${topRightLabel} (${cx.toFixed(2)}, ${cy.toFixed(2)} mm). Next: click "Jump near ${bottomLeftLabel}" to finish the 3rd corner.`
+        );
+      } else {
+        setBlX(cx);
+        setBlY(cy);
+        setCapturedFlags((prev) => ({ ...prev, bl: true }));
+        setLocalHint(
+          `Captured ${bottomLeftLabel} (${cx.toFixed(2)}, ${cy.toFixed(2)} mm). All 3 corners set — verify ${oppositeLabel} or save!`
+        );
+      }
+    },
+    [onRunCommand, liveXY, topRightLabel, bottomLeftLabel, oppositeLabel]
+  );
+
+  const jogXY = useCallback(
+    (dx: number, dy: number) => {
+      if (motionDisabled) return;
+      onRunCommand('move_xy_rel', {
+        dx,
+        dy,
+        allow_low_z: Math.max(Math.abs(dx), Math.abs(dy)) <= 10,
+      });
+    },
+    [motionDisabled, onRunCommand]
+  );
+
+  const jogZ = useCallback(
+    (dz: number) => {
+      if (motionDisabled) return;
+      const baseZ = liveZ ?? 880;
+      const targetZ = clamp(Math.round(baseZ + dz), 880, 2190);
+      onRunCommand('move_z', { z: targetZ });
+    },
+    [motionDisabled, liveZ, onRunCommand]
+  );
+
+  // Deck-aligned D-pad vectors:
+  // Standing in front of Robowski (matching RobotSimulatorStage):
+  // Left = +X, Right = -X, Back/Up = +Y, Front/Down = -Y
+  const dpadUp = useCallback(() => jogXY(0, flipDeckAxes ? -jogStepMm : jogStepMm), [jogXY, flipDeckAxes, jogStepMm]);
+  const dpadDown = useCallback(() => jogXY(0, flipDeckAxes ? jogStepMm : -jogStepMm), [jogXY, flipDeckAxes, jogStepMm]);
+  const dpadLeft = useCallback(() => jogXY(flipDeckAxes ? -jogStepMm : jogStepMm, 0), [jogXY, flipDeckAxes, jogStepMm]);
+  const dpadRight = useCallback(() => jogXY(flipDeckAxes ? jogStepMm : -jogStepMm, 0), [jogXY, flipDeckAxes, jogStepMm]);
+
+  // Opt-in keyboard nudge mode for hands-on benchside alignment
+  useEffect(() => {
+    if (!keyboardNudge) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === 'Escape') {
+        setKeyboardNudge(false);
+        return;
+      }
+      if (motionDisabled) return;
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        dpadUp();
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        dpadDown();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        dpadLeft();
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        dpadRight();
+      } else if (e.key === 'PageUp' || e.key === 'w' || e.key === 'W') {
+        e.preventDefault();
+        jogZ(-jogStepZ);
+      } else if (e.key === 'PageDown' || e.key === 's' || e.key === 'S') {
+        e.preventDefault();
+        jogZ(jogStepZ);
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        readAndCapture(activeCorner);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [keyboardNudge, motionDisabled, dpadUp, dpadDown, dpadLeft, dpadRight, jogZ, jogStepZ, readAndCapture, activeCorner]);
+
+  // Smart safe traverse jump to any corner (captured or estimated from A1)
+  const jumpToCorner = async (corner: CornerKey | 'opp') => {
+    setActiveCorner(corner === 'opp' ? activeCorner : corner);
+    if (corner === 'a1') {
+      if (capturedFlags.a1) {
+        const safeTr = capturedFlags.tr ? [trX, trY] : estimatedTrXY;
+        const safeBl = capturedFlags.bl ? [blX, blY] : estimatedBlXY;
+        await onRunCommand('move_to_plate_well', {
+          plate_id: plateSlot,
+          well_index: 0,
+          rows,
+          cols,
+          corner_a1: [a1X, a1Y],
+          corner_top_right: safeTr,
+          corner_bottom_left: safeBl,
+          default_z: defaultZ,
+        });
+      } else {
+        await onRunCommand('move_to_plate', { plate_id: plateSlot, container_id: 0 });
+      }
+      return;
+    }
+
+    if (!capturedFlags.a1) {
+      setLocalHint('Capture A1 first so the robot knows where your plate starts.');
+      return;
+    }
+
+    const useTr: [number, number] = capturedFlags.tr ? [trX, trY] : estimatedTrXY;
+    const useBl: [number, number] = capturedFlags.bl ? [blX, blY] : estimatedBlXY;
+
+    const wellIndex =
+      corner === 'tr' ? cols - 1 : corner === 'bl' ? (rows - 1) * cols : oppositeWellIdx;
+
+    await onRunCommand('move_to_plate_well', {
+      plate_id: plateSlot,
+      well_index: wellIndex,
+      rows,
+      cols,
+      corner_a1: [a1X, a1Y],
+      corner_top_right: useTr,
+      corner_bottom_left: useBl,
+      default_z: defaultZ,
+    });
+
+    if (corner === 'tr' && !capturedFlags.tr) {
+      setLocalHint(`Moved near estimated ${topRightLabel}. Lower Z, fine-nudge over well center, and click Capture ${topRightLabel}.`);
+    } else if (corner === 'bl' && !capturedFlags.bl) {
+      setLocalHint(`Moved near estimated ${bottomLeftLabel}. Lower Z, fine-nudge over well center, and click Capture ${bottomLeftLabel}.`);
+    } else if (corner === 'opp') {
+      setLocalHint(`Dry-run positioned over calculated ${oppositeLabel}. Lower Z to confirm the tip is dead-center.`);
+    }
+  };
+
+  const handleUseCurrentZ = async () => {
     const res = await onRunCommand('read_xy_position');
-    const xy: [number, number] | null =
-      Array.isArray(res?.data?.xy) && res.data.xy.length === 2
-        ? [Number(res.data.xy[0]), Number(res.data.xy[1])]
-        : Array.isArray(res?.hardware?.currentXY) && res.hardware.currentXY.length === 2
-        ? [Number(res.hardware.currentXY[0]), Number(res.hardware.currentXY[1])]
-        : liveXY;
     const zVal =
       typeof res?.data?.zPosition === 'number'
         ? res.data.zPosition
         : typeof res?.hardware?.currentZ === 'number'
         ? res.hardware.currentZ
         : liveZ;
-
-    if (!xy) {
-      setLocalHint('Click "Jump to plate A1" or Home first so the robot reports its current X, Y.');
-      return;
-    }
-
-    if (corner === 'a1') {
-      setA1X(Number(xy[0].toFixed(2)));
-      setA1Y(Number(xy[1].toFixed(2)));
-      if (includeZ && typeof zVal === 'number' && zVal >= 880 && zVal <= 2190) {
-        setDefaultZ(Math.round(zVal));
-      }
-      setCapturedFlags((prev) => ({ ...prev, a1: true }));
-      setLocalHint(`Captured A1 at (${xy[0].toFixed(2)}, ${xy[1].toFixed(2)} mm)${includeZ && zVal ? ` · Z=${zVal}` : ''}.`);
-    } else if (corner === 'tr') {
-      setTrX(Number(xy[0].toFixed(2)));
-      setTrY(Number(xy[1].toFixed(2)));
-      setCapturedFlags((prev) => ({ ...prev, tr: true }));
-      setLocalHint(`Captured ${topRightLabel} at (${xy[0].toFixed(2)}, ${xy[1].toFixed(2)} mm).`);
+    if (typeof zVal === 'number' && zVal >= 880 && zVal <= 2190) {
+      setDefaultZ(Math.round(zVal));
+      setLocalHint(`Set Safe Bottom Z to ${Math.round(zVal)} (${(zVal / 10).toFixed(1)} mm).`);
     } else {
-      setBlX(Number(xy[0].toFixed(2)));
-      setBlY(Number(xy[1].toFixed(2)));
-      setCapturedFlags((prev) => ({ ...prev, bl: true }));
-      setLocalHint(`Captured ${bottomLeftLabel} at (${xy[0].toFixed(2)}, ${xy[1].toFixed(2)} mm).`);
+      setLocalHint('Could not read live Z position — ensure the robot is connected.');
     }
-  };
-
-  const handleDryRunOppositeCorner = async () => {
-    await onRunCommand('move_to_plate_well', {
-      plate_id: plateSlot,
-      well_index: oppositeWellIdx,
-      rows,
-      cols,
-      corner_a1: [a1X, a1Y],
-      corner_top_right: [trX, trY],
-      corner_bottom_left: [blX, blY],
-      default_z: defaultZ,
-    });
   };
 
   const handleSavePreset = async () => {
     const cleanName = name.trim();
-    if (!cleanName || !geometry.valid) return;
+    if (!cleanName || !allCornersCaptured || !geometry.valid) return;
     const res = await onRunCommand('save_plate_preset', {
       ...(editingId ? { id: editingId } : {}),
       name: cleanName,
@@ -185,27 +400,154 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
       corner_a1: [a1X, a1Y],
       corner_top_right: [trX, trY],
       corner_bottom_left: [blX, blY],
-      default_z: Math.max(880, Math.min(2190, Math.round(defaultZ))),
+      default_z: clamp(Math.round(defaultZ), 880, 2190),
     });
     if (res?.ok && res?.data?.preset?.id) {
-      setEditingId(res.data.preset.id);
-      setLocalHint(`Saved '${cleanName}' — now available in Single Transfer and Plate-to-Plate dropdowns.`);
-      onPresetSaved?.(res.data.preset.id, plateSlot);
+      const savedId = res.data.preset.id as string;
+      const savedZ = clamp(Math.round(defaultZ), 880, 2190);
+      setEditingId(savedId);
+      setLastSaved({ id: savedId, name: cleanName, slot: plateSlot, defaultZ: savedZ });
+      setLocalHint(`Saved "${cleanName}" on plate${plateSlot}.`);
+      onPresetSaved?.(savedId, plateSlot, savedZ);
     }
   };
 
   const handleDeletePreset = async (p: RobotPlatePreset) => {
     const res = await onRunCommand('delete_plate_preset', { id: p.id });
     if (res?.ok && editingId === p.id) {
-      setEditingId('');
+      resetForNewPlate();
     }
   };
 
-  const disabled = cmdBusy || ptActive;
+  // Z gauge percentage (880 top -> 2190 bottom)
+  const zGaugePct = (z: number) => clamp(((z - 880) / (2190 - 880)) * 100, 0, 100);
+
+  const cornerRows: Array<{
+    key: CornerKey;
+    stepNum: number;
+    label: string;
+    role: string;
+    x: number;
+    y: number;
+    captured: boolean;
+    estXY: [number, number] | null;
+    setX: (v: number) => void;
+    setY: (v: number) => void;
+  }> = [
+    {
+      key: 'a1',
+      stepNum: 1,
+      label: 'A1',
+      role: 'Top-Left origin',
+      x: a1X,
+      y: a1Y,
+      captured: capturedFlags.a1,
+      estXY: null,
+      setX: (v) => {
+        setA1X(v);
+        setCapturedFlags((p) => ({ ...p, a1: true }));
+      },
+      setY: (v) => {
+        setA1Y(v);
+        setCapturedFlags((p) => ({ ...p, a1: true }));
+      },
+    },
+    {
+      key: 'tr',
+      stepNum: 2,
+      label: topRightLabel,
+      role: 'Top-Right (row A end)',
+      x: trX,
+      y: trY,
+      captured: capturedFlags.tr,
+      estXY: capturedFlags.a1 ? estimatedTrXY : null,
+      setX: (v) => {
+        setTrX(v);
+        setCapturedFlags((p) => ({ ...p, tr: true }));
+      },
+      setY: (v) => {
+        setTrY(v);
+        setCapturedFlags((p) => ({ ...p, tr: true }));
+      },
+    },
+    {
+      key: 'bl',
+      stepNum: 3,
+      label: bottomLeftLabel,
+      role: 'Bottom-Left (col 1 end)',
+      x: blX,
+      y: blY,
+      captured: capturedFlags.bl,
+      estXY: capturedFlags.a1 ? estimatedBlXY : null,
+      setX: (v) => {
+        setBlX(v);
+        setCapturedFlags((p) => ({ ...p, bl: true }));
+      },
+      setY: (v) => {
+        setBlY(v);
+        setCapturedFlags((p) => ({ ...p, bl: true }));
+      },
+    },
+  ];
+
+  // Visual schematic dots (cap visual density neatly)
+  const previewRows = Math.min(rows, 8);
+  const previewCols = Math.min(cols, 12);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-      {/* Saved Plate Presets List */}
+      {/* Hardware readiness banner (only shown when disconnected or not homed) */}
+      {!hardwareReady && (
+        <div
+          style={{
+            padding: '10px 12px',
+            borderRadius: '8px',
+            background: 'color-mix(in srgb, var(--warn) 10%, var(--panel))',
+            border: '1px solid color-mix(in srgb, var(--warn) 45%, var(--line))',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '10px',
+            flexWrap: 'wrap',
+            fontSize: '12px',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <AlertTriangle size={15} style={{ color: 'var(--warn)', flexShrink: 0 }} />
+            <span>
+              {!isConnected
+                ? 'Robot is disconnected — connect and home XY to jog and capture live plate corners.'
+                : 'Robot is not homed yet — home XY once before moving over a plate.'}
+            </span>
+          </div>
+          <div style={{ display: 'flex', gap: '6px' }}>
+            {!isConnected && (
+              <button
+                type="button"
+                className="btn sm pri"
+                disabled={disabled}
+                onClick={() => onRunCommand('init_hardware')}
+                style={{ whiteSpace: 'nowrap' }}
+              >
+                Connect Hardware
+              </button>
+            )}
+            {isConnected && !isHomed && (
+              <button
+                type="button"
+                className="btn sm pri"
+                disabled={disabled}
+                onClick={() => onRunCommand('home_xy')}
+                style={{ whiteSpace: 'nowrap' }}
+              >
+                Home XY Now
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Saved Plate Presets Strip */}
       <div
         style={{
           padding: '10px 12px',
@@ -221,26 +563,46 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
             alignItems: 'center',
             gap: '8px',
             flexWrap: 'wrap',
-            marginBottom: '8px',
+            marginBottom: presets.length > 0 ? '8px' : '4px',
           }}
         >
-          <span style={{ fontSize: '12px', fontWeight: 700 }}>
-            Saved Calibrated Plates ({presets.length})
-          </span>
-          <span style={{ fontSize: '11px', color: 'var(--mut)' }}>
-            54-vial (6×9) is built into plate0, plate1 &amp; plate2 automatically.
-          </span>
+          <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '12px', fontWeight: 700 }}>
+              Saved Plates ({presets.length})
+            </span>
+            <span style={{ fontSize: '11px', color: 'var(--mut)' }}>
+              54-vial (6×9) is built into plate0–2 automatically
+            </span>
+          </div>
+          {editingId && (
+            <button
+              type="button"
+              className="btn sm"
+              onClick={resetForNewPlate}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px',
+                fontSize: '11px',
+                padding: '3px 8px',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              <Plus size={12} /> New Plate
+            </button>
+          )}
         </div>
 
         {presets.length === 0 ? (
-          <div style={{ fontSize: '12px', color: 'var(--mut)', padding: '4px 0' }}>
-            No 96-well or 24-well plates calibrated yet. Use the 3-corner wizard below to teach a plate once—the robot remembers the exact well gap and angle for that slot.
+          <div style={{ fontSize: '11.5px', color: 'var(--mut)' }}>
+            No custom plates saved yet. Follow the 3 steps below once — the robot remembers well spacing, tilt, and safe depth for that slot.
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
             {presets.map((p) => {
               const farIdx = p.rows * p.cols - 1;
               const farLabel = `${rowLetter(p.rows - 1)}${p.cols}`;
+              const isEditingThis = editingId === p.id;
               return (
                 <div
                   key={p.id}
@@ -250,73 +612,88 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
                     alignItems: 'center',
                     gap: '8px',
                     flexWrap: 'wrap',
-                    padding: '8px 10px',
-                    borderRadius: '7px',
-                    background: 'var(--soft)',
-                    border: editingId === p.id ? '1.5px solid var(--acc)' : '1px solid var(--line2)',
+                    padding: '7px 10px',
+                    borderRadius: '6px',
+                    background: isEditingThis
+                      ? 'color-mix(in srgb, var(--acc) 8%, var(--bg))'
+                      : 'var(--bg)',
+                    border: `1px solid ${isEditingThis ? 'var(--acc)' : 'var(--line2)'}`,
+                    fontSize: '12px',
                   }}
                 >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: '12.5px', fontWeight: 700 }}>
-                      {p.name}{' '}
-                      <span className="mono" style={{ fontSize: '11.5px', color: 'var(--acc)' }}>
-                        · plate{p.plateSlot} · {p.rows}×{p.cols} ({p.rows * p.cols} wells)
-                      </span>
-                    </div>
-                    <div style={{ fontSize: '11px', color: 'var(--mut)', marginTop: '2px' }}>
-                      Gap: <span className="mono">{p.colPitchMm.toFixed(2)} × {p.rowPitchMm.toFixed(2)} mm</span> ·
-                      Tilt: <span className="mono">{p.angleDeg.toFixed(2)}°</span> ·
-                      Safe Z: <span className="mono">{p.defaultZ}</span>
-                    </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                    <span className="mono" style={{ fontWeight: 700, color: 'var(--acc)', fontSize: '11.5px' }}>
+                      plate{p.plateSlot}
+                    </span>
+                    <span style={{ fontWeight: 600 }}>{p.name}</span>
+                    <span className="mono" style={{ fontSize: '11px', color: 'var(--mut)' }}>
+                      {p.rows}×{p.cols} · {p.colPitchMm.toFixed(1)}×{p.rowPitchMm.toFixed(1)} mm · Z {p.defaultZ} ({(p.defaultZ / 10).toFixed(1)} mm)
+                    </span>
                   </div>
-                  <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
                     <button
                       type="button"
                       className="btn sm"
-                      disabled={disabled}
+                      disabled={motionDisabled}
                       onClick={() =>
                         onRunCommand('move_to_plate_well', {
                           plate_id: p.plateSlot,
-                          preset_id: p.id,
                           well_index: 0,
+                          preset_id: p.id,
                         })
                       }
-                      title="Dry-run move safely over A1 at travel height"
+                      style={{ fontSize: '11px', padding: '3px 8px', whiteSpace: 'nowrap' }}
                     >
-                      Test A1
+                      Go A1
                     </button>
                     <button
                       type="button"
                       className="btn sm"
-                      disabled={disabled}
+                      disabled={motionDisabled}
                       onClick={() =>
                         onRunCommand('move_to_plate_well', {
                           plate_id: p.plateSlot,
-                          preset_id: p.id,
                           well_index: farIdx,
+                          preset_id: p.id,
                         })
                       }
-                      title={`Dry-run move safely over ${farLabel} at travel height`}
+                      style={{ fontSize: '11px', padding: '3px 8px', whiteSpace: 'nowrap' }}
                     >
-                      Test {farLabel}
+                      Go {farLabel}
                     </button>
+                    {onUseInTransfer && (
+                      <button
+                        type="button"
+                        className="btn sm"
+                        onClick={() => onUseInTransfer(p.id, p.plateSlot, p.defaultZ)}
+                        style={{
+                          fontSize: '11px',
+                          padding: '3px 8px',
+                          whiteSpace: 'nowrap',
+                          color: 'var(--acc)',
+                          borderColor: 'color-mix(in srgb, var(--acc) 45%, var(--line))',
+                        }}
+                      >
+                        Use →
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn sm"
                       disabled={disabled}
                       onClick={() => loadPresetForEdit(p)}
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                      title="Edit coordinates"
+                      style={{ fontSize: '11px', padding: '3px 7px' }}
                     >
                       <Edit3 size={12} />
-                      <span>Edit</span>
                     </button>
                     <button
                       type="button"
                       className="btn sm"
                       disabled={disabled}
                       onClick={() => handleDeletePreset(p)}
-                      style={{ color: 'var(--bad)', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                      title="Delete this plate preset"
+                      title="Delete plate preset"
+                      style={{ fontSize: '11px', padding: '3px 7px', color: 'var(--bad)' }}
                     >
                       <Trash2 size={12} />
                     </button>
@@ -328,15 +705,19 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
         )}
       </div>
 
-      {/* 3-Corner Calibration Wizard */}
+      {/* Main Guided 3-Corner Calibration Card */}
       <div
         style={{
-          padding: '12px',
+          padding: '14px',
           borderRadius: '8px',
           background: 'var(--panel)',
           border: '1px solid var(--line)',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '14px',
         }}
       >
+        {/* Top Row: Step 1 — Format & Deck Slot */}
         <div
           style={{
             display: 'flex',
@@ -344,53 +725,64 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
             alignItems: 'center',
             gap: '8px',
             flexWrap: 'wrap',
-            marginBottom: '10px',
+            paddingBottom: '10px',
+            borderBottom: '1px solid var(--line2)',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 700, fontSize: '12.5px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <Compass size={15} style={{ color: 'var(--acc)' }} />
-            <span>
-              {editingId ? `Editing Calibration (${name})` : 'Teach a New Plate (3-Corner Auto-Gap Calibration)'}
+            <span style={{ fontSize: '13px', fontWeight: 700 }}>
+              {editingId ? `Editing: ${name || 'Plate'}` : 'Calibrate Plate (3 Corners)'}
+            </span>
+            <span
+              className="mono"
+              style={{
+                fontSize: '11px',
+                color: allCornersCaptured ? 'var(--ok)' : 'var(--mut)',
+                fontWeight: 600,
+              }}
+            >
+              · {capturedCount}/3 corners
             </span>
           </div>
+
           <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
-            {TEMPLATES.map((tpl) => (
-              <button
-                key={tpl.label}
-                type="button"
-                className={`btn sm${rows === tpl.rows && cols === tpl.cols && !editingId ? ' pri' : ''}`}
-                disabled={disabled}
-                onClick={() => applyTemplate(tpl)}
-              >
-                {tpl.label}
-              </button>
-            ))}
+            {TEMPLATES.map((tpl) => {
+              const active = rows === tpl.rows && cols === tpl.cols;
+              return (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  className={`btn sm${active ? ' pri' : ''}`}
+                  onClick={() => applyTemplate(tpl)}
+                  style={{ fontSize: '11px', padding: '3px 9px', whiteSpace: 'nowrap' }}
+                >
+                  {tpl.label} <span style={{ opacity: 0.75 }}>{tpl.sub}</span>
+                </button>
+              );
+            })}
           </div>
         </div>
 
-        {/* Step 1: Plate identity & size */}
+        {/* Plate metadata compact row */}
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 140px), 1fr))',
+            gridTemplateColumns: 'minmax(160px, 1.8fr) minmax(145px, 1.3fr) 76px 76px',
             gap: '8px',
-            marginBottom: '10px',
           }}
         >
-          <div style={{ gridColumn: 'span 2' }}>
-            <label style={{ fontSize: '11px', color: 'var(--mut)', display: 'block', marginBottom: '2px' }}>
-              Plate name
-            </label>
+          <label style={{ fontSize: '11px', color: 'var(--mut)' }}>
+            Plate Name
             <input
               type="text"
-              maxLength={60}
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="e.g. 96-well microplate"
+              placeholder="e.g. 96-well UV plate"
               style={{
                 width: '100%',
-                height: '32px',
-                padding: '0 8px',
+                marginTop: '3px',
+                padding: '6px 8px',
                 borderRadius: '6px',
                 border: '1px solid var(--line)',
                 background: 'var(--bg)',
@@ -398,18 +790,16 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
                 fontSize: '12px',
               }}
             />
-          </div>
-          <div>
-            <label style={{ fontSize: '11px', color: 'var(--mut)', display: 'block', marginBottom: '2px' }}>
-              Deck slot
-            </label>
+          </label>
+          <label style={{ fontSize: '11px', color: 'var(--mut)' }}>
+            Deck Slot
             <select
               value={plateSlot}
               onChange={(e) => setPlateSlot(Number(e.target.value) as 0 | 1 | 2)}
               style={{
                 width: '100%',
-                height: '32px',
-                padding: '0 8px',
+                marginTop: '3px',
+                padding: '6px 8px',
                 borderRadius: '6px',
                 border: '1px solid var(--line)',
                 background: 'var(--bg)',
@@ -421,22 +811,19 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
               <option value={1}>plate1 (Plate B)</option>
               <option value={2}>plate2 (Plate C)</option>
             </select>
-          </div>
-          <div>
-            <label style={{ fontSize: '11px', color: 'var(--mut)', display: 'block', marginBottom: '2px' }}>
-              Rows (A–{rowLetter(rows - 1)})
-            </label>
-            <input
-              type="number"
+          </label>
+          <label style={{ fontSize: '11px', color: 'var(--mut)' }}>
+            Rows (A–{rowLetter(rows - 1)})
+            <NumericInput
               min={1}
               max={16}
               value={rows}
-              onChange={(e) => setRows(Math.max(1, Math.min(16, Math.round(Number(e.target.value) || 1))))}
+              onChange={(v) => setRows(v)}
               className="mono"
               style={{
                 width: '100%',
-                height: '32px',
-                padding: '0 8px',
+                marginTop: '3px',
+                padding: '6px 8px',
                 borderRadius: '6px',
                 border: '1px solid var(--line)',
                 background: 'var(--bg)',
@@ -444,22 +831,19 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
                 fontSize: '12px',
               }}
             />
-          </div>
-          <div>
-            <label style={{ fontSize: '11px', color: 'var(--mut)', display: 'block', marginBottom: '2px' }}>
-              Columns (1–{cols})
-            </label>
-            <input
-              type="number"
+          </label>
+          <label style={{ fontSize: '11px', color: 'var(--mut)' }}>
+            Cols (1–{cols})
+            <NumericInput
               min={1}
               max={24}
               value={cols}
-              onChange={(e) => setCols(Math.max(1, Math.min(24, Math.round(Number(e.target.value) || 1))))}
+              onChange={(v) => setCols(v)}
               className="mono"
               style={{
                 width: '100%',
-                height: '32px',
-                padding: '0 8px',
+                marginTop: '3px',
+                padding: '6px 8px',
                 borderRadius: '6px',
                 border: '1px solid var(--line)',
                 background: 'var(--bg)',
@@ -467,43 +851,1004 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
                 fontSize: '12px',
               }}
             />
+          </label>
+        </div>
+
+        {/* Benchside Two-Column Calibration Cockpit: Left = Corner Stepper + Schematic, Right = D-Pad + Z Rail */}
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))',
+            gap: '12px',
+            alignItems: 'start',
+          }}
+        >
+          {/* LEFT: Visual Schematic + 3 Guided Corner Rows */}
+          <div
+            style={{
+              padding: '11px',
+              borderRadius: '8px',
+              background: 'var(--bg)',
+              border: '1px solid var(--line2)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '10px',
+            }}
+          >
+            {/* Interactive Mini Plate Schematic */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+              <svg
+                viewBox="0 0 184 116"
+                width="172"
+                height="108"
+                style={{
+                  flexShrink: 0,
+                  borderRadius: '6px',
+                  background: 'var(--soft)',
+                  border: '1px solid var(--line)',
+                }}
+              >
+                {/* Plate outline */}
+                <rect
+                  x="16"
+                  y="14"
+                  width="152"
+                  height="88"
+                  rx="6"
+                  fill="var(--panel)"
+                  stroke="var(--line)"
+                  strokeWidth="1.2"
+                />
+                {/* Guide vectors A1 -> TR and A1 -> BL */}
+                <line
+                  x1="30"
+                  y1="28"
+                  x2="154"
+                  y2="28"
+                  stroke={capturedFlags.a1 && capturedFlags.tr ? 'var(--ok)' : 'var(--line)'}
+                  strokeWidth="1.4"
+                  strokeDasharray={capturedFlags.a1 && capturedFlags.tr ? undefined : '3 3'}
+                />
+                <line
+                  x1="30"
+                  y1="28"
+                  x2="30"
+                  y2="88"
+                  stroke={capturedFlags.a1 && capturedFlags.bl ? 'var(--ok)' : 'var(--line)'}
+                  strokeWidth="1.4"
+                  strokeDasharray={capturedFlags.a1 && capturedFlags.bl ? undefined : '3 3'}
+                />
+                {/* Subtle well grid */}
+                {Array.from({ length: previewRows }, (_, r) =>
+                  Array.from({ length: previewCols }, (_, c) => {
+                    const cx = previewCols > 1 ? 30 + (c / (previewCols - 1)) * 124 : 92;
+                    const cy = previewRows > 1 ? 28 + (r / (previewRows - 1)) * 60 : 58;
+                    const isCorner =
+                      (r === 0 && c === 0) ||
+                      (r === 0 && c === previewCols - 1) ||
+                      (r === previewRows - 1 && c === 0) ||
+                      (r === previewRows - 1 && c === previewCols - 1);
+                    if (isCorner) return null;
+                    return (
+                      <circle
+                        key={`${r}-${c}`}
+                        cx={cx}
+                        cy={cy}
+                        r={previewCols >= 10 ? 2.1 : 3}
+                        fill="var(--line)"
+                        opacity={0.55}
+                      />
+                    );
+                  })
+                )}
+
+                {/* Corner 1: A1 */}
+                <g
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => setActiveCorner('a1')}
+                >
+                  {activeCorner === 'a1' && (
+                    <circle cx="30" cy="28" r="10.5" fill="none" stroke="var(--acc)" strokeWidth="1.5" />
+                  )}
+                  <circle
+                    cx="30"
+                    cy="28"
+                    r="6.5"
+                    fill={capturedFlags.a1 ? 'var(--ok)' : activeCorner === 'a1' ? 'var(--acc)' : 'var(--bg)'}
+                    stroke={capturedFlags.a1 ? 'var(--ok)' : 'var(--acc)'}
+                    strokeWidth="1.5"
+                  />
+                  <text
+                    x="30"
+                    y="31"
+                    textAnchor="middle"
+                    fontSize="8"
+                    fontWeight="700"
+                    fill={capturedFlags.a1 || activeCorner === 'a1' ? '#ffffff' : 'var(--fg)'}
+                  >
+                    1
+                  </text>
+                  <text x="30" y="10.5" textAnchor="middle" fontSize="8.5" fontWeight="700" fill="var(--fg2)">
+                    A1
+                  </text>
+                </g>
+
+                {/* Corner 2: Top-Right */}
+                <g
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => setActiveCorner('tr')}
+                >
+                  {activeCorner === 'tr' && (
+                    <circle cx="154" cy="28" r="10.5" fill="none" stroke="var(--acc)" strokeWidth="1.5" />
+                  )}
+                  <circle
+                    cx="154"
+                    cy="28"
+                    r="6.5"
+                    fill={capturedFlags.tr ? 'var(--ok)' : activeCorner === 'tr' ? 'var(--acc)' : 'var(--bg)'}
+                    stroke={capturedFlags.tr ? 'var(--ok)' : 'var(--acc)'}
+                    strokeWidth="1.5"
+                  />
+                  <text
+                    x="154"
+                    y="31"
+                    textAnchor="middle"
+                    fontSize="8"
+                    fontWeight="700"
+                    fill={capturedFlags.tr || activeCorner === 'tr' ? '#ffffff' : 'var(--fg)'}
+                  >
+                    2
+                  </text>
+                  <text x="154" y="10.5" textAnchor="middle" fontSize="8.5" fontWeight="700" fill="var(--fg2)">
+                    {topRightLabel}
+                  </text>
+                </g>
+
+                {/* Corner 3: Bottom-Left */}
+                <g
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => setActiveCorner('bl')}
+                >
+                  {activeCorner === 'bl' && (
+                    <circle cx="30" cy="88" r="10.5" fill="none" stroke="var(--acc)" strokeWidth="1.5" />
+                  )}
+                  <circle
+                    cx="30"
+                    cy="88"
+                    r="6.5"
+                    fill={capturedFlags.bl ? 'var(--ok)' : activeCorner === 'bl' ? 'var(--acc)' : 'var(--bg)'}
+                    stroke={capturedFlags.bl ? 'var(--ok)' : 'var(--acc)'}
+                    strokeWidth="1.5"
+                  />
+                  <text
+                    x="30"
+                    y="91"
+                    textAnchor="middle"
+                    fontSize="8"
+                    fontWeight="700"
+                    fill={capturedFlags.bl || activeCorner === 'bl' ? '#ffffff' : 'var(--fg)'}
+                  >
+                    3
+                  </text>
+                  <text x="30" y="112" textAnchor="middle" fontSize="8.5" fontWeight="700" fill="var(--fg2)">
+                    {bottomLeftLabel}
+                  </text>
+                </g>
+
+                {/* Calculated Opposite Corner Check */}
+                <g>
+                  <circle
+                    cx="154"
+                    cy="88"
+                    r="6"
+                    fill={allCornersCaptured && geometry.valid ? 'color-mix(in srgb, var(--ok) 22%, var(--panel))' : 'var(--bg)'}
+                    stroke={allCornersCaptured && geometry.valid ? 'var(--ok)' : 'var(--mut)'}
+                    strokeWidth="1.2"
+                    strokeDasharray="2 2"
+                  />
+                  <text
+                    x="154"
+                    y="91"
+                    textAnchor="middle"
+                    fontSize="8"
+                    fontWeight="700"
+                    fill={allCornersCaptured && geometry.valid ? 'var(--ok)' : 'var(--mut)'}
+                  >
+                    ✓
+                  </text>
+                  <text x="154" y="112" textAnchor="middle" fontSize="8.5" fontWeight="600" fill="var(--mut)">
+                    {oppositeLabel}
+                  </text>
+                </g>
+              </svg>
+
+              <div style={{ flex: 1, minWidth: '140px', display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                <div style={{ fontSize: '12px', fontWeight: 700 }}>
+                  {!capturedFlags.a1
+                    ? 'Step 1: Center tip over A1'
+                    : !capturedFlags.tr
+                    ? `Step 2: Center tip over ${topRightLabel}`
+                    : !capturedFlags.bl
+                    ? `Step 3: Center tip over ${bottomLeftLabel}`
+                    : `All 3 corners captured`}
+                </div>
+                <div style={{ fontSize: '11.5px', color: 'var(--mut)', lineHeight: 1.45 }}>
+                  {!capturedFlags.a1
+                    ? `Jump to plate${plateSlot} A1, lower Z to rim height, fine-nudge until centered, then Capture.`
+                    : !capturedFlags.tr
+                    ? `Use "Jump near ${topRightLabel}" to zip across at safe height, then fine-align and Capture.`
+                    : !capturedFlags.bl
+                    ? `Use "Jump near ${bottomLeftLabel}" to move down column 1, then fine-align and Capture.`
+                    : `Dry-run ${oppositeLabel} to confirm alignment, set Safe Bottom Z, and Save.`}
+                </div>
+                {/* Live readout strip */}
+                <div
+                  className="mono"
+                  style={{
+                    fontSize: '11px',
+                    color: 'var(--fg2)',
+                    paddingTop: '4px',
+                    borderTop: '1px solid var(--line2)',
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    gap: '8px',
+                  }}
+                >
+                  <span>
+                    XY:{' '}
+                    <strong>
+                      {liveXY ? `${liveXY[0].toFixed(2)}, ${liveXY[1].toFixed(2)}` : '—'}
+                    </strong>
+                  </span>
+                  <span>
+                    Z:{' '}
+                    <strong>
+                      {liveZ !== null ? `${liveZ} (${(liveZ / 10).toFixed(1)} mm)` : '—'}
+                    </strong>
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* 3 Corner Capture Rows */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              {cornerRows.map((c) => {
+                const isActive = activeCorner === c.key;
+                const canJump =
+                  c.key === 'a1' || capturedFlags.a1;
+                const jumpLabel =
+                  c.key === 'a1'
+                    ? c.captured
+                      ? 'Go A1'
+                      : `Jump plate${plateSlot}`
+                    : c.captured
+                    ? `Go ${c.label}`
+                    : `Jump near ${c.label}`;
+
+                return (
+                  <div
+                    key={c.key}
+                    onClick={() => setActiveCorner(c.key)}
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: '7px',
+                      background: isActive
+                        ? 'color-mix(in srgb, var(--acc) 7%, var(--panel))'
+                        : 'var(--panel)',
+                      border: `1px solid ${
+                        isActive
+                          ? 'var(--acc)'
+                          : c.captured
+                          ? 'color-mix(in srgb, var(--ok) 45%, var(--line))'
+                          : 'var(--line2)'
+                      }`,
+                      cursor: 'pointer',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '6px',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '6px',
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <span
+                          className="mono"
+                          style={{
+                            width: '18px',
+                            height: '18px',
+                            borderRadius: '50%',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            fontSize: '10.5px',
+                            fontWeight: 700,
+                            background: c.captured
+                              ? 'var(--ok)'
+                              : isActive
+                              ? 'var(--acc)'
+                              : 'var(--soft)',
+                            color: c.captured || isActive ? '#ffffff' : 'var(--mut)',
+                          }}
+                        >
+                          {c.captured ? '✓' : c.stepNum}
+                        </span>
+                        <span style={{ fontSize: '12px', fontWeight: 700 }}>{c.label}</span>
+                        <span style={{ fontSize: '11px', color: 'var(--mut)' }}>{c.role}</span>
+                      </div>
+
+                      <div
+                        style={{ display: 'flex', gap: '5px', alignItems: 'center' }}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={motionDisabled || !canJump}
+                          onClick={() => jumpToCorner(c.key)}
+                          title={
+                            c.estXY && !c.captured
+                              ? `Safe traverse jump to estimated (${c.estXY[0]}, ${c.estXY[1]} mm)`
+                              : `Move safely at travel height over ${c.label}`
+                          }
+                          style={{
+                            fontSize: '11px',
+                            padding: '3px 8px',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          <Navigation size={11} />
+                          <span>{jumpLabel}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={`btn sm${isActive && !c.captured ? ' pri' : ''}`}
+                          disabled={motionDisabled}
+                          onClick={() => readAndCapture(c.key)}
+                          style={{
+                            fontSize: '11px',
+                            padding: '3px 9px',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          <Crosshair size={11} />
+                          <span>{c.captured ? 'Recapture' : `Capture ${c.label}`}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Coordinates line (clean tabular readout, or editable inputs when toggled) */}
+                    {showManualCoords ? (
+                      <div
+                        style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <label style={{ fontSize: '10.5px', color: 'var(--mut)', display: 'flex', alignItems: 'center', gap: '5px' }}>
+                          X
+                          <NumericInput
+                            step={0.1}
+                            integer={false}
+                            value={c.x}
+                            onChange={(v) => c.setX(v)}
+                            className="mono"
+                            style={{
+                              width: '100%',
+                              padding: '3px 6px',
+                              borderRadius: '4px',
+                              border: '1px solid var(--line)',
+                              background: 'var(--bg)',
+                              color: 'var(--fg)',
+                              fontSize: '11.5px',
+                            }}
+                          />
+                        </label>
+                        <label style={{ fontSize: '10.5px', color: 'var(--mut)', display: 'flex', alignItems: 'center', gap: '5px' }}>
+                          Y
+                          <NumericInput
+                            step={0.1}
+                            integer={false}
+                            value={c.y}
+                            onChange={(v) => c.setY(v)}
+                            className="mono"
+                            style={{
+                              width: '100%',
+                              padding: '3px 6px',
+                              borderRadius: '4px',
+                              border: '1px solid var(--line)',
+                              background: 'var(--bg)',
+                              color: 'var(--fg)',
+                              fontSize: '11.5px',
+                            }}
+                          />
+                        </label>
+                      </div>
+                    ) : (
+                      <div
+                        className="mono"
+                        style={{
+                          fontSize: '11px',
+                          color: c.captured ? 'var(--fg2)' : 'var(--mut)',
+                          paddingLeft: '24px',
+                        }}
+                      >
+                        {c.captured
+                          ? `X ${c.x.toFixed(2)} mm · Y ${c.y.toFixed(2)} mm`
+                          : c.estXY
+                          ? `Not captured yet (est. jump ≈ ${c.estXY[0].toFixed(1)}, ${c.estXY[1].toFixed(1)} mm)`
+                          : 'Not captured yet'}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => setShowManualCoords((s) => !s)}
+                style={{ fontSize: '11px', padding: '2px 8px', color: 'var(--mut)' }}
+              >
+                {showManualCoords ? 'Hide numeric inputs' : 'Edit X, Y manually'}
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={motionDisabled}
+                onClick={() => onRunCommand('read_xy_position')}
+                style={{
+                  fontSize: '11px',
+                  padding: '2px 8px',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                }}
+              >
+                <RefreshCw size={11} /> Sync Pos
+              </button>
+            </div>
           </div>
-          <div>
-            <label style={{ fontSize: '11px', color: 'var(--mut)', display: 'block', marginBottom: '2px' }}>
-              Safe Bottom Z (0.1 mm)
-            </label>
-            <input
-              type="number"
-              min={880}
-              max={2190}
-              step={10}
-              value={defaultZ}
-              onChange={(e) => setDefaultZ(Math.max(880, Math.min(2190, Math.round(Number(e.target.value) || 1850))))}
-              className="mono"
+
+          {/* RIGHT: Tactile 2D Compass D-Pad + Vertical Z Control Rail */}
+          <div
+            style={{
+              padding: '11px',
+              borderRadius: '8px',
+              background: 'var(--bg)',
+              border: '1px solid var(--line2)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '10px',
+            }}
+          >
+            {/* Header with Keyboard Nudge toggle & Flip Axes */}
+            <div
               style={{
-                width: '100%',
-                height: '32px',
-                padding: '0 8px',
-                borderRadius: '6px',
-                border: '1px solid var(--line)',
-                background: 'var(--bg)',
-                color: 'var(--fg)',
-                fontSize: '12px',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: '6px',
+                flexWrap: 'wrap',
               }}
-            />
+            >
+              <span style={{ fontSize: '12px', fontWeight: 700 }}>Jog Tip to Center</span>
+              <div style={{ display: 'flex', gap: '5px', alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className={`btn sm${keyboardNudge ? ' pri' : ''}`}
+                  onClick={() => setKeyboardNudge((k) => !k)}
+                  title="Arrow keys move XY, W/S or PgUp/PgDn move Z, Enter captures active corner"
+                  style={{
+                    fontSize: '11px',
+                    padding: '3px 8px',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  <Keyboard size={12} />
+                  <span>{keyboardNudge ? 'Keys On' : 'Keys Off'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => setFlipDeckAxes((f) => !f)}
+                  title="Reverse XY arrow directions if your machine orientation is mirrored"
+                  style={{
+                    fontSize: '10.5px',
+                    padding: '3px 7px',
+                    color: flipDeckAxes ? 'var(--acc)' : 'var(--mut)',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {flipDeckAxes ? 'Axes: Flipped' : 'Flip XY'}
+                </button>
+              </div>
+            </div>
+
+            {keyboardNudge && (
+              <div
+                style={{
+                  fontSize: '11px',
+                  color: 'var(--acc)',
+                  background: 'color-mix(in srgb, var(--acc) 10%, var(--panel))',
+                  padding: '5px 8px',
+                  borderRadius: '5px',
+                  border: '1px solid color-mix(in srgb, var(--acc) 35%, var(--line))',
+                }}
+              >
+                Keyboard active: <strong>Arrows</strong> = XY ({jogStepMm} mm) · <strong>W / S</strong> = Z ({(jogStepZ / 10).toFixed(1)} mm) · <strong>Enter</strong> = Capture {activeCorner === 'a1' ? 'A1' : activeCorner === 'tr' ? topRightLabel : bottomLeftLabel} · <strong>Esc</strong> = Exit
+              </div>
+            )}
+
+            {/* Side-by-side: 2D D-Pad (Left) + Vertical Z Rail (Right) */}
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: '1fr 1fr',
+                gap: '10px',
+                alignItems: 'stretch',
+              }}
+            >
+              {/* XY 2D Compass D-Pad */}
+              <div
+                style={{
+                  padding: '9px',
+                  borderRadius: '7px',
+                  background: 'var(--panel)',
+                  border: '1px solid var(--line2)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  justifyContent: 'space-between',
+                  gap: '8px',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--fg2)' }}>XY Fine Align</span>
+                  <span
+                    className="mono"
+                    style={{
+                      fontSize: '10px',
+                      color: isLowZ ? 'var(--ok)' : 'var(--mut)',
+                      fontWeight: 600,
+                    }}
+                  >
+                    {isLowZ ? 'Low-Z direct' : 'Traverse'}
+                  </span>
+                </div>
+
+                {/* 3×3 Compass Grid */}
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(3, 1fr)',
+                    gap: '4px',
+                    maxWidth: '176px',
+                    margin: '0 auto',
+                    width: '100%',
+                  }}
+                >
+                  <div />
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={motionDisabled}
+                    onClick={dpadUp}
+                    title={`Move toward back of deck (${flipDeckAxes ? 'Y-' : 'Y+'} ${jogStepMm} mm)`}
+                    style={{
+                      height: '38px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '1px',
+                      padding: '2px',
+                    }}
+                  >
+                    <ArrowUp size={13} />
+                    <span className="mono" style={{ fontSize: '9.5px', opacity: 0.8 }}>
+                      {flipDeckAxes ? 'Y-' : 'Y+'}
+                    </span>
+                  </button>
+                  <div />
+
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={motionDisabled}
+                    onClick={dpadLeft}
+                    title={`Move left (${flipDeckAxes ? 'X-' : 'X+'} ${jogStepMm} mm)`}
+                    style={{
+                      height: '38px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '1px',
+                      padding: '2px',
+                    }}
+                  >
+                    <ArrowLeft size={13} />
+                    <span className="mono" style={{ fontSize: '9.5px', opacity: 0.8 }}>
+                      {flipDeckAxes ? 'X-' : 'X+'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={motionDisabled}
+                    onClick={() => readAndCapture(activeCorner)}
+                    title={`Capture ${activeCorner === 'a1' ? 'A1' : activeCorner === 'tr' ? topRightLabel : bottomLeftLabel} at current position`}
+                    style={{
+                      height: '38px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '1px',
+                      padding: '2px',
+                      borderColor: 'var(--acc)',
+                      color: 'var(--acc)',
+                    }}
+                  >
+                    <Crosshair size={13} />
+                    <span style={{ fontSize: '9px', fontWeight: 700 }}>SET</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={motionDisabled}
+                    onClick={dpadRight}
+                    title={`Move right (${flipDeckAxes ? 'X+' : 'X-'} ${jogStepMm} mm)`}
+                    style={{
+                      height: '38px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '1px',
+                      padding: '2px',
+                    }}
+                  >
+                    <ArrowRight size={13} />
+                    <span className="mono" style={{ fontSize: '9.5px', opacity: 0.8 }}>
+                      {flipDeckAxes ? 'X+' : 'X-'}
+                    </span>
+                  </button>
+
+                  <div />
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={motionDisabled}
+                    onClick={dpadDown}
+                    title={`Move toward front of deck (${flipDeckAxes ? 'Y+' : 'Y-'} ${jogStepMm} mm)`}
+                    style={{
+                      height: '38px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '1px',
+                      padding: '2px',
+                    }}
+                  >
+                    <ArrowDown size={13} />
+                    <span className="mono" style={{ fontSize: '9.5px', opacity: 0.8 }}>
+                      {flipDeckAxes ? 'Y+' : 'Y-'}
+                    </span>
+                  </button>
+                  <div />
+                </div>
+
+                {/* XY Step Size Selector */}
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '3px', justifyContent: 'center' }}>
+                  {XY_STEPS_MM.map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      className={`btn sm${jogStepMm === s ? ' pri' : ''}`}
+                      onClick={() => setJogStepMm(s)}
+                      style={{ fontSize: '10.5px', padding: '2px 6px', minWidth: '30px' }}
+                    >
+                      {s}
+                    </button>
+                  ))}
+                  <span style={{ fontSize: '10px', color: 'var(--mut)', alignSelf: 'center', marginLeft: '2px' }}>
+                    mm
+                  </span>
+                </div>
+              </div>
+
+              {/* Z Vertical Height Rail */}
+              <div
+                style={{
+                  padding: '9px',
+                  borderRadius: '7px',
+                  background: 'var(--panel)',
+                  border: '1px solid var(--line2)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  justifyContent: 'space-between',
+                  gap: '8px',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--fg2)' }}>Z Tip Height</span>
+                  <span className="mono" style={{ fontSize: '10.5px', color: 'var(--fg)' }}>
+                    {liveZ !== null ? `${liveZ}` : '—'}
+                  </span>
+                </div>
+
+                {/* Quick Z Jump Presets */}
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '4px' }}>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={motionDisabled}
+                    onClick={() => onRunCommand('move_z_traverse')}
+                    title="Lift tip to safe travel height (Z = 880)"
+                    style={{ fontSize: '10.5px', padding: '4px 6px', whiteSpace: 'nowrap' }}
+                  >
+                    Safe 880
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={motionDisabled}
+                    onClick={() => onRunCommand('move_z', { z: 1500 })}
+                    title="Lower tip to Z = 1500 (150 mm) — hover near plate rim for easy visual alignment"
+                    style={{ fontSize: '10.5px', padding: '4px 6px', whiteSpace: 'nowrap' }}
+                  >
+                    Hover 1500
+                  </button>
+                </div>
+
+                {/* Up/Down Z Buttons + Live Depth Gauge */}
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'stretch' }}>
+                  {/* Vertical visual Z gauge */}
+                  <div
+                    title={liveZ !== null ? `Current Z=${liveZ} (${(liveZ / 10).toFixed(1)} mm) · Bottom Z=${defaultZ}` : 'Z height gauge'}
+                    style={{
+                      width: '10px',
+                      borderRadius: '5px',
+                      background: 'var(--soft)',
+                      border: '1px solid var(--line)',
+                      position: 'relative',
+                      flexShrink: 0,
+                    }}
+                  >
+                    {/* Safe bottom Z marker */}
+                    <div
+                      style={{
+                        position: 'absolute',
+                        left: '-2px',
+                        right: '-2px',
+                        top: `${zGaugePct(defaultZ)}%`,
+                        height: '2px',
+                        background: 'var(--warn)',
+                      }}
+                    />
+                    {/* Live Z marker */}
+                    {liveZ !== null && (
+                      <div
+                        style={{
+                          position: 'absolute',
+                          left: '-3px',
+                          right: '-3px',
+                          top: `calc(${zGaugePct(liveZ)}% - 4px)`,
+                          height: '8px',
+                          borderRadius: '3px',
+                          background: liveZ <= 950 ? 'var(--ok)' : 'var(--acc)',
+                        }}
+                      />
+                    )}
+                  </div>
+
+                  <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={motionDisabled}
+                      onClick={() => jogZ(-jogStepZ)}
+                      style={{
+                        flex: 1,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '4px',
+                        fontSize: '11.5px',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      <ArrowUp size={13} /> Raise ({(jogStepZ / 10).toFixed(1)} mm)
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={motionDisabled}
+                      onClick={() => jogZ(jogStepZ)}
+                      style={{
+                        flex: 1,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '4px',
+                        fontSize: '11.5px',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      <ArrowDown size={13} /> Lower ({(jogStepZ / 10).toFixed(1)} mm)
+                    </button>
+                  </div>
+                </div>
+
+                {/* Z Step Size Selector */}
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '3px', justifyContent: 'center' }}>
+                  {Z_STEPS.map((z) => (
+                    <button
+                      key={z.dz}
+                      type="button"
+                      className={`btn sm${jogStepZ === z.dz ? ' pri' : ''}`}
+                      onClick={() => setJogStepZ(z.dz)}
+                      style={{ fontSize: '10px', padding: '2px 5px', whiteSpace: 'nowrap' }}
+                    >
+                      {z.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div style={{ fontSize: '11px', color: 'var(--mut)', lineHeight: 1.4 }}>
+              Fine XY steps (≤ 10 mm) nudge directly at low Z without lifting so you can eyeball well center easily. Larger jumps lift to safe traverse height automatically.
+            </div>
           </div>
         </div>
 
-        {/* Built-in Fine Jog Bar */}
+        {/* Step 3: Safe Bottom Z + Geometry Verification + Save Footer */}
         <div
           style={{
-            padding: '10px',
-            borderRadius: '8px',
-            background: 'var(--soft)',
+            padding: '10px 12px',
+            borderRadius: '7px',
+            background: 'var(--bg)',
             border: '1px solid var(--line2)',
-            marginBottom: '10px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '10px',
           }}
         >
+          {/* Safe Bottom Z row */}
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '10px',
+              flexWrap: 'wrap',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <span style={{ fontSize: '12px', fontWeight: 700 }}>Safe Bottom Z</span>
+              <NumericInput
+                min={880}
+                max={2190}
+                step={5}
+                value={defaultZ}
+                onChange={(v) => setDefaultZ(v)}
+                className="mono"
+                style={{
+                  width: '82px',
+                  padding: '5px 8px',
+                  borderRadius: '6px',
+                  border: '1px solid var(--line)',
+                  background: 'var(--panel)',
+                  color: 'var(--fg)',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                }}
+              />
+              <span className="mono" style={{ fontSize: '11.5px', color: 'var(--mut)' }}>
+                {(defaultZ / 10).toFixed(1)} mm
+              </span>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={motionDisabled}
+                onClick={handleUseCurrentZ}
+                title="Lower tip just above the well floor, then click to save that exact depth"
+                style={{ fontSize: '11px', padding: '4px 9px', whiteSpace: 'nowrap' }}
+              >
+                Use Current Z{liveZ !== null ? ` (${liveZ})` : ''}
+              </button>
+            </div>
+            <span style={{ fontSize: '11px', color: 'var(--mut)' }}>
+              Lower tip ~1 mm above well bottom, then click "Use Current Z"
+            </span>
+          </div>
+
+          {/* Auto-calculated spacing & tilt check */}
+          <div
+            style={{
+              padding: '8px 10px',
+              borderRadius: '6px',
+              fontSize: '11.5px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '8px',
+              flexWrap: 'wrap',
+              background: !allCornersCaptured
+                ? 'var(--panel)'
+                : geometry.pitchStatus === 'ok'
+                ? 'color-mix(in srgb, var(--ok) 11%, var(--panel))'
+                : geometry.pitchStatus === 'warn'
+                ? 'color-mix(in srgb, var(--warn) 12%, var(--panel))'
+                : 'color-mix(in srgb, var(--bad) 12%, var(--panel))',
+              border: `1px solid ${
+                !allCornersCaptured
+                  ? 'var(--line2)'
+                  : geometry.pitchStatus === 'ok'
+                  ? 'color-mix(in srgb, var(--ok) 45%, var(--line))'
+                  : geometry.pitchStatus === 'warn'
+                  ? 'color-mix(in srgb, var(--warn) 50%, var(--line))'
+                  : 'var(--bad)'
+              }`,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
+              {allCornersCaptured && geometry.pitchStatus === 'ok' ? (
+                <CheckCircle2 size={14} style={{ color: 'var(--ok)', flexShrink: 0 }} />
+              ) : (
+                <AlertTriangle
+                  size={14}
+                  style={{
+                    color: !allCornersCaptured
+                      ? 'var(--mut)'
+                      : geometry.pitchStatus === 'warn'
+                      ? 'var(--warn)'
+                      : 'var(--bad)',
+                    flexShrink: 0,
+                  }}
+                />
+              )}
+              <span>
+                {!allCornersCaptured
+                  ? `Capture ${3 - capturedCount} more corner${3 - capturedCount === 1 ? '' : 's'} to calculate well spacing & verify ${oppositeLabel}.`
+                  : geometry.pitchNote}
+              </span>
+            </div>
+            {allCornersCaptured && geometry.valid && (
+              <span className="mono" style={{ fontSize: '11px', color: 'var(--fg2)', whiteSpace: 'nowrap' }}>
+                Tilt: {geometry.angleDeg >= 0 ? '+' : ''}
+                {geometry.angleDeg.toFixed(2)}° · {oppositeLabel} ({geometry.oppositeCornerXY[0]},{' '}
+                {geometry.oppositeCornerXY[1]})
+              </span>
+            )}
+          </div>
+
+          {/* Local feedback hint */}
+          {localHint && (
+            <div style={{ fontSize: '11.5px', color: 'var(--fg2)' }}>
+              {localHint}
+            </div>
+          )}
+
+          {/* Action Row: Dry-Run Opposite Corner + Save */}
           <div
             style={{
               display: 'flex',
@@ -511,417 +1856,58 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
               alignItems: 'center',
               gap: '8px',
               flexWrap: 'wrap',
-              marginBottom: '8px',
+              paddingTop: '6px',
+              borderTop: '1px solid var(--line2)',
             }}
           >
-            <div style={{ fontSize: '11.5px', fontWeight: 700 }}>
-              Live Gantry Position:{' '}
-              <span className="mono" style={{ color: 'var(--acc)' }}>
-                {liveXY ? `X=${liveXY[0].toFixed(2)}, Y=${liveXY[1].toFixed(2)} mm` : 'Move to plate slot first'}
-                {liveZ != null ? ` · Z=${liveZ}` : ''}
-              </span>
-            </div>
-            <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
               <button
                 type="button"
                 className="btn sm"
-                disabled={disabled}
-                onClick={() => onRunCommand('move_to_container', { plate_id: plateSlot, container_id: 0 })}
-                title={`Jump close to plate${plateSlot}'s corner A1 at travel height`}
+                disabled={motionDisabled || !allCornersCaptured || !geometry.valid}
+                onClick={() => jumpToCorner('opp')}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                  whiteSpace: 'nowrap',
+                }}
               >
-                Jump to plate{plateSlot} A1
+                <Navigation size={12} />
+                <span>Dry-Run Check {oppositeLabel}</span>
               </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={disabled}
-                onClick={() => onRunCommand('read_xy_position')}
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-              >
-                <RefreshCw size={11} />
-                <span>Read XY/Z</span>
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={disabled}
-                onClick={() => onRunCommand('move_z_traverse')}
-              >
-                Raise Z Safe
-              </button>
-            </div>
-          </div>
-
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '10px',
-              flexWrap: 'wrap',
-            }}
-          >
-            {/* XY jog controls */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
-              <span style={{ fontSize: '11px', color: 'var(--mut)' }}>XY step:</span>
-              {[10, 2, 0.5, 0.1].map((st) => (
+              {lastSaved && onUseInTransfer && (
                 <button
-                  key={st}
                   type="button"
-                  className={`btn sm${jogStepMm === st ? ' pri' : ''}`}
-                  onClick={() => setJogStepMm(st)}
-                  style={{ padding: '2px 7px', minWidth: '38px' }}
+                  className="btn sm"
+                  onClick={() => onUseInTransfer(lastSaved.id, lastSaved.slot, lastSaved.defaultZ)}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    whiteSpace: 'nowrap',
+                    color: 'var(--ok)',
+                    borderColor: 'var(--ok)',
+                    fontWeight: 600,
+                  }}
                 >
-                  {st}
+                  <CheckCircle2 size={12} />
+                  <span>Use "{lastSaved.name}" in Plate-to-Plate →</span>
                 </button>
-              ))}
-              <button
-                type="button"
-                className="btn sm"
-                disabled={disabled}
-                onClick={() => onRunCommand('move_xy_rel', { dx: -jogStepMm, dy: 0 })}
-                title={`Move X -${jogStepMm} mm`}
-              >
-                <ArrowLeft size={12} /> X-
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={disabled}
-                onClick={() => onRunCommand('move_xy_rel', { dx: jogStepMm, dy: 0 })}
-                title={`Move X +${jogStepMm} mm`}
-              >
-                X+ <ArrowRight size={12} />
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={disabled}
-                onClick={() => onRunCommand('move_xy_rel', { dx: 0, dy: -jogStepMm })}
-                title={`Move Y -${jogStepMm} mm`}
-              >
-                <ArrowUp size={12} /> Y-
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={disabled}
-                onClick={() => onRunCommand('move_xy_rel', { dx: 0, dy: jogStepMm })}
-                title={`Move Y +${jogStepMm} mm`}
-              >
-                Y+ <ArrowDown size={12} />
-              </button>
-            </div>
-
-            {/* Z jog controls */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
-              <span style={{ fontSize: '11px', color: 'var(--mut)' }}>Z step:</span>
-              {[50, 10, 2].map((sz) => (
-                <button
-                  key={sz}
-                  type="button"
-                  className={`btn sm${jogStepZ === sz ? ' pri' : ''}`}
-                  onClick={() => setJogStepZ(sz)}
-                  style={{ padding: '2px 6px' }}
-                >
-                  {(sz / 10).toFixed(1)}mm
-                </button>
-              ))}
-              <button
-                type="button"
-                className="btn sm"
-                disabled={disabled}
-                onClick={() => onRunCommand('move_z_rel', { dz: -jogStepZ })}
-                title="Raise tip"
-              >
-                Z Up
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={disabled}
-                onClick={() => onRunCommand('move_z_rel', { dz: jogStepZ })}
-                title="Lower tip carefully"
-              >
-                Z Down
-              </button>
-            </div>
-          </div>
-          {localHint && (
-            <div style={{ fontSize: '11px', color: 'var(--acc)', marginTop: '6px' }}>{localHint}</div>
-          )}
-        </div>
-
-        {/* 3 Corner Capture Cards */}
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 210px), 1fr))',
-            gap: '8px',
-            marginBottom: '10px',
-          }}
-        >
-          {/* Corner 1: A1 */}
-          <div
-            style={{
-              padding: '9px 10px',
-              borderRadius: '7px',
-              background: 'var(--bg)',
-              border: capturedFlags.a1 ? '1px solid var(--ok)' : '1px solid var(--line)',
-            }}
-          >
-            <div style={{ fontSize: '11.5px', fontWeight: 700, marginBottom: '6px' }}>
-              1. Top-Left Well (A1)
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '5px', marginBottom: '6px' }}>
-              <input
-                type="number"
-                step={0.1}
-                value={a1X}
-                onChange={(e) => setA1X(Number(e.target.value) || 0)}
-                className="mono"
-                aria-label="A1 X mm"
-                style={{
-                  width: '100%',
-                  height: '28px',
-                  padding: '0 6px',
-                  borderRadius: '5px',
-                  border: '1px solid var(--line)',
-                  background: 'var(--panel)',
-                  color: 'var(--fg)',
-                  fontSize: '11.5px',
-                }}
-              />
-              <input
-                type="number"
-                step={0.1}
-                value={a1Y}
-                onChange={(e) => setA1Y(Number(e.target.value) || 0)}
-                className="mono"
-                aria-label="A1 Y mm"
-                style={{
-                  width: '100%',
-                  height: '28px',
-                  padding: '0 6px',
-                  borderRadius: '5px',
-                  border: '1px solid var(--line)',
-                  background: 'var(--panel)',
-                  color: 'var(--fg)',
-                  fontSize: '11.5px',
-                }}
-              />
-            </div>
-            <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={disabled}
-                onClick={() => readAndCapture('a1', false)}
-                style={{ flex: 1, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}
-              >
-                <Crosshair size={11} />
-                <span>Capture A1 XY</span>
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={disabled}
-                onClick={() => readAndCapture('a1', true)}
-                title="Capture A1 X, Y and also save current Z height as this plate's Safe Bottom Z"
-              >
-                + Z
-              </button>
-            </div>
-          </div>
-
-          {/* Corner 2: Top-Right */}
-          <div
-            style={{
-              padding: '9px 10px',
-              borderRadius: '7px',
-              background: 'var(--bg)',
-              border: capturedFlags.tr ? '1px solid var(--ok)' : '1px solid var(--line)',
-            }}
-          >
-            <div style={{ fontSize: '11.5px', fontWeight: 700, marginBottom: '6px' }}>
-              2. Top-Right Well ({topRightLabel})
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '5px', marginBottom: '6px' }}>
-              <input
-                type="number"
-                step={0.1}
-                value={trX}
-                onChange={(e) => setTrX(Number(e.target.value) || 0)}
-                className="mono"
-                aria-label={`${topRightLabel} X mm`}
-                style={{
-                  width: '100%',
-                  height: '28px',
-                  padding: '0 6px',
-                  borderRadius: '5px',
-                  border: '1px solid var(--line)',
-                  background: 'var(--panel)',
-                  color: 'var(--fg)',
-                  fontSize: '11.5px',
-                }}
-              />
-              <input
-                type="number"
-                step={0.1}
-                value={trY}
-                onChange={(e) => setTrY(Number(e.target.value) || 0)}
-                className="mono"
-                aria-label={`${topRightLabel} Y mm`}
-                style={{
-                  width: '100%',
-                  height: '28px',
-                  padding: '0 6px',
-                  borderRadius: '5px',
-                  border: '1px solid var(--line)',
-                  background: 'var(--panel)',
-                  color: 'var(--fg)',
-                  fontSize: '11.5px',
-                }}
-              />
-            </div>
-            <button
-              type="button"
-              className="btn sm"
-              disabled={disabled}
-              onClick={() => readAndCapture('tr', false)}
-              style={{ width: '100%', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}
-            >
-              <Crosshair size={11} />
-              <span>Capture {topRightLabel} XY</span>
-            </button>
-          </div>
-
-          {/* Corner 3: Bottom-Left */}
-          <div
-            style={{
-              padding: '9px 10px',
-              borderRadius: '7px',
-              background: 'var(--bg)',
-              border: capturedFlags.bl ? '1px solid var(--ok)' : '1px solid var(--line)',
-            }}
-          >
-            <div style={{ fontSize: '11.5px', fontWeight: 700, marginBottom: '6px' }}>
-              3. Bottom-Left Well ({bottomLeftLabel})
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '5px', marginBottom: '6px' }}>
-              <input
-                type="number"
-                step={0.1}
-                value={blX}
-                onChange={(e) => setBlX(Number(e.target.value) || 0)}
-                className="mono"
-                aria-label={`${bottomLeftLabel} X mm`}
-                style={{
-                  width: '100%',
-                  height: '28px',
-                  padding: '0 6px',
-                  borderRadius: '5px',
-                  border: '1px solid var(--line)',
-                  background: 'var(--panel)',
-                  color: 'var(--fg)',
-                  fontSize: '11.5px',
-                }}
-              />
-              <input
-                type="number"
-                step={0.1}
-                value={blY}
-                onChange={(e) => setBlY(Number(e.target.value) || 0)}
-                className="mono"
-                aria-label={`${bottomLeftLabel} Y mm`}
-                style={{
-                  width: '100%',
-                  height: '28px',
-                  padding: '0 6px',
-                  borderRadius: '5px',
-                  border: '1px solid var(--line)',
-                  background: 'var(--panel)',
-                  color: 'var(--fg)',
-                  fontSize: '11.5px',
-                }}
-              />
-            </div>
-            <button
-              type="button"
-              className="btn sm"
-              disabled={disabled}
-              onClick={() => readAndCapture('bl', false)}
-              style={{ width: '100%', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}
-            >
-              <Crosshair size={11} />
-              <span>Capture {bottomLeftLabel} XY</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Auto-Detected Well Gap & Sanity Check + Dry-Run & Save */}
-        <div
-          style={{
-            padding: '10px 12px',
-            borderRadius: '7px',
-            background:
-              geometry.pitchStatus === 'ok'
-                ? 'color-mix(in srgb, var(--ok) 10%, var(--bg))'
-                : geometry.pitchStatus === 'warn'
-                ? 'color-mix(in srgb, var(--warn) 12%, var(--bg))'
-                : 'color-mix(in srgb, var(--bad) 10%, var(--bg))',
-            border: `1px solid ${
-              geometry.pitchStatus === 'ok'
-                ? 'var(--ok)'
-                : geometry.pitchStatus === 'warn'
-                ? 'var(--warn)'
-                : 'var(--bad)'
-            }`,
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            gap: '10px',
-            flexWrap: 'wrap',
-          }}
-        >
-          <div style={{ fontSize: '11.5px', lineHeight: 1.45, flex: '1 1 260px' }}>
-            <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: '5px' }}>
-              {geometry.pitchStatus === 'ok' ? (
-                <CheckCircle2 size={14} style={{ color: 'var(--ok)' }} />
-              ) : (
-                <AlertTriangle size={14} style={{ color: geometry.pitchStatus === 'warn' ? 'var(--warn)' : 'var(--bad)' }} />
               )}
-              <span>{geometry.pitchNote}</span>
             </div>
-            {geometry.valid && (
-              <div style={{ color: 'var(--fg2)', marginTop: '2px' }}>
-                Detected tilt: <strong className="mono">{geometry.angleDeg.toFixed(2)}°</strong> ·
-                Predicted far corner <strong className="mono">{geometry.oppositeLabel}</strong>:{' '}
-                <span className="mono">
-                  ({geometry.oppositeCornerXY[0].toFixed(2)}, {geometry.oppositeCornerXY[1].toFixed(2)} mm)
-                </span>
-              </div>
-            )}
-          </div>
 
-          <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              className="btn sm"
-              disabled={disabled || !geometry.valid}
-              onClick={handleDryRunOppositeCorner}
-              style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-              title={`Move arm safely at travel height over calculated ${geometry.oppositeLabel} to visually confirm alignment before saving`}
-            >
-              <Navigation size={12} />
-              <span>Dry-Run {geometry.oppositeLabel}</span>
-            </button>
             <button
               type="button"
               className="btn sm pri"
-              disabled={disabled || !geometry.valid || !name.trim()}
+              disabled={disabled || !name.trim() || !allCornersCaptured || !geometry.valid}
               onClick={handleSavePreset}
-              style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '5px',
+                whiteSpace: 'nowrap',
+              }}
             >
               <Save size={12} />
               <span>{editingId ? 'Update Plate Preset' : 'Save Plate Preset'}</span>

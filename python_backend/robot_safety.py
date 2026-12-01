@@ -717,6 +717,8 @@ def validate_robot_command_params(
             raise ValueError("Relative jog must stay within ±100 mm per click for safety")
         clean["dx"] = round(dx, 2)
         clean["dy"] = round(dy, 2)
+        if bool(p.get("allow_low_z")) and abs(dx) <= 10.0 and abs(dy) <= 10.0:
+            clean["allow_low_z"] = True
 
     if cmd == "move_z":
         try:
@@ -1641,6 +1643,14 @@ def format_friendly_hardware_error(command: str, exc: Any) -> str:
         return (
             f"{label} failed: Zeus reported a hardware error ({raw or 'check Zeus status'}). "
             "Click 'Clear Alarm' — or power-cycle Zeus if its red error latch stays on."
+        )
+
+    # 7b. Traverse height safety lock on XY jog
+    if "traverse" in low or ("safe" in low and "height" in low):
+        return (
+            f"{label} blocked to prevent a sideways crash: The pipette arm is lowered below safe travel height (z = 880). "
+            "Click 'Raise Z Safe' first for big moves, or use the ≤ 10 mm XY buttons inside Plate Calibration "
+            "(which lift, jog, and dip back down safely)."
         )
 
     # 8. Already clear human-readable message from our own guards

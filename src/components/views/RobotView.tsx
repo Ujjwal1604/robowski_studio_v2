@@ -46,6 +46,8 @@ import {
   cancelQueuedRobotCommand,
   fetchRobotLiveStatus,
   sendRobotCommand,
+  startSimulatedRobotAgent,
+  stopSimulatedRobotAgent,
   type RobotCommandResult,
   type RobotLiveStatus,
 } from '../../engine/predictor/backendClient';
@@ -53,6 +55,7 @@ import { BenchsidePhoneRemote } from '../robot/BenchsidePhoneRemote';
 import { ClickableDeckMap } from '../robot/ClickableDeckMap';
 import { NanoDropPanel } from '../robot/NanoDropPanel';
 import { NativeDiluterPanel } from '../robot/NativeDiluterPanel';
+import { NumericInput } from '../robot/NumericInput';
 import { PreRunChecklist } from '../robot/PreRunChecklist';
 import { QuickTransferCard } from '../robot/QuickTransferCard';
 import { RobotSimulatorStage } from '../robot/RobotSimulatorStage';
@@ -227,6 +230,7 @@ export const RobotView: React.FC = () => {
   // Hardware command controls state
   const [controlPin, setControlPin] = useState<string>('');
   const [cmdBusy, setCmdBusy] = useState<boolean>(false);
+  const [simAgentBusy, setSimAgentBusy] = useState<boolean>(false);
   const [lastCmdResult, setLastCmdResult] = useState<RobotCommandResult | null>(null);
   const [targetPlate, setTargetPlate] = useState<number>(3);
   const [targetSlot, setTargetSlot] = useState<number>(0);
@@ -446,6 +450,25 @@ export const RobotView: React.FC = () => {
   useEffect(() => {
     refreshStatus(false);
   }, [refreshStatus]);
+
+  const backendSimRunning = Boolean(
+    liveStatus?.simAgentManaged || (liveStatus?.agentOnline && liveStatus?.hardware?.simulated)
+  );
+  const realRobotOnline = Boolean(liveStatus?.agentOnline && !liveStatus?.hardware?.simulated);
+
+  const handleToggleBackendSimAgent = useCallback(async () => {
+    if (!isConnected || !backendUrl || simAgentBusy) return;
+    setSimAgentBusy(true);
+    try {
+      const res = backendSimRunning
+        ? await stopSimulatedRobotAgent(backendUrl, controlPin || undefined)
+        : await startSimulatedRobotAgent(state.hood, backendUrl, controlPin || undefined);
+      toast(res.humanMessage);
+      await refreshStatus(false);
+    } finally {
+      setSimAgentBusy(false);
+    }
+  }, [isConnected, backendUrl, simAgentBusy, backendSimRunning, controlPin, state.hood, toast, refreshStatus]);
 
   const fastPolling = Boolean(
     liveStatus?.hardware?.scriptRun?.active ||
@@ -1079,6 +1102,12 @@ export const RobotView: React.FC = () => {
                   </span>
                 </>
               )}
+              {backendSimRunning && !simMode && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span style={{ color: 'var(--warn)', fontWeight: 600 }}>Virtual Robot PC (dry run)</span>
+                </>
+              )}
               {!isConnected && !simMode && (
                 <>
                   <span aria-hidden="true">·</span>
@@ -1124,12 +1153,38 @@ export const RobotView: React.FC = () => {
               type="button"
               className={simMode ? 'btn sm pri' : 'btn sm'}
               onClick={handleToggleSimMode}
-              title="Practice commands and full runs on a 1-to-1 virtual deck with zero hardware motion"
+              title="Practice commands and full runs on a 1-to-1 offline virtual deck in your browser"
               style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', whiteSpace: 'nowrap' }}
             >
               <FlaskConical size={13} />
               <span>{simMode ? 'Exit Simulation' : 'Simulation'}</span>
             </button>
+
+            {isConnected && !simMode && !realRobotOnline && (
+              <button
+                type="button"
+                className={backendSimRunning ? 'btn sm pri' : 'btn sm'}
+                disabled={simAgentBusy}
+                onClick={handleToggleBackendSimAgent}
+                title={
+                  backendSimRunning
+                    ? 'Stop the simulated Robot PC helper running on your Personal PC'
+                    : 'Start a simulated Robot PC helper right from the app to test the real Personal PC relay with zero hardware'
+                }
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', whiteSpace: 'nowrap' }}
+              >
+                <Server size={13} />
+                <span>
+                  {simAgentBusy
+                    ? backendSimRunning
+                      ? 'Stopping…'
+                      : 'Starting…'
+                    : backendSimRunning
+                      ? 'Stop Virtual Robot'
+                      : 'Start Virtual Robot'}
+                </span>
+              </button>
+            )}
 
             {!isConnected ? (
               <button
@@ -1897,14 +1952,11 @@ export const RobotView: React.FC = () => {
                 <option value="300ul">300 µL rack</option>
                 <option value="1000ul">1000 µL rack</option>
               </select>
-              <input
-                type="number"
+              <NumericInput
                 min={1}
                 max={96}
                 value={skipTipCount}
-                onChange={(e) =>
-                  setSkipTipCount(Math.max(1, Math.min(96, Math.round(Number(e.target.value) || 1))))
-                }
+                onChange={(v) => setSkipTipCount(v)}
                 className="mono"
                 style={{
                   width: '72px',
@@ -2436,16 +2488,11 @@ export const RobotView: React.FC = () => {
                   </option>
                 ))}
               </select>
-              <input
-                type="number"
+              <NumericInput
                 min={0}
                 max={maxSlotForPlate}
                 value={targetSlot}
-                onChange={(e) =>
-                  setTargetSlot(
-                    Math.max(0, Math.min(maxSlotForPlate, Math.round(Number(e.target.value) || 0)))
-                  )
-                }
+                onChange={(v) => setTargetSlot(v)}
                 className="mono"
                 title={`Slot 0 to ${maxSlotForPlate}`}
                 style={{
@@ -2494,7 +2541,7 @@ export const RobotView: React.FC = () => {
                 type="button"
                 className="btn sm"
                 disabled={cmdBusy}
-                onClick={() => runCommand('move_xy_rel', { dx: -jogStepMm, dy: 0 })}
+                onClick={() => runCommand('move_xy_rel', { dx: -jogStepMm, dy: 0, allow_low_z: jogStepMm <= 10 })}
                 title={`Move X -${jogStepMm} mm`}
               >
                 <ArrowLeft size={12} /> X-
@@ -2503,7 +2550,7 @@ export const RobotView: React.FC = () => {
                 type="button"
                 className="btn sm"
                 disabled={cmdBusy}
-                onClick={() => runCommand('move_xy_rel', { dx: jogStepMm, dy: 0 })}
+                onClick={() => runCommand('move_xy_rel', { dx: jogStepMm, dy: 0, allow_low_z: jogStepMm <= 10 })}
                 title={`Move X +${jogStepMm} mm`}
               >
                 X+ <ArrowRight size={12} />
@@ -2512,7 +2559,7 @@ export const RobotView: React.FC = () => {
                 type="button"
                 className="btn sm"
                 disabled={cmdBusy}
-                onClick={() => runCommand('move_xy_rel', { dx: 0, dy: jogStepMm })}
+                onClick={() => runCommand('move_xy_rel', { dx: 0, dy: jogStepMm, allow_low_z: jogStepMm <= 10 })}
                 title={`Move Y +${jogStepMm} mm`}
               >
                 <ArrowUp size={12} /> Y+
@@ -2521,7 +2568,7 @@ export const RobotView: React.FC = () => {
                 type="button"
                 className="btn sm"
                 disabled={cmdBusy}
-                onClick={() => runCommand('move_xy_rel', { dx: 0, dy: -jogStepMm })}
+                onClick={() => runCommand('move_xy_rel', { dx: 0, dy: -jogStepMm, allow_low_z: jogStepMm <= 10 })}
                 title={`Move Y -${jogStepMm} mm`}
               >
                 <ArrowDown size={12} /> Y-
@@ -2635,16 +2682,13 @@ export const RobotView: React.FC = () => {
                 <option value={50}>Step: 5 mm (50)</option>
                 <option value={100}>Step: 10 mm (100)</option>
               </select>
-              <input
+              <NumericInput
                 aria-label="Go to Z height"
-                type="number"
                 min={500}
                 max={2200}
                 step={10}
                 value={targetZInput}
-                onChange={(e) =>
-                  setTargetZInput(Math.max(500, Math.min(2200, Math.round(Number(e.target.value) || 880))))
-                }
+                onChange={(v) => setTargetZInput(v)}
                 className="mono"
                 title="Target Z height (880 = safe travel, 2180 = bottle bottom)"
                 style={{

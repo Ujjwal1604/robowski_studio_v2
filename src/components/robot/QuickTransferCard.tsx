@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   ArrowRight,
   CheckCircle2,
   Compass,
@@ -23,13 +24,18 @@ import {
 } from '../../engine/robotDeckLayout';
 import type { RunResult } from '../../types';
 import {
+  buildFlexibleTransferPairs,
+  buildPlacementAnchors,
   buildPlateFormatOptions,
-  buildTransferPairs,
   formatWellCode,
+  parseWellCode,
   resolvePlateFormat,
   rowLetter,
+  type ReplicateLayout,
+  type TransferMappingMode,
 } from '../../utils/plateFormats';
 import { PlateCalibrationPanel } from './PlateCalibrationPanel';
+import { NumericInput } from './NumericInput';
 
 const TRANSFER_SOLVENTS = [
   'ethanol',
@@ -124,11 +130,21 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
   const [ptSelectedWells, setPtSelectedWells] = useState<number[]>(
     Array.from({ length: 54 }, (_, i) => i)
   );
-  const [ptUseCustomOffset, setPtUseCustomOffset] = useState<boolean>(false);
+  const [ptMappingMode, setPtMappingMode] = useState<TransferMappingMode>('layout');
   const [ptDstStartWell, setPtDstStartWell] = useState<number>(0);
   const [ptFillOrder, setPtFillOrder] = useState<'row' | 'col'>('row');
-  const [ptRangeStart, setPtRangeStart] = useState<number>(0);
-  const [ptRangeEnd, setPtRangeEnd] = useState<number>(53);
+  const [ptReplicates, setPtReplicates] = useState<1 | 2 | 3 | 4>(1);
+  const [ptReplicateLayout, setPtReplicateLayout] = useState<ReplicateLayout>('row');
+  const [ptTrimSelectionOffset, setPtTrimSelectionOffset] = useState<boolean>(false);
+  const [ptShowDestPreview, setPtShowDestPreview] = useState<boolean>(false);
+  const [ptCustomPairs, setPtCustomPairs] = useState<Array<[number, number]>>([]);
+  const [ptCustomActiveSrc, setPtCustomActiveSrc] = useState<number>(0);
+  const [ptRangeFrom, setPtRangeFrom] = useState<string>('A1');
+  const [ptRangeTo, setPtRangeTo] = useState<string>('F9');
+  const [ptRangeError, setPtRangeError] = useState<string>('');
+  const [ptDragMode, setPtDragMode] = useState<'select' | 'deselect' | null>(null);
+  const [ptHoveredSrc, setPtHoveredSrc] = useState<number | null>(null);
+  const [ptHoveredDst, setPtHoveredDst] = useState<number | null>(null);
   const [ptVolumeUl, setPtVolumeUl] = useState<number>(50);
   const [ptSolvent, setPtSolvent] = useState<string>('ethanol');
   const [ptTipType, setPtTipType] = useState<'auto' | '50ul' | '300ul' | '1000ul'>('auto');
@@ -139,6 +155,14 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
   const [ptMixAfter, setPtMixAfter] = useState<boolean>(false);
   const [ptDropAtEnd, setPtDropAtEnd] = useState<boolean>(true);
   const [ptConfirmStart, setPtConfirmStart] = useState<boolean>(false);
+
+  // End well-grid brush drag cleanly on pointer release anywhere
+  useEffect(() => {
+    if (!ptDragMode) return;
+    const stopDrag = () => setPtDragMode(null);
+    window.addEventListener('mouseup', stopDrag);
+    return () => window.removeEventListener('mouseup', stopDrag);
+  }, [ptDragMode]);
 
   useEffect(() => {
     if (!ptConfirmStart) return;
@@ -214,7 +238,13 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
   const srcTotalWells = ptSrcFmt.rows * ptSrcFmt.cols;
   const dstTotalWells = ptDstFmt.rows * ptDstFmt.cols;
   const sameShape = ptSrcFmt.rows === ptDstFmt.rows && ptSrcFmt.cols === ptDstFmt.cols;
-  const showMixedMapping = !sameShape || ptUseCustomOffset;
+  const showDestGrid =
+    !sameShape ||
+    ptMappingMode !== 'layout' ||
+    ptDstStartWell !== 0 ||
+    ptReplicates > 1 ||
+    ptTrimSelectionOffset ||
+    ptShowDestPreview;
 
   // Keep selected wells and destination start well clamped when plate format changes
   useEffect(() => {
@@ -222,12 +252,16 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
       const clamped = prev.filter((w) => w >= 0 && w < srcTotalWells);
       return clamped.length > 0 ? clamped : Array.from({ length: srcTotalWells }, (_, i) => i);
     });
-    setPtRangeStart(0);
-    setPtRangeEnd(Math.max(0, srcTotalWells - 1));
-  }, [srcTotalWells, ptSrcFmt.id]);
+    setPtCustomActiveSrc((prev) => (prev >= 0 && prev < srcTotalWells ? prev : 0));
+    setPtCustomPairs((prev) => prev.filter(([sw]) => sw >= 0 && sw < srcTotalWells));
+    setPtRangeFrom('A1');
+    setPtRangeTo(formatWellCode(Math.max(0, srcTotalWells - 1), ptSrcFmt.cols));
+    setPtRangeError('');
+  }, [srcTotalWells, ptSrcFmt.id, ptSrcFmt.cols]);
 
   useEffect(() => {
     setPtDstStartWell((prev) => (prev >= 0 && prev < dstTotalWells ? prev : 0));
+    setPtCustomPairs((prev) => prev.filter(([, dw]) => dw >= 0 && dw < dstTotalWells));
   }, [dstTotalWells, ptDstFmt.id]);
 
   // Keep single-transfer preset IDs valid when slots or presets change
@@ -253,18 +287,28 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
     if (ptDstFmt.id !== ptDstPresetId) setPtDstPresetId(ptDstFmt.id);
   }, [ptDstFmt.id, ptDstPresetId]);
 
-  // Build exact [srcWell, dstWell] transfer pairs
-  const { pairs: ptPairs, overflowCount: ptOverflowCount } = useMemo(
+  // Build exact [srcWell, dstWell] transfer pairs using the active flexible mapping mode
+  const {
+    pairs: ptPairs,
+    overflowCount: ptOverflowCount,
+    overflowSrcWells: ptOverflowSrcWells,
+  } = useMemo(
     () =>
-      buildTransferPairs(
+      buildFlexibleTransferPairs(
         ptSelectedWells,
         ptSrcFmt.rows,
         ptSrcFmt.cols,
         ptDstFmt.rows,
         ptDstFmt.cols,
-        !ptUseCustomOffset,
-        ptDstStartWell,
-        ptFillOrder
+        {
+          mode: ptMappingMode,
+          startDstIdx: ptDstStartWell,
+          fillOrder: ptFillOrder,
+          replicates: ptReplicates,
+          replicateLayout: ptReplicateLayout,
+          trimSelectionOffset: ptTrimSelectionOffset,
+          customPairs: ptCustomPairs,
+        }
       ),
     [
       ptSelectedWells,
@@ -272,23 +316,77 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
       ptSrcFmt.cols,
       ptDstFmt.rows,
       ptDstFmt.cols,
-      ptUseCustomOffset,
+      ptMappingMode,
       ptDstStartWell,
       ptFillOrder,
+      ptReplicates,
+      ptReplicateLayout,
+      ptTrimSelectionOffset,
+      ptCustomPairs,
     ]
   );
 
-  const srcToDstMap = useMemo(() => {
-    const m = new Map<number, number>();
-    for (const [sw, dw] of ptPairs) m.set(sw, dw);
+  const overflowSrcSet = useMemo(() => new Set(ptOverflowSrcWells), [ptOverflowSrcWells]);
+
+  const srcToDstsMap = useMemo(() => {
+    const m = new Map<number, number[]>();
+    for (const [sw, dw] of ptPairs) {
+      const list = m.get(sw);
+      if (list) list.push(dw);
+      else m.set(sw, [dw]);
+    }
     return m;
   }, [ptPairs]);
 
-  const dstToSrcMap = useMemo(() => {
-    const m = new Map<number, number>();
-    for (const [sw, dw] of ptPairs) m.set(dw, sw);
+  const dstToSrcsMap = useMemo(() => {
+    const m = new Map<number, number[]>();
+    for (const [sw, dw] of ptPairs) {
+      const list = m.get(dw);
+      if (list) list.push(sw);
+      else m.set(dw, [sw]);
+    }
     return m;
   }, [ptPairs]);
+
+  // Quick 1-click destination placement anchors (e.g., Q1–Q4 for 24->96, Top-Left/Center/Bottom-Right for 54->96)
+  const placementAnchors = useMemo(() => {
+    if (ptMappingMode !== 'layout' && ptMappingMode !== 'transpose') return [];
+    let bRows = ptSrcFmt.rows;
+    let bCols = ptSrcFmt.cols;
+    if (ptTrimSelectionOffset && ptSelectedWells.length > 0) {
+      let minR = ptSrcFmt.rows;
+      let maxR = 0;
+      let minC = ptSrcFmt.cols;
+      let maxC = 0;
+      for (const sw of ptSelectedWells) {
+        const r = Math.floor(sw / ptSrcFmt.cols);
+        const c = sw % ptSrcFmt.cols;
+        if (r < minR) minR = r;
+        if (r > maxR) maxR = r;
+        if (c < minC) minC = c;
+        if (c > maxC) maxC = c;
+      }
+      bRows = Math.max(1, maxR - minR + 1);
+      bCols = Math.max(1, maxC - minC + 1);
+    }
+    const effRows = ptMappingMode === 'transpose' ? bCols : bRows;
+    const effCols = ptMappingMode === 'transpose' ? bRows : bCols;
+    const finalRows =
+      ptReplicates > 1 && ptReplicateLayout === 'col' ? effRows * ptReplicates : effRows;
+    const finalCols =
+      ptReplicates > 1 && ptReplicateLayout === 'row' ? effCols * ptReplicates : effCols;
+    return buildPlacementAnchors(finalRows, finalCols, ptDstFmt.rows, ptDstFmt.cols);
+  }, [
+    ptMappingMode,
+    ptSrcFmt.rows,
+    ptSrcFmt.cols,
+    ptDstFmt.rows,
+    ptDstFmt.cols,
+    ptTrimSelectionOffset,
+    ptSelectedWells,
+    ptReplicates,
+    ptReplicateLayout,
+  ]);
 
   const deckStocks = useMemo(() => {
     if (!run) return [];
@@ -408,10 +506,13 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
     [ptJob?.completedPairs, ptJob?.completedList]
   );
 
-  const toggleWell = (id: number) => {
-    setPtSelectedWells((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id].sort((a, b) => a - b)
-    );
+  const setWellSelection = (id: number, shouldSelect: boolean) => {
+    setPtSelectedWells((prev) => {
+      const has = prev.includes(id);
+      if (shouldSelect && !has) return [...prev, id].sort((a, b) => a - b);
+      if (!shouldSelect && has) return prev.filter((x) => x !== id);
+      return prev;
+    });
   };
 
   const toggleRow = (rowIdx: number) => {
@@ -427,34 +528,166 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
     });
   };
 
-  const applyRange = () => {
-    const maxIdx = Math.max(0, srcTotalWells - 1);
-    const lo = Math.max(0, Math.min(maxIdx, Math.min(ptRangeStart, ptRangeEnd)));
-    const hi = Math.max(0, Math.min(maxIdx, Math.max(ptRangeStart, ptRangeEnd)));
+  const toggleCol = (colIdx: number) => {
+    const colWells = Array.from({ length: ptSrcFmt.rows }, (_, r) => r * ptSrcFmt.cols + colIdx);
+    const allIn = colWells.every((w) => selectedSet.has(w));
+    setPtSelectedWells((prev) => {
+      const s = new Set(prev);
+      for (const w of colWells) {
+        if (allIn) s.delete(w);
+        else s.add(w);
+      }
+      return Array.from(s).sort((a, b) => a - b);
+    });
+  };
+
+  const selectHalfCols = (side: 'left' | 'right') => {
+    const mid = Math.ceil(ptSrcFmt.cols / 2);
     const arr: number[] = [];
-    for (let i = lo; i <= hi; i += 1) arr.push(i);
+    for (let r = 0; r < ptSrcFmt.rows; r += 1) {
+      for (let c = 0; c < ptSrcFmt.cols; c += 1) {
+        if ((side === 'left' && c < mid) || (side === 'right' && c >= mid)) {
+          arr.push(r * ptSrcFmt.cols + c);
+        }
+      }
+    }
     setPtSelectedWells(arr);
+  };
+
+  const invertSelection = () => {
+    const next: number[] = [];
+    for (let i = 0; i < srcTotalWells; i += 1) {
+      if (!selectedSet.has(i)) next.push(i);
+    }
+    setPtSelectedWells(next);
+  };
+
+  const applyWellBlockRange = () => {
+    const a = parseWellCode(ptRangeFrom, ptSrcFmt.rows, ptSrcFmt.cols);
+    const b = parseWellCode(ptRangeTo, ptSrcFmt.rows, ptSrcFmt.cols);
+    if (a === null || b === null) {
+      setPtRangeError(`Enter valid wells between A1 and ${formatWellCode(srcTotalWells - 1, ptSrcFmt.cols)}.`);
+      return;
+    }
+    setPtRangeError('');
+    const r1 = Math.floor(a / ptSrcFmt.cols);
+    const c1 = a % ptSrcFmt.cols;
+    const r2 = Math.floor(b / ptSrcFmt.cols);
+    const c2 = b % ptSrcFmt.cols;
+    const rLo = Math.min(r1, r2);
+    const rHi = Math.max(r1, r2);
+    const cLo = Math.min(c1, c2);
+    const cHi = Math.max(c1, c2);
+    const arr: number[] = [];
+    for (let r = rLo; r <= rHi; r += 1) {
+      for (let c = cLo; c <= cHi; c += 1) {
+        arr.push(r * ptSrcFmt.cols + c);
+      }
+    }
+    setPtSelectedWells(arr);
+  };
+
+  const pickBestFormatForSlot = (slot: 0 | 1 | 2) => {
+    const opts = buildPlateFormatOptions(slot, presets);
+    const custom = opts.find((o) => !o.isBuiltIn);
+    return custom || opts[0];
+  };
+
+  const handleSwapPlateEndpoints = () => {
+    if (ptActive) return;
+    const nextSrcPlate = ptDstPlate;
+    const nextDstPlate = ptSrcPlate;
+    const nextSrcPreset = ptDstFmt.id;
+    const nextDstPreset = ptSrcFmt.id;
+    const nextSrcZ = ptDstZ;
+    const nextDstZ = ptSrcZ;
+    setPtSrcPlate(nextSrcPlate);
+    setPtDstPlate(nextDstPlate);
+    setPtSrcPresetId(nextSrcPreset);
+    setPtDstPresetId(nextDstPreset);
+    setPtSrcZ(nextSrcZ);
+    setPtDstZ(nextDstZ);
+  };
+
+  const liveZ = hw?.currentZ ?? null;
+  const linkedHoverSrcSet = useMemo(() => {
+    const s = new Set<number>();
+    if (ptHoveredSrc !== null) {
+      s.add(ptHoveredSrc);
+    } else if (ptHoveredDst !== null) {
+      for (const sw of dstToSrcsMap.get(ptHoveredDst) || []) s.add(sw);
+    }
+    return s;
+  }, [ptHoveredSrc, ptHoveredDst, dstToSrcsMap]);
+
+  const linkedHoverDstSet = useMemo(() => {
+    const s = new Set<number>();
+    if (ptHoveredDst !== null) {
+      s.add(ptHoveredDst);
+    } else if (ptHoveredSrc !== null) {
+      for (const dw of srcToDstsMap.get(ptHoveredSrc) || []) s.add(dw);
+    }
+    return s;
+  }, [ptHoveredSrc, ptHoveredDst, srcToDstsMap]);
+
+  const switchMappingMode = (nextMode: TransferMappingMode) => {
+    if (nextMode === 'custom' && ptMappingMode !== 'custom' && ptCustomPairs.length === 0 && ptPairs.length > 0) {
+      setPtCustomPairs(ptPairs.map(([sw, dw]) => [sw, dw]));
+      setPtCustomActiveSrc(ptPairs[0][0]);
+    }
+    setPtMappingMode(nextMode);
+  };
+
+  const toggleCustomPair = (srcWell: number, dstWell: number) => {
+    setPtCustomPairs((prev) => {
+      const idx = prev.findIndex(([sw, dw]) => sw === srcWell && dw === dstWell);
+      if (idx >= 0) {
+        return prev.filter((_, i) => i !== idx);
+      }
+      return [...prev, [srcWell, dstWell]];
+    });
   };
 
   const selectRemainingFromLastJob = () => {
     if (!ptJob) return;
-    const doneSrc = new Set(
-      ptJob.completedPairs ? ptJob.completedPairs.map((p) => p[0]) : ptJob.completedList || []
-    );
-    const allSrc = ptJob.pairs ? ptJob.pairs.map((p) => p[0]) : ptJob.wells || [];
-    const remaining = allSrc.filter((w) => !doneSrc.has(w));
-    if (remaining.length > 0) {
-      setPtSrcPlate(ptJob.srcPlate as 0 | 1 | 2);
-      setPtDstPlate(ptJob.dstPlate as 0 | 1 | 2);
-      if (ptJob.srcPresetId) setPtSrcPresetId(ptJob.srcPresetId);
-      if (ptJob.dstPresetId) setPtDstPresetId(ptJob.dstPresetId);
-      setPtSelectedWells(remaining);
-      setPtVolumeUl(ptJob.volumeUl);
-      setPtSolvent(ptJob.solvent);
-      if (ptJob.pairs && ptJob.completedPairs && ptJob.completedPairs.length < ptJob.pairs.length) {
-        const nextPair = ptJob.pairs.find(([sw]) => !doneSrc.has(sw));
-        if (nextPair) setPtDstStartWell(nextPair[1]);
+    setPtSrcPlate(ptJob.srcPlate as 0 | 1 | 2);
+    setPtDstPlate(ptJob.dstPlate as 0 | 1 | 2);
+    if (ptJob.srcPresetId) setPtSrcPresetId(ptJob.srcPresetId);
+    if (ptJob.dstPresetId) setPtDstPresetId(ptJob.dstPresetId);
+    setPtVolumeUl(ptJob.volumeUl);
+    setPtSolvent(ptJob.solvent);
+
+    if (ptJob.pairs && ptJob.pairs.length > 0) {
+      const donePairKeys = new Set(
+        (ptJob.completedPairs || []).map(([sw, dw]) => `${sw}:${dw}`)
+      );
+      const remainingPairs = ptJob.pairs.filter(
+        ([sw, dw]) => !donePairKeys.has(`${sw}:${dw}`)
+      );
+      if (remainingPairs.length > 0) {
+        // If all remaining pairs are 1-to-1 same position, stay in layout mode; otherwise load exact remaining pairs into Custom Map
+        const isPureSamePos =
+          remainingPairs.every(([sw, dw]) => sw === dw) &&
+          ptJob.srcRows === ptJob.dstRows &&
+          ptJob.srcCols === ptJob.dstCols;
+        if (isPureSamePos) {
+          setPtMappingMode('layout');
+          setPtDstStartWell(0);
+          setPtReplicates(1);
+          setPtSelectedWells(remainingPairs.map(([sw]) => sw));
+        } else {
+          setPtCustomPairs(remainingPairs.map(([sw, dw]) => [sw, dw]));
+          setPtCustomActiveSrc(remainingPairs[0][0]);
+          setPtMappingMode('custom');
+        }
       }
+      return;
+    }
+
+    const doneSrc = new Set(ptJob.completedList || []);
+    const remaining = (ptJob.wells || []).filter((w) => !doneSrc.has(w));
+    if (remaining.length > 0) {
+      setPtSelectedWells(remaining);
     }
   };
 
@@ -714,16 +947,11 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                     </option>
                   ))}
                 </select>
-                <input
-                  type="number"
+                <NumericInput
                   min={0}
                   max={singleSrcMaxSlot}
                   value={srcSlot}
-                  onChange={(e) =>
-                    setSrcSlot(
-                      Math.max(0, Math.min(singleSrcMaxSlot, Math.round(Number(e.target.value) || 0)))
-                    )
-                  }
+                  onChange={(v) => setSrcSlot(v)}
                   className="mono"
                   aria-label="Source slot"
                   style={{
@@ -786,16 +1014,13 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                 <label htmlFor="qt-src-z">
                   Liquid Z ({formatSingleSlot(srcPlate, srcSlot, singleSrcFmt)}):
                 </label>
-                <input
+                <NumericInput
                   id="qt-src-z"
-                  type="number"
                   min={880}
                   max={2190}
                   step={10}
                   value={srcZ}
-                  onChange={(e) =>
-                    setSrcZ(Math.max(880, Math.min(2190, Math.round(Number(e.target.value) || 1900))))
-                  }
+                  onChange={(v) => setSrcZ(v)}
                   className="mono"
                   style={{
                     width: '84px',
@@ -866,16 +1091,11 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                     </option>
                   ))}
                 </select>
-                <input
-                  type="number"
+                <NumericInput
                   min={0}
                   max={singleDstMaxSlot}
                   value={dstSlot}
-                  onChange={(e) =>
-                    setDstSlot(
-                      Math.max(0, Math.min(singleDstMaxSlot, Math.round(Number(e.target.value) || 0)))
-                    )
-                  }
+                  onChange={(v) => setDstSlot(v)}
                   className="mono"
                   aria-label="Destination slot"
                   style={{
@@ -938,16 +1158,13 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                 <label htmlFor="qt-dst-z">
                   Dispense Z ({formatSingleSlot(dstPlate, dstSlot, singleDstFmt)}):
                 </label>
-                <input
+                <NumericInput
                   id="qt-dst-z"
-                  type="number"
                   min={880}
                   max={2190}
                   step={10}
                   value={dstZ}
-                  onChange={(e) =>
-                    setDstZ(Math.max(880, Math.min(2190, Math.round(Number(e.target.value) || 2100))))
-                  }
+                  onChange={(v) => setDstZ(v)}
                   className="mono"
                   style={{
                     width: '84px',
@@ -980,15 +1197,13 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                   <label style={{ fontSize: '11px', color: 'var(--mut)', display: 'block', marginBottom: '2px' }}>
                     Volume (µL)
                   </label>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={1}
                     max={1000}
                     step={10}
+                    integer={false}
                     value={volumeUl}
-                    onChange={(e) =>
-                      setVolumeUl(Math.max(1, Math.min(1000, Number(e.target.value) || 1)))
-                    }
+                    onChange={(v) => setVolumeUl(v)}
                     className="mono"
                     style={{
                       width: '100%',
@@ -1244,11 +1459,11 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
             </div>
           )}
 
-          {/* Source & Destination Plates + Formats + Volume/Solvent/Tip */}
+          {/* Source & Destination Plates + Swap + Volume/Solvent/Tip */}
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 245px), 1fr))',
               gap: '10px',
               marginBottom: '10px',
             }}
@@ -1262,17 +1477,36 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                 border: '1px solid var(--line)',
               }}
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-                <span style={{ fontSize: '12px', fontWeight: 700 }}>1. Source Plate &amp; Format</span>
-                <button
-                  type="button"
-                  className="btn sm"
-                  disabled={ptActive}
-                  onClick={() => openCalibrateForSlot(ptSrcPlate)}
-                  style={{ fontSize: '10.5px', padding: '2px 7px' }}
-                >
-                  + Calibrate
-                </button>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '7px', gap: '6px' }}>
+                <span style={{ fontSize: '12px', fontWeight: 700 }}>1. Source Plate</span>
+                <div style={{ display: 'flex', gap: '4px' }}>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={ptActive}
+                    onClick={handleSwapPlateEndpoints}
+                    title="Swap Source and Destination plates, formats, and Z depths"
+                    style={{
+                      fontSize: '10.5px',
+                      padding: '2px 7px',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '3px',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    <ArrowLeftRight size={11} /> Swap
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={ptActive}
+                    onClick={() => openCalibrateForSlot(ptSrcPlate)}
+                    style={{ fontSize: '10.5px', padding: '2px 7px', whiteSpace: 'nowrap' }}
+                  >
+                    + Calibrate
+                  </button>
+                </div>
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                 <select
@@ -1281,10 +1515,15 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                   onChange={(e) => {
                     const p = Number(e.target.value) as 0 | 1 | 2;
                     setPtSrcPlate(p);
-                    setPtSrcPresetId('default_54');
+                    const bestSrc = pickBestFormatForSlot(p);
+                    setPtSrcPresetId(bestSrc.id);
+                    setPtSrcZ(bestSrc.defaultZ);
                     if (p === ptDstPlate) {
-                      setPtDstPlate(((p + 1) % 3) as 0 | 1 | 2);
-                      setPtDstPresetId('default_54');
+                      const nextDst = ((p + 1) % 3) as 0 | 1 | 2;
+                      setPtDstPlate(nextDst);
+                      const bestDst = pickBestFormatForSlot(nextDst);
+                      setPtDstPresetId(bestDst.id);
+                      setPtDstZ(bestDst.defaultZ);
                     }
                   }}
                   style={{
@@ -1328,30 +1567,43 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                     </option>
                   ))}
                 </select>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-                  <span style={{ fontSize: '11.5px', color: 'var(--mut)' }}>Source liquid Z:</span>
-                  <input
-                    type="number"
-                    min={880}
-                    max={2190}
-                    step={10}
-                    disabled={ptActive}
-                    value={ptSrcZ}
-                    onChange={(e) =>
-                      setPtSrcZ(Math.max(880, Math.min(2190, Math.round(Number(e.target.value) || 2100))))
-                    }
-                    className="mono"
-                    style={{
-                      width: '84px',
-                      height: '28px',
-                      padding: '0 8px',
-                      borderRadius: '6px',
-                      border: '1px solid var(--line)',
-                      background: 'var(--bg)',
-                      color: 'var(--fg)',
-                      fontSize: '12px',
-                    }}
-                  />
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: '11.5px', color: 'var(--mut)' }}>
+                    Aspirate Z <span className="mono" style={{ opacity: 0.85 }}>({(ptSrcZ / 10).toFixed(1)} mm)</span>
+                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                    {liveZ !== null && (
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={ptActive}
+                        onClick={() => setPtSrcZ(Math.max(880, Math.min(2190, Math.round(liveZ))))}
+                        title="Copy robot's current Z height into Source Aspirate Z"
+                        style={{ fontSize: '10px', padding: '2px 6px', whiteSpace: 'nowrap' }}
+                      >
+                        Live {liveZ}
+                      </button>
+                    )}
+                    <NumericInput
+                      min={880}
+                      max={2190}
+                      step={10}
+                      disabled={ptActive}
+                      value={ptSrcZ}
+                      onChange={(v) => setPtSrcZ(v)}
+                      className="mono"
+                      style={{
+                        width: '74px',
+                        height: '28px',
+                        padding: '0 6px',
+                        borderRadius: '6px',
+                        border: '1px solid var(--line)',
+                        background: 'var(--bg)',
+                        color: 'var(--fg)',
+                        fontSize: '12px',
+                      }}
+                    />
+                  </div>
                 </div>
               </div>
             </div>
@@ -1365,14 +1617,14 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                 border: '1px solid var(--line)',
               }}
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-                <span style={{ fontSize: '12px', fontWeight: 700 }}>2. Destination Plate &amp; Format</span>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '7px', gap: '6px' }}>
+                <span style={{ fontSize: '12px', fontWeight: 700 }}>2. Destination Plate</span>
                 <button
                   type="button"
                   className="btn sm"
                   disabled={ptActive}
                   onClick={() => openCalibrateForSlot(ptDstPlate)}
-                  style={{ fontSize: '10.5px', padding: '2px 7px' }}
+                  style={{ fontSize: '10.5px', padding: '2px 7px', whiteSpace: 'nowrap' }}
                 >
                   + Calibrate
                 </button>
@@ -1384,10 +1636,15 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                   onChange={(e) => {
                     const p = Number(e.target.value) as 0 | 1 | 2;
                     setPtDstPlate(p);
-                    setPtDstPresetId('default_54');
+                    const bestDst = pickBestFormatForSlot(p);
+                    setPtDstPresetId(bestDst.id);
+                    setPtDstZ(bestDst.defaultZ);
                     if (p === ptSrcPlate) {
-                      setPtSrcPlate(((p + 2) % 3) as 0 | 1 | 2);
-                      setPtSrcPresetId('default_54');
+                      const nextSrc = ((p + 2) % 3) as 0 | 1 | 2;
+                      setPtSrcPlate(nextSrc);
+                      const bestSrc = pickBestFormatForSlot(nextSrc);
+                      setPtSrcPresetId(bestSrc.id);
+                      setPtSrcZ(bestSrc.defaultZ);
                     }
                   }}
                   style={{
@@ -1431,30 +1688,43 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                     </option>
                   ))}
                 </select>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-                  <span style={{ fontSize: '11.5px', color: 'var(--mut)' }}>Dest dispense Z:</span>
-                  <input
-                    type="number"
-                    min={880}
-                    max={2190}
-                    step={10}
-                    disabled={ptActive}
-                    value={ptDstZ}
-                    onChange={(e) =>
-                      setPtDstZ(Math.max(880, Math.min(2190, Math.round(Number(e.target.value) || 2100))))
-                    }
-                    className="mono"
-                    style={{
-                      width: '84px',
-                      height: '28px',
-                      padding: '0 8px',
-                      borderRadius: '6px',
-                      border: '1px solid var(--line)',
-                      background: 'var(--bg)',
-                      color: 'var(--fg)',
-                      fontSize: '12px',
-                    }}
-                  />
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: '11.5px', color: 'var(--mut)' }}>
+                    Dispense Z <span className="mono" style={{ opacity: 0.85 }}>({(ptDstZ / 10).toFixed(1)} mm)</span>
+                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                    {liveZ !== null && (
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={ptActive}
+                        onClick={() => setPtDstZ(Math.max(880, Math.min(2190, Math.round(liveZ))))}
+                        title="Copy robot's current Z height into Destination Dispense Z"
+                        style={{ fontSize: '10px', padding: '2px 6px', whiteSpace: 'nowrap' }}
+                      >
+                        Live {liveZ}
+                      </button>
+                    )}
+                    <NumericInput
+                      min={880}
+                      max={2190}
+                      step={10}
+                      disabled={ptActive}
+                      value={ptDstZ}
+                      onChange={(v) => setPtDstZ(v)}
+                      className="mono"
+                      style={{
+                        width: '74px',
+                        height: '28px',
+                        padding: '0 6px',
+                        borderRadius: '6px',
+                        border: '1px solid var(--line)',
+                        background: 'var(--bg)',
+                        color: 'var(--fg)',
+                        fontSize: '12px',
+                      }}
+                    />
+                  </div>
                 </div>
               </div>
             </div>
@@ -1468,24 +1738,25 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                 border: '1px solid var(--line)',
               }}
             >
-              <div style={{ fontSize: '12px', fontWeight: 700, marginBottom: '8px' }}>
-                3. Per-Well Volume, Solvent &amp; Tip
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '7px' }}>
+                <span style={{ fontSize: '12px', fontWeight: 700 }}>3. Volume, Solvent &amp; Tip</span>
+                <span className="mono" style={{ fontSize: '11px', color: 'var(--mut)' }}>
+                  Total {((ptPairs.length * ptVolumeUl) / 1000).toFixed(2)} mL
+                </span>
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
                 <div>
                   <label style={{ fontSize: '11px', color: 'var(--mut)', display: 'block', marginBottom: '2px' }}>
                     Volume / well (µL)
                   </label>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={1}
                     max={1000}
                     step={5}
+                    integer={false}
                     disabled={ptActive}
                     value={ptVolumeUl}
-                    onChange={(e) =>
-                      setPtVolumeUl(Math.max(1, Math.min(1000, Number(e.target.value) || 1)))
-                    }
+                    onChange={(v) => setPtVolumeUl(v)}
                     className="mono"
                     style={{
                       width: '100%',
@@ -1563,90 +1834,288 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
             </div>
           </div>
 
-          {/* Mapping Controls (Always visible for mixed-format, optional toggle for same-format) */}
+          {/* Flexible Mapping Mode Bar */}
           <div
             style={{
-              padding: '8px 12px',
+              padding: '10px 12px',
               borderRadius: '8px',
               background: 'var(--panel)',
               border: '1px solid var(--line)',
               marginBottom: '10px',
               display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '10px',
-              flexWrap: 'wrap',
+              flexDirection: 'column',
+              gap: '8px',
               fontSize: '12px',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <span style={{ fontWeight: 700 }}>
-                {sameShape ? 'Well Mapping:' : 'Mixed-Format Mapping:'}
-              </span>
-              {sameShape ? (
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
+            {/* Row 1: 4 Mapping Mode Buttons + Preview Toggle */}
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '8px',
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                <span style={{ fontWeight: 700, marginRight: '2px' }}>Layout Mapping:</span>
+                {(
+                  [
+                    {
+                      id: 'layout',
+                      label: 'Keep Grid Layout',
+                      tip: 'Preserve exact 2D row/col positions (e.g. 54-vial A1–F9 into 96-well A1–F9, leaving G–H & cols 10–12 empty)',
+                    },
+                    {
+                      id: 'transpose',
+                      label: 'Transpose (R↔C)',
+                      tip: 'Rotate 90° by swapping rows & columns (e.g. 48-well 6×8 into 96-well columns 1–6)',
+                    },
+                    {
+                      id: 'serial',
+                      label: 'Pack Serial',
+                      tip: 'Pack selected wells continuously without gaps across rows or down columns',
+                    },
+                    {
+                      id: 'custom',
+                      label: 'Custom Map',
+                      tip: 'Click any source well, then click destination well(s) to assign exact custom pairs',
+                    },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
                     disabled={ptActive}
-                    checked={ptUseCustomOffset}
-                    onChange={(e) => setPtUseCustomOffset(e.target.checked)}
-                  />
-                  <span>Shift destination starting well</span>
-                </label>
-              ) : (
-                <span style={{ fontSize: '11.5px', color: 'var(--acc)', fontWeight: 600 }}>
-                  {ptSrcFmt.rows}×{ptSrcFmt.cols} → {ptDstFmt.rows}×{ptDstFmt.cols}
+                    className={`btn sm${ptMappingMode === m.id ? ' pri' : ''}`}
+                    onClick={() => switchMappingMode(m.id)}
+                    title={m.tip}
+                    style={{ fontSize: '11px', padding: '3px 9px', whiteSpace: 'nowrap' }}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <span className="mono" style={{ fontSize: '11px', color: 'var(--mut)' }}>
+                  {ptSrcFmt.rows}×{ptSrcFmt.cols} → {ptDstFmt.rows}×{ptDstFmt.cols} ·{' '}
+                  <strong style={{ color: 'var(--fg)' }}>{ptPairs.length}</strong> transfer
+                  {ptPairs.length === 1 ? '' : 's'}
                 </span>
-              )}
+                {sameShape && ptMappingMode === 'layout' && ptDstStartWell === 0 && ptReplicates === 1 && !ptTrimSelectionOffset && (
+                  <label
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '4px',
+                      fontSize: '11px',
+                      color: 'var(--fg2)',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={ptShowDestPreview}
+                      onChange={(e) => setPtShowDestPreview(e.target.checked)}
+                    />
+                    <span>Show dest plate</span>
+                  </label>
+                )}
+              </div>
             </div>
 
-            {showMixedMapping && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '11.5px' }}>
-                  <span>Start at dest well:</span>
-                  <select
-                    value={ptDstStartWell}
-                    disabled={ptActive}
-                    onChange={(e) => setPtDstStartWell(Number(e.target.value))}
-                    className="mono"
-                    style={{
-                      height: '26px',
-                      padding: '0 6px',
-                      borderRadius: '5px',
-                      border: '1px solid var(--line)',
-                      background: 'var(--bg)',
-                      color: 'var(--fg)',
-                      fontSize: '11.5px',
-                    }}
-                  >
-                    {Array.from({ length: dstTotalWells }, (_, idx) => (
-                      <option key={idx} value={idx}>
-                        {formatWellCode(idx, ptDstFmt.cols)} (#{idx})
-                      </option>
-                    ))}
-                  </select>
-                </label>
+            {/* Row 2: Contextual options for the active mapping mode */}
+            {ptMappingMode !== 'custom' ? (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '10px',
+                  flexWrap: 'wrap',
+                  paddingTop: '6px',
+                  borderTop: '1px solid var(--line2)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  {/* Start well picker */}
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '11.5px' }}>
+                    <span style={{ color: 'var(--mut)' }}>
+                      {ptMappingMode === 'serial' ? 'Start well:' : 'Anchor at:'}
+                    </span>
+                    <select
+                      value={ptDstStartWell}
+                      disabled={ptActive}
+                      onChange={(e) => setPtDstStartWell(Number(e.target.value))}
+                      className="mono"
+                      style={{
+                        height: '26px',
+                        padding: '0 6px',
+                        borderRadius: '5px',
+                        border: '1px solid var(--line)',
+                        background: 'var(--bg)',
+                        color: 'var(--fg)',
+                        fontSize: '11.5px',
+                      }}
+                    >
+                      {Array.from({ length: dstTotalWells }, (_, idx) => (
+                        <option key={idx} value={idx}>
+                          {formatWellCode(idx, ptDstFmt.cols)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
 
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '11.5px' }}>
-                  <span>Fill order:</span>
-                  <select
-                    value={ptFillOrder}
-                    disabled={ptActive}
-                    onChange={(e) => setPtFillOrder(e.target.value as 'row' | 'col')}
-                    style={{
-                      height: '26px',
-                      padding: '0 6px',
-                      borderRadius: '5px',
-                      border: '1px solid var(--line)',
-                      background: 'var(--bg)',
-                      color: 'var(--fg)',
-                      fontSize: '11.5px',
-                    }}
+                  {/* Quick 1-click placement anchors (Q1-Q4, Top-Left/Center/Bottom-Right, Left/Right) */}
+                  {placementAnchors.length > 0 && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
+                      {placementAnchors.map((a) => (
+                        <button
+                          key={a.dstIdx}
+                          type="button"
+                          disabled={ptActive}
+                          className={`btn sm${ptDstStartWell === a.dstIdx ? ' pri' : ''}`}
+                          onClick={() => setPtDstStartWell(a.dstIdx)}
+                          style={{ fontSize: '10.5px', padding: '2px 7px', whiteSpace: 'nowrap' }}
+                        >
+                          {a.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Serial fill order */}
+                  {ptMappingMode === 'serial' && (
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '11.5px' }}>
+                      <span style={{ color: 'var(--mut)' }}>Order:</span>
+                      <select
+                        value={ptFillOrder}
+                        disabled={ptActive}
+                        onChange={(e) => setPtFillOrder(e.target.value as 'row' | 'col')}
+                        style={{
+                          height: '26px',
+                          padding: '0 6px',
+                          borderRadius: '5px',
+                          border: '1px solid var(--line)',
+                          background: 'var(--bg)',
+                          color: 'var(--fg)',
+                          fontSize: '11.5px',
+                        }}
+                      >
+                        <option value="row">Across rows (A1 → A2…)</option>
+                        <option value="col">Down columns (A1 → B1…)</option>
+                      </select>
+                    </label>
+                  )}
+
+                  {/* Trim leading offset toggle for layout/transpose */}
+                  {(ptMappingMode === 'layout' || ptMappingMode === 'transpose') && (
+                    <label
+                      title="If checked, shifts your selected sub-block's top-left well onto the anchor instead of keeping empty leading rows/cols"
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '4px',
+                        fontSize: '11.5px',
+                        color: 'var(--fg2)',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={ptActive}
+                        checked={ptTrimSelectionOffset}
+                        onChange={(e) => setPtTrimSelectionOffset(e.target.checked)}
+                      />
+                      <span>Align selection to anchor</span>
+                    </label>
+                  )}
+                </div>
+
+                {/* Replicates control */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: '11.5px', color: 'var(--mut)' }}>Replicates:</span>
+                  {([1, 2, 3, 4] as const).map((rep) => (
+                    <button
+                      key={rep}
+                      type="button"
+                      disabled={ptActive}
+                      className={`btn sm${ptReplicates === rep ? ' pri' : ''}`}
+                      onClick={() => setPtReplicates(rep)}
+                      style={{ fontSize: '10.5px', padding: '2px 7px', minWidth: '28px' }}
+                    >
+                      {rep}×
+                    </button>
+                  ))}
+                  {ptReplicates > 1 && ptMappingMode !== 'serial' && (
+                    <select
+                      value={ptReplicateLayout}
+                      disabled={ptActive}
+                      onChange={(e) => setPtReplicateLayout(e.target.value as ReplicateLayout)}
+                      aria-label="Replicate arrangement"
+                      style={{
+                        height: '25px',
+                        padding: '0 6px',
+                        borderRadius: '5px',
+                        border: '1px solid var(--line)',
+                        background: 'var(--bg)',
+                        color: 'var(--fg)',
+                        fontSize: '11px',
+                      }}
+                    >
+                      <option value="row">Adjacent across row</option>
+                      <option value="col">Adjacent down col</option>
+                      <option value="stamp">Stamp block copies</option>
+                    </select>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '8px',
+                  flexWrap: 'wrap',
+                  paddingTop: '6px',
+                  borderTop: '1px solid var(--line2)',
+                  fontSize: '11.5px',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <span>
+                    Active source:{' '}
+                    <strong className="mono" style={{ color: 'var(--acc)' }}>
+                      plate{ptSrcPlate} {formatWellCode(ptCustomActiveSrc, ptSrcFmt.cols)}
+                    </strong>
+                  </span>
+                  <span style={{ color: 'var(--mut)' }}>
+                    — click a source well on the left, then click destination well(s) on the right to add or remove pairs.
+                  </span>
+                </div>
+                <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={ptActive || ptCustomPairs.length === 0}
+                    onClick={() => setPtCustomPairs((prev) => prev.slice(0, -1))}
+                    style={{ fontSize: '11px', padding: '2px 8px', whiteSpace: 'nowrap' }}
                   >
-                    <option value="row">Across rows (A1 → A2…)</option>
-                    <option value="col">Down columns (A1 → B1…)</option>
-                  </select>
-                </label>
+                    Undo Last
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={ptActive || ptCustomPairs.length === 0}
+                    onClick={() => setPtCustomPairs([])}
+                    style={{ fontSize: '11px', padding: '2px 8px', whiteSpace: 'nowrap' }}
+                  >
+                    Clear All Pairs
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -1662,23 +2131,58 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                 fontSize: '11.5px',
                 display: 'flex',
                 alignItems: 'center',
-                gap: '7px',
+                justifyContent: 'space-between',
+                gap: '8px',
+                flexWrap: 'wrap',
               }}
             >
-              <AlertTriangle size={14} style={{ color: 'var(--warn)', flexShrink: 0 }} />
-              <span>
-                <strong>{ptOverflowCount} selected source well(s)</strong> do not fit on the destination plate starting at{' '}
-                <strong className="mono">{formatWellCode(ptDstStartWell, ptDstFmt.cols)}</strong>. Only the first{' '}
-                <strong>{ptPairs.length}</strong> wells will be transferred—move the start well earlier or select fewer source wells.
-              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
+                <AlertTriangle size={14} style={{ color: 'var(--warn)', flexShrink: 0 }} />
+                <span>
+                  <strong>{ptOverflowCount} transfer(s)</strong> fall outside the{' '}
+                  {ptDstFmt.rows}×{ptDstFmt.cols} destination plate from anchor{' '}
+                  <strong className="mono">{formatWellCode(ptDstStartWell, ptDstFmt.cols)}</strong> (only{' '}
+                  <strong>{ptPairs.length}</strong> in-bounds will run).
+                </span>
+              </div>
+              <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
+                {(ptMappingMode === 'layout' || ptMappingMode === 'transpose') && !ptTrimSelectionOffset && (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={ptActive}
+                    onClick={() => {
+                      setPtTrimSelectionOffset(true);
+                      setPtDstStartWell(0);
+                    }}
+                    style={{ fontSize: '11px', padding: '2px 8px', whiteSpace: 'nowrap' }}
+                  >
+                    Align Selection to A1
+                  </button>
+                )}
+                {ptMappingMode !== 'serial' && (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={ptActive}
+                    onClick={() => {
+                      setPtMappingMode('serial');
+                      setPtDstStartWell(0);
+                    }}
+                    style={{ fontSize: '11px', padding: '2px 8px', whiteSpace: 'nowrap' }}
+                  >
+                    Switch to Pack Serial
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
-          {/* Interactive Well Grid(s): single grid when 1-to-1, side-by-side grids when mixed/shifted */}
+          {/* Interactive Well Grid(s): single grid when exact 1-to-1, side-by-side when mixed/shifted/custom */}
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: showMixedMapping
+              gridTemplateColumns: showDestGrid
                 ? 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))'
                 : '1fr',
               gap: '10px',
@@ -1692,7 +2196,9 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                 borderRadius: '8px',
                 background: 'var(--panel)',
                 border: '1px solid var(--line)',
+                userSelect: 'none',
               }}
+              onMouseLeave={() => setPtHoveredSrc(null)}
             >
               <div
                 style={{
@@ -1704,89 +2210,142 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                   marginBottom: '8px',
                 }}
               >
-                <div style={{ fontSize: '12px', fontWeight: 700 }}>
-                  {showMixedMapping
-                    ? `Source: plate${ptSrcPlate} (${ptSrcFmt.rows}×${ptSrcFmt.cols}) — ${ptSelectedWells.length}/${srcTotalWells} selected`
-                    : `4. Wells to Transfer (${ptSelectedWells.length} / ${srcTotalWells} selected) — tap wells or rows`}
+                <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: '12px', fontWeight: 700 }}>
+                    {showDestGrid
+                      ? `Source: plate${ptSrcPlate} (${ptSrcFmt.rows}×${ptSrcFmt.cols})`
+                      : `4. Source Wells (${ptSelectedWells.length}/${srcTotalWells})`}
+                  </span>
+                  <span style={{ fontSize: '11px', color: 'var(--mut)' }}>
+                    {ptMappingMode === 'custom'
+                      ? 'Click a well to make it active source'
+                      : showDestGrid
+                      ? `${ptSelectedWells.length}/${srcTotalWells} · drag to paint, click row/col`
+                      : 'Drag to paint, or click any row / column header'}
+                  </span>
                 </div>
-                <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap', alignItems: 'center' }}>
-                  <button
-                    type="button"
-                    className="btn sm"
-                    disabled={ptActive}
-                    onClick={() =>
-                      setPtSelectedWells(Array.from({ length: srcTotalWells }, (_, i) => i))
-                    }
-                  >
-                    All {srcTotalWells}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn sm"
-                    disabled={ptActive}
-                    onClick={() =>
-                      setPtSelectedWells(
-                        Array.from({ length: Math.ceil(srcTotalWells / 2) }, (_, i) => i)
-                      )
-                    }
-                  >
-                    First {Math.ceil(srcTotalWells / 2)}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn sm"
-                    disabled={ptActive}
-                    onClick={() => setPtSelectedWells([])}
-                  >
-                    Clear
-                  </button>
-                  <span style={{ fontSize: '11px', color: 'var(--mut)', marginLeft: '2px' }}>Range #:</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={srcTotalWells - 1}
-                    disabled={ptActive}
-                    value={ptRangeStart}
-                    onChange={(e) => setPtRangeStart(Number(e.target.value) || 0)}
-                    className="mono"
-                    aria-label="Range start well index"
-                    style={{
-                      width: '48px',
-                      height: '26px',
-                      padding: '0 4px',
-                      borderRadius: '5px',
-                      border: '1px solid var(--line)',
-                      background: 'var(--bg)',
-                      color: 'var(--fg)',
-                      fontSize: '11px',
-                    }}
-                  />
-                  <span style={{ fontSize: '11px', color: 'var(--mut)' }}>–</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={srcTotalWells - 1}
-                    disabled={ptActive}
-                    value={ptRangeEnd}
-                    onChange={(e) => setPtRangeEnd(Number(e.target.value) || 0)}
-                    className="mono"
-                    aria-label="Range end well index"
-                    style={{
-                      width: '48px',
-                      height: '26px',
-                      padding: '0 4px',
-                      borderRadius: '5px',
-                      border: '1px solid var(--line)',
-                      background: 'var(--bg)',
-                      color: 'var(--fg)',
-                      fontSize: '11px',
-                    }}
-                  />
-                  <button type="button" className="btn sm" disabled={ptActive} onClick={applyRange}>
-                    Apply
-                  </button>
-                </div>
+
+                {ptMappingMode !== 'custom' && (
+                  <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', alignItems: 'center' }}>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={ptActive}
+                      onClick={() =>
+                        setPtSelectedWells(Array.from({ length: srcTotalWells }, (_, i) => i))
+                      }
+                      style={{ fontSize: '11px', padding: '2px 7px', whiteSpace: 'nowrap' }}
+                    >
+                      All
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={ptActive}
+                      onClick={() => selectHalfCols('left')}
+                      style={{ fontSize: '11px', padding: '2px 7px', whiteSpace: 'nowrap' }}
+                    >
+                      Left ½
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={ptActive}
+                      onClick={() => selectHalfCols('right')}
+                      style={{ fontSize: '11px', padding: '2px 7px', whiteSpace: 'nowrap' }}
+                    >
+                      Right ½
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={ptActive}
+                      onClick={invertSelection}
+                      style={{ fontSize: '11px', padding: '2px 7px', whiteSpace: 'nowrap' }}
+                    >
+                      Invert
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={ptActive}
+                      onClick={() => setPtSelectedWells([])}
+                      style={{ fontSize: '11px', padding: '2px 7px', whiteSpace: 'nowrap' }}
+                    >
+                      Clear
+                    </button>
+                    <span style={{ fontSize: '11px', color: 'var(--mut)', marginLeft: '3px' }}>Block:</span>
+                    <input
+                      type="text"
+                      disabled={ptActive}
+                      value={ptRangeFrom}
+                      onChange={(e) => {
+                        setPtRangeFrom(e.target.value.toUpperCase());
+                        setPtRangeError('');
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') applyWellBlockRange();
+                      }}
+                      placeholder="A1"
+                      className="mono"
+                      aria-label="Block start well code"
+                      style={{
+                        width: '44px',
+                        height: '25px',
+                        padding: '0 5px',
+                        borderRadius: '5px',
+                        border: '1px solid var(--line)',
+                        background: 'var(--bg)',
+                        color: 'var(--fg)',
+                        fontSize: '11px',
+                        textAlign: 'center',
+                      }}
+                    />
+                    <span style={{ fontSize: '11px', color: 'var(--mut)' }}>–</span>
+                    <input
+                      type="text"
+                      disabled={ptActive}
+                      value={ptRangeTo}
+                      onChange={(e) => {
+                        setPtRangeTo(e.target.value.toUpperCase());
+                        setPtRangeError('');
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') applyWellBlockRange();
+                      }}
+                      placeholder={formatWellCode(srcTotalWells - 1, ptSrcFmt.cols)}
+                      className="mono"
+                      aria-label="Block end well code"
+                      style={{
+                        width: '44px',
+                        height: '25px',
+                        padding: '0 5px',
+                        borderRadius: '5px',
+                        border: '1px solid var(--line)',
+                        background: 'var(--bg)',
+                        color: 'var(--fg)',
+                        fontSize: '11px',
+                        textAlign: 'center',
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={ptActive}
+                      onClick={applyWellBlockRange}
+                      style={{ fontSize: '11px', padding: '2px 7px', whiteSpace: 'nowrap' }}
+                    >
+                      Select
+                    </button>
+                  </div>
+                )}
               </div>
+
+              {ptRangeError && ptMappingMode !== 'custom' && (
+                <div style={{ fontSize: '11px', color: 'var(--bad)', marginBottom: '6px' }}>
+                  {ptRangeError}
+                </div>
+              )}
 
               <div style={{ overflowX: 'auto', paddingBottom: '2px' }}>
                 <div
@@ -1797,17 +2356,80 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                     minWidth: `${28 + ptSrcFmt.cols * (ptSrcFmt.cols >= 12 ? 29 : 36)}px`,
                   }}
                 >
+                  {/* Top-left Select-All / Clear toggle + clickable Column Headers */}
+                  {ptMappingMode !== 'custom' ? (
+                    <button
+                      type="button"
+                      disabled={ptActive}
+                      onClick={() =>
+                        setPtSelectedWells(
+                          ptSelectedWells.length === srcTotalWells
+                            ? []
+                            : Array.from({ length: srcTotalWells }, (_, i) => i)
+                        )
+                      }
+                      title={ptSelectedWells.length === srcTotalWells ? 'Clear all wells' : 'Select all wells'}
+                      style={{
+                        height: '22px',
+                        borderRadius: '4px',
+                        border: '1px solid var(--line2)',
+                        background: 'var(--soft)',
+                        color: 'var(--mut)',
+                        fontSize: '9.5px',
+                        fontWeight: 700,
+                        cursor: ptActive ? 'not-allowed' : 'pointer',
+                        padding: 0,
+                      }}
+                    >
+                      {ptSelectedWells.length === srcTotalWells ? '✓' : 'All'}
+                    </button>
+                  ) : (
+                    <div style={{ height: '22px' }} />
+                  )}
+                  {Array.from({ length: ptSrcFmt.cols }, (_, cIdx) => {
+                    const colAllSelected =
+                      ptMappingMode !== 'custom' &&
+                      Array.from({ length: ptSrcFmt.rows }, (_, r) => r * ptSrcFmt.cols + cIdx).every((w) =>
+                        selectedSet.has(w)
+                      );
+                    return (
+                      <button
+                        key={`col-${cIdx}`}
+                        type="button"
+                        disabled={ptActive || ptMappingMode === 'custom'}
+                        onClick={() => toggleCol(cIdx)}
+                        title={ptMappingMode === 'custom' ? `Column ${cIdx + 1}` : `Toggle column ${cIdx + 1}`}
+                        className="mono"
+                        style={{
+                          height: '22px',
+                          borderRadius: '4px',
+                          border: '1px solid var(--line2)',
+                          background: colAllSelected ? 'var(--acc)' : 'var(--bg)',
+                          color: colAllSelected ? '#ffffff' : 'var(--mut)',
+                          fontSize: '10px',
+                          fontWeight: 700,
+                          cursor: ptActive || ptMappingMode === 'custom' ? 'default' : 'pointer',
+                          padding: 0,
+                        }}
+                      >
+                        {cIdx + 1}
+                      </button>
+                    );
+                  })}
+
+                  {/* Rows A..H */}
                   {Array.from({ length: ptSrcFmt.rows }, (_, rIdx) => {
                     const rLbl = rowLetter(rIdx);
                     const rowWells = Array.from({ length: ptSrcFmt.cols }, (_, c) => rIdx * ptSrcFmt.cols + c);
-                    const rowAllSelected = rowWells.every((w) => selectedSet.has(w));
+                    const rowAllSelected =
+                      ptMappingMode !== 'custom' && rowWells.every((w) => selectedSet.has(w));
                     return (
                       <React.Fragment key={rIdx}>
                         <button
                           type="button"
-                          disabled={ptActive}
+                          disabled={ptActive || ptMappingMode === 'custom'}
                           onClick={() => toggleRow(rIdx)}
-                          title={`Toggle entire row ${rLbl}`}
+                          title={ptMappingMode === 'custom' ? `Row ${rLbl}` : `Toggle entire row ${rLbl}`}
                           style={{
                             height: '26px',
                             borderRadius: '4px',
@@ -1816,15 +2438,19 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                             color: rowAllSelected ? '#ffffff' : 'var(--fg2)',
                             fontWeight: 700,
                             fontSize: '10.5px',
-                            cursor: ptActive ? 'not-allowed' : 'pointer',
+                            cursor: ptActive || ptMappingMode === 'custom' ? 'default' : 'pointer',
                           }}
                         >
                           {rLbl}
                         </button>
                         {rowWells.map((wellId) => {
-                          const isSel = selectedSet.has(wellId);
-                          const mappedDst = srcToDstMap.get(wellId);
-                          const isDroppedOverflow = isSel && mappedDst === undefined;
+                          const mappedDsts = srcToDstsMap.get(wellId) || [];
+                          const isCustomMode = ptMappingMode === 'custom';
+                          const isCustomActive = isCustomMode && ptCustomActiveSrc === wellId;
+                          const isSel = isCustomMode ? mappedDsts.length > 0 : selectedSet.has(wellId);
+                          const isDroppedOverflow =
+                            !isCustomMode && selectedSet.has(wellId) && overflowSrcSet.has(wellId);
+                          const isLinkedHover = linkedHoverSrcSet.has(wellId);
                           const isDone =
                             ptJob != null &&
                             ptJob.srcPlate === ptSrcPlate &&
@@ -1853,42 +2479,77 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                             bg = 'color-mix(in srgb, var(--ok) 22%, var(--bg))';
                             border = 'var(--ok)';
                             color = 'var(--fg)';
+                          } else if (isCustomActive) {
+                            bg = 'var(--acc)';
+                            border = 'var(--fg)';
+                            color = '#ffffff';
                           } else if (isDroppedOverflow) {
                             bg = 'color-mix(in srgb, var(--warn) 18%, var(--bg))';
                             border = 'var(--warn)';
                             color = 'var(--fg)';
                           } else if (isSel) {
-                            bg = 'color-mix(in srgb, var(--acc) 18%, var(--bg))';
+                            bg = isLinkedHover
+                              ? 'var(--acc)'
+                              : 'color-mix(in srgb, var(--acc) 18%, var(--bg))';
                             border = 'var(--acc)';
-                            color = 'var(--fg)';
+                            color = isLinkedHover ? '#ffffff' : 'var(--fg)';
                           }
 
                           const code = formatWellCode(wellId, ptSrcFmt.cols);
-                          const dstCode =
-                            mappedDst !== undefined
-                              ? formatWellCode(mappedDst, ptDstFmt.cols)
-                              : 'overflow';
+                          const dstListLabel =
+                            mappedDsts.length > 0
+                              ? mappedDsts.map((dw) => formatWellCode(dw, ptDstFmt.cols)).join(', ')
+                              : 'out of bounds';
 
                           return (
                             <button
                               key={wellId}
                               type="button"
                               disabled={ptActive}
-                              onClick={() => toggleWell(wellId)}
+                              onMouseDown={(e) => {
+                                if (ptActive || e.button !== 0) return;
+                                e.preventDefault();
+                                if (isCustomMode) {
+                                  setPtCustomActiveSrc(wellId);
+                                  return;
+                                }
+                                const nextMode = isSel ? 'deselect' : 'select';
+                                setPtDragMode(nextMode);
+                                setWellSelection(wellId, nextMode === 'select');
+                              }}
+                              onMouseEnter={() => {
+                                setPtHoveredSrc(wellId);
+                                if (!isCustomMode && ptDragMode && !ptActive) {
+                                  setWellSelection(wellId, ptDragMode === 'select');
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === ' ' || e.key === 'Enter') {
+                                  e.preventDefault();
+                                  if (isCustomMode) setPtCustomActiveSrc(wellId);
+                                  else setWellSelection(wellId, !isSel);
+                                }
+                              }}
                               className="mono"
                               title={
-                                isSel
-                                  ? `${code} (#${wellId}) → plate${ptDstPlate} ${dstCode}`
-                                  : `Click to select ${code} (#${wellId})`
+                                isCustomMode
+                                  ? mappedDsts.length > 0
+                                    ? `${code} → plate${ptDstPlate} ${dstListLabel} (click to edit targets)`
+                                    : `Click to select ${code} as active source`
+                                  : isSel
+                                  ? `${code} → plate${ptDstPlate} ${dstListLabel} (drag to paint)`
+                                  : `Click or drag to select ${code}`
                               }
                               style={{
                                 height: '26px',
                                 borderRadius: '4px',
-                                border: `1px solid ${border}`,
+                                border: `${isLinkedHover || isCustomActive ? '1.5px' : '1px'} solid ${
+                                  isLinkedHover || isCustomActive ? 'var(--fg)' : border
+                                }`,
                                 background: bg,
                                 color,
                                 fontSize: ptSrcFmt.cols >= 12 ? '9.5px' : '10.5px',
-                                fontWeight: isSel || isCurr || isDone ? 700 : 500,
+                                fontWeight: isSel || isCurr || isDone || isLinkedHover || isCustomActive ? 700 : 500,
                                 cursor: ptActive ? 'not-allowed' : 'pointer',
                                 padding: 0,
                               }}
@@ -1904,15 +2565,17 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
               </div>
             </div>
 
-            {/* Destination Preview Grid (shown when formats differ or offset is shifted) */}
-            {showMixedMapping && (
+            {/* Destination Preview Grid */}
+            {showDestGrid && (
               <div
                 style={{
                   padding: '10px 12px',
                   borderRadius: '8px',
                   background: 'var(--panel)',
                   border: '1px solid var(--line)',
+                  userSelect: 'none',
                 }}
+                onMouseLeave={() => setPtHoveredDst(null)}
               >
                 <div
                   style={{
@@ -1925,11 +2588,36 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                   }}
                 >
                   <div style={{ fontSize: '12px', fontWeight: 700 }}>
-                    Destination Preview: plate{ptDstPlate} ({ptDstFmt.rows}×{ptDstFmt.cols})
+                    Destination: plate{ptDstPlate} ({ptDstFmt.rows}×{ptDstFmt.cols})
                   </div>
                   <span style={{ fontSize: '11px', color: 'var(--mut)' }}>
-                    Tap any well to set starting position (currently{' '}
-                    <strong className="mono">{formatWellCode(ptDstStartWell, ptDstFmt.cols)}</strong>)
+                    {linkedHoverSrcSet.size > 0 && linkedHoverDstSet.size > 0 ? (
+                      <span className="mono" style={{ color: 'var(--acc)', fontWeight: 700 }}>
+                        plate{ptSrcPlate}{' '}
+                        {Array.from(linkedHoverSrcSet)
+                          .slice(0, 4)
+                          .map((sw) => formatWellCode(sw, ptSrcFmt.cols))
+                          .join(', ')}{' '}
+                        → plate{ptDstPlate}{' '}
+                        {Array.from(linkedHoverDstSet)
+                          .slice(0, 4)
+                          .map((dw) => formatWellCode(dw, ptDstFmt.cols))
+                          .join(', ')}
+                        {linkedHoverDstSet.size > 4 ? '…' : ''}
+                      </span>
+                    ) : ptMappingMode === 'custom' ? (
+                      <>
+                        Click well to pair with{' '}
+                        <strong className="mono" style={{ color: 'var(--acc)' }}>
+                          {formatWellCode(ptCustomActiveSrc, ptSrcFmt.cols)}
+                        </strong>
+                      </>
+                    ) : (
+                      <>
+                        Click any well to anchor (
+                        <strong className="mono">{formatWellCode(ptDstStartWell, ptDstFmt.cols)}</strong>)
+                      </>
+                    )}
                   </span>
                 </div>
 
@@ -1942,6 +2630,26 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                       minWidth: `${24 + ptDstFmt.cols * (ptDstFmt.cols >= 12 ? 29 : 36)}px`,
                     }}
                   >
+                    {/* Column headers for destination */}
+                    <div style={{ height: '22px' }} />
+                    {Array.from({ length: ptDstFmt.cols }, (_, cIdx) => (
+                      <div
+                        key={`dcol-${cIdx}`}
+                        className="mono"
+                        style={{
+                          height: '22px',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          fontSize: '10px',
+                          fontWeight: 700,
+                          color: 'var(--mut)',
+                        }}
+                      >
+                        {cIdx + 1}
+                      </div>
+                    ))}
+
                     {Array.from({ length: ptDstFmt.rows }, (_, rIdx) => {
                       const rLbl = rowLetter(rIdx);
                       return (
@@ -1961,9 +2669,13 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                           </div>
                           {Array.from({ length: ptDstFmt.cols }, (_, cIdx) => {
                             const dstId = rIdx * ptDstFmt.cols + cIdx;
-                            const mappedSrc = dstToSrcMap.get(dstId);
-                            const isMapped = mappedSrc !== undefined;
-                            const isStart = dstId === ptDstStartWell;
+                            const mappedSrcs = dstToSrcsMap.get(dstId) || [];
+                            const isMapped = mappedSrcs.length > 0;
+                            const isCustomMode = ptMappingMode === 'custom';
+                            const isPairedToActiveSrc =
+                              isCustomMode && mappedSrcs.includes(ptCustomActiveSrc);
+                            const isStart = !isCustomMode && dstId === ptDstStartWell;
+                            const isLinkedHover = linkedHoverDstSet.has(dstId);
                             const isDone =
                               ptJob != null &&
                               ptJob.dstPlate === ptDstPlate &&
@@ -1992,40 +2704,59 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                               bg = 'color-mix(in srgb, var(--ok) 22%, var(--bg))';
                               border = 'var(--ok)';
                               color = 'var(--fg)';
+                            } else if (isPairedToActiveSrc) {
+                              bg = 'var(--acc)';
+                              border = 'var(--fg)';
+                              color = '#ffffff';
                             } else if (isMapped) {
-                              bg = 'color-mix(in srgb, var(--acc) 18%, var(--bg))';
-                              border = isStart ? 'var(--fg)' : 'var(--acc)';
-                              color = 'var(--fg)';
+                              bg = isLinkedHover
+                                ? 'var(--acc)'
+                                : 'color-mix(in srgb, var(--acc) 18%, var(--bg))';
+                              border = isLinkedHover || isStart ? 'var(--fg)' : 'var(--acc)';
+                              color = isLinkedHover ? '#ffffff' : 'var(--fg)';
                             } else if (isStart) {
                               border = 'var(--acc)';
                             }
 
                             const dstCode = formatWellCode(dstId, ptDstFmt.cols);
-                            const srcCode =
-                              mappedSrc !== undefined
-                                ? formatWellCode(mappedSrc, ptSrcFmt.cols)
-                                : '';
+                            const srcListLabel = mappedSrcs
+                              .map((sw) => formatWellCode(sw, ptSrcFmt.cols))
+                              .join(', ');
 
                             return (
                               <button
                                 key={dstId}
                                 type="button"
                                 disabled={ptActive}
-                                onClick={() => setPtDstStartWell(dstId)}
+                                onClick={() => {
+                                  if (isCustomMode) {
+                                    toggleCustomPair(ptCustomActiveSrc, dstId);
+                                  } else {
+                                    setPtDstStartWell(dstId);
+                                  }
+                                }}
+                                onMouseEnter={() => setPtHoveredDst(dstId)}
                                 className="mono"
                                 title={
-                                  isMapped
-                                    ? `${dstCode} receives plate${ptSrcPlate} ${srcCode} (click to start here)`
-                                    : `Click to start destination fill at ${dstCode}`
+                                  isCustomMode
+                                    ? isPairedToActiveSrc
+                                      ? `${dstCode} paired with ${formatWellCode(ptCustomActiveSrc, ptSrcFmt.cols)} (click to remove)`
+                                      : isMapped
+                                      ? `${dstCode} receives ${srcListLabel} (click to also pair with ${formatWellCode(ptCustomActiveSrc, ptSrcFmt.cols)})`
+                                      : `Click to pair ${formatWellCode(ptCustomActiveSrc, ptSrcFmt.cols)} → ${dstCode}`
+                                    : isMapped
+                                    ? `${dstCode} receives plate${ptSrcPlate} ${srcListLabel} (click to anchor here)`
+                                    : `Empty well · click to anchor destination at ${dstCode}`
                                 }
                                 style={{
                                   height: '26px',
                                   borderRadius: '4px',
-                                  border: `${isStart ? '1.5px' : '1px'} solid ${border}`,
+                                  border: `${isStart || isLinkedHover || isPairedToActiveSrc ? '1.5px' : '1px'} solid ${border}`,
                                   background: bg,
                                   color,
                                   fontSize: ptDstFmt.cols >= 12 ? '9.5px' : '10.5px',
-                                  fontWeight: isMapped || isStart ? 700 : 400,
+                                  fontWeight:
+                                    isMapped || isStart || isLinkedHover || isPairedToActiveSrc ? 700 : 400,
                                   cursor: ptActive ? 'not-allowed' : 'pointer',
                                   padding: 0,
                                 }}
@@ -2229,9 +2960,26 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
           ptActive={ptActive}
           initialSlot={calibrateSlotHint}
           onRunCommand={onRunCommand}
-          onPresetSaved={(presetId, slot) => {
-            if (slot === ptSrcPlate) setPtSrcPresetId(presetId);
-            if (slot === ptDstPlate) setPtDstPresetId(presetId);
+          onPresetSaved={(presetId, slot, savedZ) => {
+            if (slot === ptSrcPlate) {
+              setPtSrcPresetId(presetId);
+              setPtSrcZ(savedZ);
+            }
+            if (slot === ptDstPlate) {
+              setPtDstPresetId(presetId);
+              setPtDstZ(savedZ);
+            }
+          }}
+          onUseInTransfer={(presetId, slot, savedZ) => {
+            if (slot === ptSrcPlate) {
+              setPtSrcPresetId(presetId);
+              setPtSrcZ(savedZ);
+            } else {
+              setPtDstPlate(slot);
+              setPtDstPresetId(presetId);
+              setPtDstZ(savedZ);
+            }
+            setMode('plate');
           }}
         />
       )}

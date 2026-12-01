@@ -17,17 +17,22 @@ Run on your personal lab PC with uv:
 
 from __future__ import annotations
 
+import atexit
 import copy
 import csv
 import hmac
+import inspect
 import io
 import json
 import math
 import os
 import re
+import secrets
 import sqlite3
+import subprocess
 import sys
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -1210,11 +1215,16 @@ def _get_control_pin() -> str:
 
 
 def _get_relay_token() -> str:
-    return (
+    configured = (
         os.environ.get("ROBOWSKI_RELAY_TOKEN", "").strip()
         or _read_optional_config_file("relay_token.txt")
         or ROBOWSKI_RELAY_TOKEN
     )
+    if configured:
+        return configured
+    if _is_sim_agent_running():
+        return _SIM_AGENT_EPHEMERAL_TOKEN
+    return ""
 
 
 ROBOT_NAME = os.environ.get("PIPETTER_NAME", "Robowski#2").strip() or "Robowski#2"
@@ -1419,6 +1429,58 @@ _RELAY_STATE: Dict[str, Any] = {
     "waiters": {},           # command_id -> {"event": threading.Event, "result": dict | None}
     "pollGen": 0,            # bumped on each new long-poll so stale polls exit immediately
 }
+
+# Managed in-app Simulated Robot PC subprocess (started/stopped from the UI — zero CLI flags needed)
+_SIM_AGENT_LOCK = threading.Lock()
+_SIM_AGENT_PROC: Optional[subprocess.Popen[Any]] = None
+_SIM_AGENT_EPHEMERAL_TOKEN: str = ""
+
+
+def _is_sim_agent_running() -> bool:
+    global _SIM_AGENT_PROC
+    with _SIM_AGENT_LOCK:
+        proc = _SIM_AGENT_PROC
+        if proc is None:
+            return False
+        if proc.poll() is not None:
+            _SIM_AGENT_PROC = None
+            return False
+        return True
+
+
+def _stop_sim_agent_process() -> bool:
+    global _SIM_AGENT_PROC, _SIM_AGENT_EPHEMERAL_TOKEN
+    proc: Optional[subprocess.Popen[Any]] = None
+    with _SIM_AGENT_LOCK:
+        proc = _SIM_AGENT_PROC
+        _SIM_AGENT_PROC = None
+        _SIM_AGENT_EPHEMERAL_TOKEN = ""
+    was_running = False
+    if proc is not None:
+        was_running = proc.poll() is None
+        try:
+            proc.terminate()
+            proc.wait(timeout=3.0)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+    with _RELAY_LOCK:
+        st = _RELAY_STATE.get("status")
+        hw = st.get("hardware") if isinstance(st, dict) else None
+        if isinstance(hw, dict) and hw.get("simulated"):
+            _RELAY_STATE["status"] = None
+            _RELAY_STATE["pushedAt"] = 0.0
+            _RELAY_STATE["pendingCommand"] = None
+            _RELAY_STATE["stopSignal"] = None
+            _RELAY_STATE["activeCommandId"] = None
+            _RELAY_COND.notify_all()
+    return was_running
+
+
+atexit.register(_stop_sim_agent_process)
 
 
 def _get_robot_data_dir() -> Optional[Path]:
@@ -2220,6 +2282,147 @@ def api_robot_command_cancel(command_id: str, request: Request) -> Dict[str, Any
     }
 
 
+class SimAgentStartRequest(BaseModel):
+    hood: Optional[str] = None
+
+
+@app.post("/api/robot/sim-agent/start")
+def api_robot_sim_agent_start(
+    request: Request,
+    payload: Optional[SimAgentStartRequest] = None,
+) -> Dict[str, Any]:
+    """Starts robot_pc_agent.py --simulate right from the UI so users never need CLI flags."""
+    global _SIM_AGENT_PROC, _SIM_AGENT_EPHEMERAL_TOKEN
+    if _get_control_pin():
+        _verify_control_pin(request)
+
+    now = datetime.now(timezone.utc).timestamp()
+    with _RELAY_LOCK:
+        st = _RELAY_STATE.get("status")
+        pushed_at = float(_RELAY_STATE.get("pushedAt") or 0.0)
+        age = now - pushed_at if pushed_at > 0 else 9999.0
+        hw = st.get("hardware") if isinstance(st, dict) else None
+        if st is not None and age <= 30.0 and not (isinstance(hw, dict) and hw.get("simulated")):
+            raise HTTPException(
+                status_code=409,
+                detail="A real Robot PC is currently connected. Stop the Robot PC helper first before starting the simulated test robot.",
+            )
+
+    if _is_sim_agent_running():
+        return {
+            "ok": True,
+            "running": True,
+            "alreadyRunning": True,
+            "humanMessage": "Virtual Robot PC is already running.",
+        }
+
+    agent_script = BASE_DIR / "robot_pc_agent.py"
+    if not agent_script.is_file():
+        raise HTTPException(
+            status_code=500,
+            detail="robot_pc_agent.py was not found next to app.py on this Personal PC.",
+        )
+
+    configured_tok = (
+        os.environ.get("ROBOWSKI_RELAY_TOKEN", "").strip()
+        or _read_optional_config_file("relay_token.txt")
+        or ROBOWSKI_RELAY_TOKEN
+    )
+    tok = configured_tok or secrets.token_urlsafe(24)
+
+    req_port = request.url.port or int(os.environ.get("PORT", "8000"))
+    server_url = f"http://127.0.0.1:{req_port}"
+    hood_raw = (payload.hood if payload else "") or ""
+    robot_name = "Roboski#1" if hood_raw.strip().lower() in {"left", "roboski#1", "robowski#1"} else (
+        "Robowski#2" if hood_raw.strip().lower() in {"right", "robowski#2", "roboski#2"} else ROBOT_NAME
+    )
+
+    child_env = os.environ.copy()
+    child_env["ROBOWSKI_RELAY_TOKEN"] = tok
+    child_env["ROBOWSKI_SIMULATE"] = "1"
+    child_env["PIPETTER_NAME"] = robot_name
+    child_env["PYTHONUNBUFFERED"] = "1"
+
+    prev_pushed = 0.0
+    with _RELAY_LOCK:
+        prev_pushed = float(_RELAY_STATE.get("pushedAt") or 0.0)
+
+    sim_log_path = BASE_DIR / "sim_robot_agent.log"
+    with _SIM_AGENT_LOCK:
+        _SIM_AGENT_EPHEMERAL_TOKEN = "" if configured_tok else tok
+        try:
+            with open(sim_log_path, "w", encoding="utf-8") as sim_log_fp:
+                _SIM_AGENT_PROC = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(agent_script),
+                        "--simulate",
+                        "--enable-hardware",
+                        "--server",
+                        server_url,
+                    ],
+                    cwd=str(BASE_DIR),
+                    env=child_env,
+                    stdout=sim_log_fp,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+        except Exception as exc:
+            _SIM_AGENT_PROC = None
+            _SIM_AGENT_EPHEMERAL_TOKEN = ""
+            raise HTTPException(status_code=500, detail=f"Could not start Virtual Robot PC: {exc}") from exc
+
+    # Wait briefly for the virtual agent's first live check-in so the UI updates immediately
+    deadline = time.monotonic() + 4.0
+    checked_in = False
+    while time.monotonic() < deadline:
+        with _SIM_AGENT_LOCK:
+            proc = _SIM_AGENT_PROC
+        if proc is None or proc.poll() is not None:
+            err_tail = ""
+            try:
+                if sim_log_path.is_file():
+                    err_tail = sim_log_path.read_text(encoding="utf-8", errors="replace").strip()[-400:]
+            except Exception:
+                err_tail = ""
+            _stop_sim_agent_process()
+            raise HTTPException(
+                status_code=500,
+                detail=f"Virtual Robot PC exited during startup{': ' + err_tail if err_tail else '.'}",
+            )
+        with _RELAY_LOCK:
+            if float(_RELAY_STATE.get("pushedAt") or 0.0) > prev_pushed:
+                checked_in = True
+                break
+        time.sleep(0.1)
+
+    return {
+        "ok": True,
+        "running": True,
+        "checkedIn": checked_in,
+        "robotName": robot_name,
+        "humanMessage": f"Virtual Robot PC ({robot_name}) started — every button now tests the full Personal PC ↔ Robot relay with zero physical hardware.",
+    }
+
+
+@app.post("/api/robot/sim-agent/stop")
+def api_robot_sim_agent_stop(request: Request) -> Dict[str, Any]:
+    """Stops the UI-managed simulated Robot PC subprocess cleanly."""
+    if _get_control_pin():
+        _verify_control_pin(request)
+    was_running = _stop_sim_agent_process()
+    return {
+        "ok": True,
+        "running": False,
+        "wasRunning": was_running,
+        "humanMessage": (
+            "Virtual Robot PC stopped — ready for your real Robot PC whenever you start the USB helper."
+            if was_running
+            else "Virtual Robot PC was not running."
+        ),
+    }
+
+
 @app.get("/api/robot/status")
 def api_robot_status(run_path: Optional[str] = Query(default=None)) -> Dict[str, Any]:
     # Prefer live status pushed from the Robot PC helper if it has checked in
@@ -2230,6 +2433,7 @@ def api_robot_status(run_path: Optional[str] = Query(default=None)) -> Dict[str,
         pushed_at = float(_RELAY_STATE["pushedAt"] or 0.0)
         active_cmd = _active_command_snapshot_locked()
 
+    sim_managed = _is_sim_agent_running()
     if relayed is not None and pushed_at > 0:
         age = max(0, int(datetime.now(timezone.utc).timestamp() - pushed_at))
         agent_online = age <= 30
@@ -2237,6 +2441,7 @@ def api_robot_status(run_path: Optional[str] = Query(default=None)) -> Dict[str,
         relayed["agentOnline"] = agent_online
         relayed["agentLastSeenSecondsAgo"] = age
         relayed["activeCommand"] = active_cmd
+        relayed["simAgentManaged"] = sim_managed
         if not agent_online:
             relayed["state"] = "not_configured"
             mins = max(1, age // 60)
@@ -2345,6 +2550,7 @@ def api_robot_status(run_path: Optional[str] = Query(default=None)) -> Dict[str,
         "recentActivity": recent_activity,
         "rawLogTail": raw_tail[-40:],
         "hardware": _hardware_state_snapshot(),
+        "simAgentManaged": sim_managed,
     }
 
 
@@ -2695,8 +2901,13 @@ def api_robot_command(req: RobotCommandRequest, request: Request) -> Dict[str, A
                 "hardware": relayed_status.get("hardware"),
             }
 
-        # Verify user's PIN locally on Personal PC (with 5-try / 5-min lockout) and NEVER send the PIN over the relay
-        _verify_control_pin(request)
+        # Verify user's PIN locally on Personal PC (with 5-try / 5-min lockout) and NEVER send the PIN over the relay.
+        # For the UI-managed simulated robot (zero real hardware), allow dry-run clicks if no PIN file is set yet.
+        relayed_simulated = bool(
+            isinstance(relayed_status.get("hardware"), dict) and relayed_status["hardware"].get("simulated")
+        )
+        if not (relayed_simulated and _is_sim_agent_running() and not _get_control_pin()):
+            _verify_control_pin(request)
         relay_tok = _get_relay_token()
         if not relay_tok:
             raise HTTPException(
@@ -3351,14 +3562,73 @@ def api_robot_command(req: RobotCommandRequest, request: Request) -> Dict[str, A
                 result_data["plateTransfer"] = copy.deepcopy(job_state)
                 human_msg = f"Started plate-to-plate transfer: {len(pairs)} wells ({vol_ul:g} µL {clean['solvent']}, plate{src_plate} → plate{dst_plate})."
             elif cmd == "move_xy_rel":
-                gt.move_xy_rel((clean["dx"], clean["dy"]))
+                dx = float(clean["dx"])
+                dy = float(clean["dy"])
+                allow_low_z = bool(clean.get("allow_low_z")) and abs(dx) <= 10.0 and abs(dy) <= 10.0
+                trav_z = int(getattr(zm, "ZeusTraversePosition", 880) or 880)
+                cur_z = int(getattr(zm, "pos", None) or _ROBOT_HW.get("currentZ") or trav_z)
+                lifted_and_returned_z: Optional[int] = None
+                try:
+                    rel_kwargs: Dict[str, Any] = {}
+                    if allow_low_z:
+                        try:
+                            sig_params = inspect.signature(gt.move_xy_rel).parameters
+                            if "ensure_traverse_height" in sig_params:
+                                rel_kwargs["ensure_traverse_height"] = False
+                            elif "check_traverse_height" in sig_params:
+                                rel_kwargs["check_traverse_height"] = False
+                        except Exception:
+                            pass
+                    gt.move_xy_rel((dx, dy), **rel_kwargs)
+                except Exception as jog_exc:
+                    low_err = str(jog_exc).lower()
+                    is_traverse_err = "traverse" in low_err or ("height" in low_err and ("safe" in low_err or "z" in low_err))
+                    if allow_low_z and is_traverse_err:
+                        moved_direct = False
+                        cur_xy_now = _read_local_gantry_xy(gt)
+                        if cur_xy_now is not None and hasattr(gt, "move_xy"):
+                            try:
+                                mxy_params = inspect.signature(gt.move_xy).parameters
+                                if "ensure_traverse_height" in mxy_params:
+                                    gt.move_xy(
+                                        [round(cur_xy_now[0] + dx, 3), round(cur_xy_now[1] + dy, 3)],
+                                        ensure_traverse_height=False,
+                                    )
+                                    moved_direct = True
+                            except Exception:
+                                moved_direct = False
+                        if not moved_direct:
+                            prev_z = cur_z
+                            try:
+                                live_z = zm.getAbsoluteZPosition() if hasattr(zm, "getAbsoluteZPosition") else None
+                                if isinstance(live_z, (int, float)) and int(live_z) > trav_z:
+                                    prev_z = int(live_z)
+                            except Exception:
+                                pass
+                            zm.move_zeus_to_traverse_height()
+                            _ROBOT_HW["currentZ"] = trav_z
+                            gt.move_xy_rel((dx, dy))
+                            if prev_z > trav_z + 20:
+                                safe_prev_z = max(500, min(2200, prev_z))
+                                zm.move_z(safe_prev_z)
+                                _ROBOT_HW["currentZ"] = safe_prev_z
+                                lifted_and_returned_z = safe_prev_z
+                    else:
+                        raise
                 cur_xy = _ROBOT_HW.get("currentXY")
                 if isinstance(cur_xy, list) and len(cur_xy) == 2:
-                    _ROBOT_HW["currentXY"] = [round(float(cur_xy[0]) + clean["dx"], 3), round(float(cur_xy[1]) + clean["dy"], 3)]
+                    _ROBOT_HW["currentXY"] = [round(float(cur_xy[0]) + dx, 3), round(float(cur_xy[1]) + dy, 3)]
                 _read_local_gantry_xy(gt)
                 result_data["xy"] = _ROBOT_HW.get("currentXY")
-                _ROBOT_HW["currentPosition"] = f"Jogged ({clean['dx']:+.1f}, {clean['dy']:+.1f}) mm"
-                human_msg = f"Moved arm by X {clean['dx']:+.1f} mm, Y {clean['dy']:+.1f} mm."
+                result_data["zPosition"] = _ROBOT_HW.get("currentZ")
+                _ROBOT_HW["currentPosition"] = f"Jogged ({dx:+.1f}, {dy:+.1f}) mm"
+                if lifted_and_returned_z is not None:
+                    human_msg = (
+                        f"Lifted safely, jogged X {dx:+.1f} mm, Y {dy:+.1f} mm, "
+                        f"and dipped back to z = {lifted_and_returned_z} ({lifted_and_returned_z / 10:.1f} mm)."
+                    )
+                else:
+                    human_msg = f"Moved arm by X {dx:+.1f} mm, Y {dy:+.1f} mm."
             elif cmd == "move_z":
                 zm.move_z(clean["z"])
                 _ROBOT_HW["currentZ"] = clean["z"]

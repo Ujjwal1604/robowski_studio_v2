@@ -36,6 +36,25 @@ export function formatWellCode(wellIdx: number, cols: number): string {
   return `${rowLetter(r)}${c}`;
 }
 
+export function parseWellCode(code: string, rows: number, cols: number): number | null {
+  const clean = code.trim().toUpperCase();
+  if (!clean) return null;
+  const match = clean.match(/^([A-P])\s*(\d{1,2})$/);
+  if (match) {
+    const r = ROW_LETTERS.indexOf(match[1]);
+    const c = parseInt(match[2], 10) - 1;
+    if (r >= 0 && r < rows && c >= 0 && c < cols) {
+      return r * cols + c;
+    }
+    return null;
+  }
+  if (/^\d+$/.test(clean)) {
+    const n = parseInt(clean, 10);
+    if (n >= 0 && n < rows * cols) return n;
+  }
+  return null;
+}
+
 export function buildPlateFormatOptions(
   plateSlot: 0 | 1 | 2,
   presets: RobotPlatePreset[] = []
@@ -217,4 +236,243 @@ export function buildTransferPairs(
     pairs,
     overflowCount: Math.max(0, selectedSrcWells.length - seq.length),
   };
+}
+
+export type TransferMappingMode = 'layout' | 'transpose' | 'serial' | 'custom';
+export type ReplicateLayout = 'row' | 'col' | 'stamp';
+
+export interface FlexibleTransferOptions {
+  mode: TransferMappingMode;
+  startDstIdx: number;
+  fillOrder: 'row' | 'col';
+  replicates: 1 | 2 | 3 | 4;
+  replicateLayout: ReplicateLayout;
+  trimSelectionOffset: boolean;
+  customPairs?: Array<[number, number]>;
+}
+
+export interface FlexibleTransferResult {
+  pairs: Array<[number, number]>;
+  overflowCount: number;
+  overflowSrcWells: number[];
+}
+
+export function buildFlexibleTransferPairs(
+  selectedSrcWells: number[],
+  srcRows: number,
+  srcCols: number,
+  dstRows: number,
+  dstCols: number,
+  opts: FlexibleTransferOptions
+): FlexibleTransferResult {
+  const srcTotal = srcRows * srcCols;
+  const dstTotal = dstRows * dstCols;
+  const reps = Math.max(1, Math.min(4, Math.round(opts.replicates || 1)));
+
+  if (opts.mode === 'custom') {
+    const seen = new Set<string>();
+    const pairs: Array<[number, number]> = [];
+    for (const [sw, dw] of opts.customPairs || []) {
+      if (sw >= 0 && sw < srcTotal && dw >= 0 && dw < dstTotal) {
+        const key = `${sw}:${dw}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          pairs.push([sw, dw]);
+        }
+      }
+    }
+    return { pairs, overflowCount: 0, overflowSrcWells: [] };
+  }
+
+  const validSrc = selectedSrcWells.filter((w) => w >= 0 && w < srcTotal);
+  if (validSrc.length === 0) {
+    return { pairs: [], overflowCount: 0, overflowSrcWells: [] };
+  }
+
+  if (opts.mode === 'serial') {
+    const seq = buildDestinationSequence(dstRows, dstCols, opts.startDstIdx, opts.fillOrder);
+    const pairs: Array<[number, number]> = [];
+    const overflowSrcSet = new Set<number>();
+    let seqPos = 0;
+    let overflowCount = 0;
+
+    for (const sw of validSrc) {
+      for (let r = 0; r < reps; r += 1) {
+        if (seqPos < seq.length) {
+          pairs.push([sw, seq[seqPos]]);
+          seqPos += 1;
+        } else {
+          overflowCount += 1;
+          overflowSrcSet.add(sw);
+        }
+      }
+    }
+    return {
+      pairs,
+      overflowCount,
+      overflowSrcWells: Array.from(overflowSrcSet),
+    };
+  }
+
+  // Grid-preserving modes: 'layout' (same orientation) or 'transpose' (rows <-> cols)
+  const startR = Math.floor(opts.startDstIdx / Math.max(1, dstCols));
+  const startC = opts.startDstIdx % Math.max(1, dstCols);
+
+  let originR = 0;
+  let originC = 0;
+  let blockRows = srcRows;
+  let blockCols = srcCols;
+
+  if (opts.trimSelectionOffset) {
+    let minR = srcRows;
+    let maxR = 0;
+    let minC = srcCols;
+    let maxC = 0;
+    for (const sw of validSrc) {
+      const r = Math.floor(sw / srcCols);
+      const c = sw % srcCols;
+      if (r < minR) minR = r;
+      if (r > maxR) maxR = r;
+      if (c < minC) minC = c;
+      if (c > maxC) maxC = c;
+    }
+    originR = minR;
+    originC = minC;
+    blockRows = Math.max(1, maxR - minR + 1);
+    blockCols = Math.max(1, maxC - minC + 1);
+  }
+
+  const isTranspose = opts.mode === 'transpose';
+  const effBlockRows = isTranspose ? blockCols : blockRows;
+  const effBlockCols = isTranspose ? blockRows : blockCols;
+
+  const pairs: Array<[number, number]> = [];
+  const seen = new Set<string>();
+  const overflowSrcSet = new Set<number>();
+  let overflowCount = 0;
+
+  const pushIfFits = (sw: number, dr: number, dc: number) => {
+    if (dr >= 0 && dr < dstRows && dc >= 0 && dc < dstCols) {
+      const dw = dr * dstCols + dc;
+      const key = `${sw}:${dw}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        pairs.push([sw, dw]);
+      }
+    } else {
+      overflowCount += 1;
+      overflowSrcSet.add(sw);
+    }
+  };
+
+  if (reps > 1 && opts.replicateLayout === 'stamp') {
+    const availCols = Math.max(0, dstCols - startC);
+    const copiesX = Math.max(1, Math.floor(availCols / Math.max(1, effBlockCols)));
+    for (let k = 0; k < reps; k += 1) {
+      const tileC = k % copiesX;
+      const tileR = Math.floor(k / copiesX);
+      const baseR = startR + tileR * effBlockRows;
+      const baseC = startC + tileC * effBlockCols;
+      for (const sw of validSrc) {
+        const sr = Math.floor(sw / srcCols) - originR;
+        const sc = (sw % srcCols) - originC;
+        const relR = isTranspose ? sc : sr;
+        const relC = isTranspose ? sr : sc;
+        pushIfFits(sw, baseR + relR, baseC + relC);
+      }
+    }
+  } else {
+    for (const sw of validSrc) {
+      const sr = Math.floor(sw / srcCols) - originR;
+      const sc = (sw % srcCols) - originC;
+      const relR = isTranspose ? sc : sr;
+      const relC = isTranspose ? sr : sc;
+      for (let rep = 0; rep < reps; rep += 1) {
+        const dr =
+          reps > 1 && opts.replicateLayout === 'col'
+            ? startR + relR * reps + rep
+            : startR + relR;
+        const dc =
+          reps > 1 && opts.replicateLayout === 'row'
+            ? startC + relC * reps + rep
+            : startC + relC;
+        pushIfFits(sw, dr, dc);
+      }
+    }
+  }
+
+  return {
+    pairs,
+    overflowCount,
+    overflowSrcWells: Array.from(overflowSrcSet),
+  };
+}
+
+export interface PlacementAnchor {
+  label: string;
+  dstIdx: number;
+}
+
+/**
+ * Generates helpful 1-click destination anchor shortcuts (e.g., Q1–Q4 for 24->96,
+ * or Top-Left / Center / Bottom-Right for 54->96, or Left/Right half for 48->96 transposed).
+ */
+export function buildPlacementAnchors(
+  blockRows: number,
+  blockCols: number,
+  dstRows: number,
+  dstCols: number
+): PlacementAnchor[] {
+  if (blockRows > dstRows || blockCols > dstCols) {
+    return [{ label: 'A1', dstIdx: 0 }];
+  }
+  const maxR = dstRows - blockRows;
+  const maxC = dstCols - blockCols;
+  if (maxR === 0 && maxC === 0) return [];
+
+  // Exact 2x2 quadrant fit (e.g. 24-well 4x6 into 96-well 8x12)
+  if (blockRows * 2 === dstRows && blockCols * 2 === dstCols) {
+    return [
+      { label: `Q1 (${formatWellCode(0, dstCols)})`, dstIdx: 0 },
+      { label: `Q2 (${formatWellCode(blockCols, dstCols)})`, dstIdx: blockCols },
+      { label: `Q3 (${formatWellCode(blockRows * dstCols, dstCols)})`, dstIdx: blockRows * dstCols },
+      {
+        label: `Q4 (${formatWellCode(blockRows * dstCols + blockCols, dstCols)})`,
+        dstIdx: blockRows * dstCols + blockCols,
+      },
+    ];
+  }
+
+  // Exact left/right halves (e.g. 48-well transposed 8x6 into 96-well 8x12)
+  if (blockRows === dstRows && blockCols * 2 === dstCols) {
+    return [
+      { label: `Left (${formatWellCode(0, dstCols)})`, dstIdx: 0 },
+      { label: `Right (${formatWellCode(blockCols, dstCols)})`, dstIdx: blockCols },
+    ];
+  }
+
+  // Exact top/bottom halves (e.g. 4x12 into 8x12)
+  if (blockCols === dstCols && blockRows * 2 === dstRows) {
+    return [
+      { label: `Top (${formatWellCode(0, dstCols)})`, dstIdx: 0 },
+      { label: `Bottom (${formatWellCode(blockRows * dstCols, dstCols)})`, dstIdx: blockRows * dstCols },
+    ];
+  }
+
+  const anchors: PlacementAnchor[] = [];
+  const addUnique = (label: string, r: number, c: number) => {
+    const idx = r * dstCols + c;
+    if (!anchors.some((a) => a.dstIdx === idx)) {
+      anchors.push({ label: `${label} (${formatWellCode(idx, dstCols)})`, dstIdx: idx });
+    }
+  };
+
+  addUnique('Top-Left', 0, 0);
+  if (maxC > 0) addUnique('Top-Right', 0, maxC);
+  if (maxR > 0) addUnique('Bottom-Left', maxR, 0);
+  if (maxR > 0 && maxC > 0) {
+    addUnique('Center', Math.floor(maxR / 2), Math.floor(maxC / 2));
+    addUnique('Bottom-Right', maxR, maxC);
+  }
+  return anchors;
 }

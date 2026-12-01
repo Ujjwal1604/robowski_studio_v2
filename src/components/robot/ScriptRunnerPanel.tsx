@@ -30,6 +30,7 @@ import type {
   RobotHardwareState,
   RobotScriptRunState,
 } from '../../engine/predictor/backendClient';
+import { NumericInput } from './NumericInput';
 
 type ScriptTab = 'reaction' | 'diluter' | 'spectrum';
 
@@ -1074,35 +1075,24 @@ export const ScriptRunnerPanel: React.FC<ScriptRunnerPanelProps> = ({
           >
             <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px' }}>
               <span style={{ fontWeight: 600 }}>Vials to dilute (1–54)</span>
-              <input
-                type="number"
+              <NumericInput
                 min={1}
                 max={54}
                 value={activeDiluter.vialCount}
-                onChange={(e) =>
-                  updateDiluter((p) => ({
-                    ...p,
-                    vialCount: Math.max(1, Math.min(54, Math.round(Number(e.target.value) || 1))),
-                  }))
-                }
+                onChange={(v) => updateDiluter((p) => ({ ...p, vialCount: v }))}
                 className="mono"
                 style={INPUT_STYLE}
               />
             </label>
             <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px' }}>
               <span style={{ fontWeight: 600 }}>Crude in Plate A (µL)</span>
-              <input
-                type="number"
+              <NumericInput
                 min={1}
                 max={2000}
                 step={50}
+                integer={false}
                 value={activeDiluter.crudeVolumeUl}
-                onChange={(e) =>
-                  updateDiluter((p) => ({
-                    ...p,
-                    crudeVolumeUl: Math.max(1, Number(e.target.value) || 0),
-                  }))
-                }
+                onChange={(v) => updateDiluter((p) => ({ ...p, crudeVolumeUl: v }))}
                 className="mono"
                 style={INPUT_STYLE}
               />
@@ -1222,13 +1212,13 @@ export const ScriptRunnerPanel: React.FC<ScriptRunnerPanelProps> = ({
                 </label>
                 <label style={{ display: 'flex', flexDirection: 'column', gap: '3px', fontSize: '11.5px' }}>
                   <span style={{ color: 'var(--mut)' }}>Jar fill (mL)</span>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={10}
                     max={100}
                     step={5}
+                    integer={false}
                     value={jar0FillMl}
-                    onChange={(e) => setJar0FillMl(Math.max(10, Math.min(100, Number(e.target.value) || 10)))}
+                    onChange={(v) => setJar0FillMl(v)}
                     className="mono"
                     style={INPUT_STYLE}
                   />
@@ -1238,45 +1228,39 @@ export const ScriptRunnerPanel: React.FC<ScriptRunnerPanelProps> = ({
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px' }}>
                 <label style={{ display: 'flex', flexDirection: 'column', gap: '3px', fontSize: '11.5px' }}>
                   <span style={{ color: 'var(--mut)' }}>Solvent → A (µL)</span>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={0}
                     max={1999}
                     step={50}
+                    integer={false}
                     value={activeDiluter.volSolventToA}
-                    onChange={(e) =>
-                      updateDiluter((p) => ({ ...p, volSolventToA: Math.max(0, Number(e.target.value) || 0) }))
-                    }
+                    onChange={(v) => updateDiluter((p) => ({ ...p, volSolventToA: v }))}
                     className="mono"
                     style={INPUT_STYLE}
                   />
                 </label>
                 <label style={{ display: 'flex', flexDirection: 'column', gap: '3px', fontSize: '11.5px' }}>
                   <span style={{ color: 'var(--mut)' }}>Crude A → B (µL)</span>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={0}
                     max={1999}
                     step={10}
+                    integer={false}
                     value={activeDiluter.volAToB}
-                    onChange={(e) =>
-                      updateDiluter((p) => ({ ...p, volAToB: Math.max(0, Number(e.target.value) || 0) }))
-                    }
+                    onChange={(v) => updateDiluter((p) => ({ ...p, volAToB: v }))}
                     className="mono"
                     style={INPUT_STYLE}
                   />
                 </label>
                 <label style={{ display: 'flex', flexDirection: 'column', gap: '3px', fontSize: '11.5px' }}>
                   <span style={{ color: 'var(--mut)' }}>Solvent → B (µL)</span>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={0}
                     max={1999}
                     step={50}
+                    integer={false}
                     value={activeDiluter.volSolventToB}
-                    onChange={(e) =>
-                      updateDiluter((p) => ({ ...p, volSolventToB: Math.max(0, Number(e.target.value) || 0) }))
-                    }
+                    onChange={(v) => updateDiluter((p) => ({ ...p, volSolventToB: v }))}
                     className="mono"
                     style={INPUT_STYLE}
                   />
@@ -1355,13 +1339,13 @@ export const ScriptRunnerPanel: React.FC<ScriptRunnerPanelProps> = ({
                   </label>
                   <label style={{ display: 'flex', flexDirection: 'column', gap: '3px', fontSize: '11.5px' }}>
                     <span style={{ color: 'var(--mut)' }}>Jar fill (mL)</span>
-                    <input
-                      type="number"
+                    <NumericInput
                       min={10}
                       max={100}
                       step={5}
+                      integer={false}
                       value={jar1FillMl}
-                      onChange={(e) => setJar1FillMl(Math.max(10, Math.min(100, Number(e.target.value) || 10)))}
+                      onChange={(v) => setJar1FillMl(v)}
                       className="mono"
                       style={INPUT_STYLE}
                     />
@@ -1371,48 +1355,39 @@ export const ScriptRunnerPanel: React.FC<ScriptRunnerPanelProps> = ({
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px' }}>
                   <label style={{ display: 'flex', flexDirection: 'column', gap: '3px', fontSize: '11.5px' }}>
                     <span style={{ color: 'var(--mut)' }}>Extra → B (µL)</span>
-                    <input
-                      type="number"
+                    <NumericInput
                       min={0}
                       max={1999}
                       step={50}
+                      integer={false}
                       value={activeDiluter.volSolventToBExtra}
-                      onChange={(e) =>
-                        updateDiluter((p) => ({
-                          ...p,
-                          volSolventToBExtra: Math.max(0, Number(e.target.value) || 0),
-                        }))
-                      }
+                      onChange={(v) => updateDiluter((p) => ({ ...p, volSolventToBExtra: v }))}
                       className="mono"
                       style={INPUT_STYLE}
                     />
                   </label>
                   <label style={{ display: 'flex', flexDirection: 'column', gap: '3px', fontSize: '11.5px' }}>
                     <span style={{ color: 'var(--mut)' }}>Sample B → C (µL)</span>
-                    <input
-                      type="number"
+                    <NumericInput
                       min={0}
                       max={1999}
                       step={10}
+                      integer={false}
                       value={activeDiluter.volBToC}
-                      onChange={(e) =>
-                        updateDiluter((p) => ({ ...p, volBToC: Math.max(0, Number(e.target.value) || 0) }))
-                      }
+                      onChange={(v) => updateDiluter((p) => ({ ...p, volBToC: v }))}
                       className="mono"
                       style={INPUT_STYLE}
                     />
                   </label>
                   <label style={{ display: 'flex', flexDirection: 'column', gap: '3px', fontSize: '11.5px' }}>
                     <span style={{ color: 'var(--mut)' }}>Solvent → C (µL)</span>
-                    <input
-                      type="number"
+                    <NumericInput
                       min={0}
                       max={1999}
                       step={50}
+                      integer={false}
                       value={activeDiluter.volSolventToC}
-                      onChange={(e) =>
-                        updateDiluter((p) => ({ ...p, volSolventToC: Math.max(0, Number(e.target.value) || 0) }))
-                      }
+                      onChange={(v) => updateDiluter((p) => ({ ...p, volSolventToC: v }))}
                       className="mono"
                       style={INPUT_STYLE}
                     />

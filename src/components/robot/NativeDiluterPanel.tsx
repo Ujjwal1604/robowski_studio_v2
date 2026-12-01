@@ -31,6 +31,7 @@ import type {
   RobotPlatePreset,
 } from '../../engine/predictor/backendClient';
 import { defaultDeckLayoutForHood } from '../../engine/robotDeckLayout';
+import { NumericInput } from './NumericInput';
 
 interface NativeDiluterPanelProps {
   liveStatus: RobotLiveStatus | null;
@@ -489,14 +490,14 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
         <div style={{ display: 'flex', alignItems: 'flex-end', gap: '12px', flexWrap: 'wrap' }}>
           <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '11.5px', color: 'var(--fg2)' }}>
             <span>Crude volume in source (µL)</span>
-            <input
-              type="number"
+            <NumericInput
               min={10}
               max={2000}
               step={25}
+              integer={false}
               value={crudeVolumeUl}
               disabled={jobRunning}
-              onChange={(e) => setCrudeVolumeUl(Math.max(10, Math.min(2000, Number(e.target.value) || 0)))}
+              onChange={(v) => setCrudeVolumeUl(v)}
               className="mono"
               style={{
                 width: '108px',
@@ -514,14 +515,14 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
 
           <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '11.5px', color: 'var(--fg2)' }}>
             <span>Quick target factor (×)</span>
-            <input
-              type="number"
+            <NumericInput
               min={1.1}
               max={5000}
               step={5}
+              integer={false}
               value={quickTargetFactor}
               disabled={jobRunning}
-              onChange={(e) => setQuickTargetFactor(Math.max(1.1, Number(e.target.value) || 10))}
+              onChange={(v) => setQuickTargetFactor(v)}
               className="mono"
               style={{
                 width: '104px',
@@ -537,14 +538,14 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
 
           <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '11.5px', color: 'var(--fg2)' }}>
             <span>Final vial vol (µL)</span>
-            <input
-              type="number"
+            <NumericInput
               min={100}
               max={2000}
               step={50}
+              integer={false}
               value={quickFinalUl}
               disabled={jobRunning}
-              onChange={(e) => setQuickFinalUl(Math.max(100, Math.min(2000, Number(e.target.value) || 1000)))}
+              onChange={(v) => setQuickFinalUl(v)}
               className="mono"
               style={{
                 width: '100px',
@@ -732,14 +733,14 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
                     <>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '11.5px', color: 'var(--fg2)' }}>
                         <span>Dilution factor (×)</span>
-                        <input
-                          type="number"
+                        <NumericInput
                           min={1.05}
                           max={200}
                           step={1}
+                          integer={false}
                           value={st.targetFactor}
                           disabled={jobRunning}
-                          onChange={(e) => updateStage(st.id, { targetFactor: Math.max(1.05, Number(e.target.value) || 2) })}
+                          onChange={(v) => updateStage(st.id, { targetFactor: v })}
                           className="mono"
                           style={{
                             padding: '6px 8px',
@@ -754,14 +755,14 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
                       </label>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '11.5px', color: 'var(--fg2)' }}>
                         <span>Final vial volume (µL)</span>
-                        <input
-                          type="number"
+                        <NumericInput
                           min={50}
                           max={2000}
                           step={50}
+                          integer={false}
                           value={st.finalVolumeUl}
                           disabled={jobRunning}
-                          onChange={(e) => updateStage(st.id, { finalVolumeUl: Math.max(50, Math.min(2000, Number(e.target.value) || 1000)) })}
+                          onChange={(v) => updateStage(st.id, { finalVolumeUl: v })}
                           className="mono"
                           style={{
                             padding: '6px 8px',
@@ -779,14 +780,14 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
                     <>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '11.5px', color: 'var(--fg2)' }}>
                         <span>Sample aliquot (µL)</span>
-                        <input
-                          type="number"
+                        <NumericInput
                           min={1}
                           max={1900}
                           step={5}
+                          integer={false}
                           value={st.aliquotUl}
                           disabled={jobRunning}
-                          onChange={(e) => updateStage(st.id, { aliquotUl: Math.max(0, Number(e.target.value) || 0) })}
+                          onChange={(v) => updateStage(st.id, { aliquotUl: v })}
                           className="mono"
                           style={{
                             padding: '6px 8px',
@@ -801,14 +802,14 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
                       </label>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '11.5px', color: 'var(--fg2)' }}>
                         <span>Diluting solvent (µL)</span>
-                        <input
-                          type="number"
+                        <NumericInput
                           min={0}
                           max={1950}
                           step={25}
+                          integer={false}
                           value={st.solventUl}
                           disabled={jobRunning}
-                          onChange={(e) => updateStage(st.id, { solventUl: Math.max(0, Number(e.target.value) || 0) })}
+                          onChange={(v) => updateStage(st.id, { solventUl: v })}
                           className="mono"
                           style={{
                             padding: '6px 8px',
@@ -970,21 +971,14 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
 
                   <label style={{ display: 'flex', flexDirection: 'column', gap: '3px', fontSize: '11.5px', color: 'var(--fg2)' }}>
                     <span>Filled (mL)</span>
-                    <input
-                      type="number"
-                      min={st.sourceKind === 'jar' ? 5 : 1}
+                    <NumericInput
+                      min={1}
                       max={st.sourceKind === 'jar' ? 100 : 20}
                       step={st.sourceKind === 'jar' ? 5 : 1}
+                      integer={false}
                       value={st.sourceFillMl}
                       disabled={jobRunning}
-                      onChange={(e) =>
-                        updateStage(st.id, {
-                          sourceFillMl: Math.max(
-                            1,
-                            Math.min(st.sourceKind === 'jar' ? 100 : 20, Number(e.target.value) || 0)
-                          ),
-                        })
-                      }
+                      onChange={(v) => updateStage(st.id, { sourceFillMl: v })}
                       className="mono"
                       style={{
                         padding: '6px 8px',
@@ -1094,14 +1088,14 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
 
                     <label style={{ display: 'flex', flexDirection: 'column', gap: '3px', fontSize: '11.5px', color: 'var(--fg2)' }}>
                       <span>Pre-dilute source plate (µL)</span>
-                      <input
-                        type="number"
+                      <NumericInput
                         min={0}
                         max={1800}
                         step={50}
+                        integer={false}
                         value={st.preDiluteSourceUl}
                         disabled={jobRunning}
-                        onChange={(e) => updateStage(st.id, { preDiluteSourceUl: Math.max(0, Number(e.target.value) || 0) })}
+                        onChange={(v) => updateStage(st.id, { preDiluteSourceUl: v })}
                         className="mono"
                         style={{
                           padding: '5px 7px',
@@ -1116,13 +1110,12 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
 
                     <label style={{ display: 'flex', flexDirection: 'column', gap: '3px', fontSize: '11.5px', color: 'var(--fg2)' }}>
                       <span>Mix cycles (0–8)</span>
-                      <input
-                        type="number"
+                      <NumericInput
                         min={0}
                         max={8}
                         value={st.mixCycles}
                         disabled={jobRunning || !st.mixAfter}
-                        onChange={(e) => updateStage(st.id, { mixCycles: Math.max(0, Math.min(8, Number(e.target.value) || 0)) })}
+                        onChange={(v) => updateStage(st.id, { mixCycles: v })}
                         className="mono"
                         style={{
                           padding: '5px 7px',
@@ -1189,17 +1182,12 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
 
                     <label style={{ display: 'flex', flexDirection: 'column', gap: '3px', fontSize: '11.5px', color: 'var(--fg2)' }}>
                       <span>Container slot (0–{containerSlotMax})</span>
-                      <input
-                        type="number"
+                      <NumericInput
                         min={0}
                         max={containerSlotMax}
                         value={st.sourcePos}
                         disabled={jobRunning}
-                        onChange={(e) =>
-                          updateStage(st.id, {
-                            sourcePos: Math.max(0, Math.min(containerSlotMax, Number(e.target.value) || 0)),
-                          })
-                        }
+                        onChange={(v) => updateStage(st.id, { sourcePos: v })}
                         className="mono"
                         style={{
                           padding: '5px 7px',

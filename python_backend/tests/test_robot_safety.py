@@ -548,14 +548,14 @@ class TestBackendRelayHardening(unittest.TestCase):
         # Reset relay state & PIN limiter cleanly for each test
         mod = self.app_mod
         with mod._RELAY_LOCK:
-            mod._RELAY_STATE["lastPushAt"] = 0.0
-            mod._RELAY_STATE["statusPayload"] = None
+            mod._RELAY_STATE["pushedAt"] = 0.0
+            mod._RELAY_STATE["status"] = None
             mod._RELAY_STATE["pendingCommand"] = None
             mod._RELAY_STATE["stopSignal"] = None
             mod._RELAY_STATE["activeCommandId"] = None
+            mod._RELAY_STATE["pollGen"] = 0
             mod._RELAY_STATE["commands"].clear()
-            mod._RELAY_STATE["results"].clear()
-            mod._RELAY_STATE["events"].clear()
+            mod._RELAY_STATE["waiters"].clear()
         mod._PIN_RATE_LIMITER = robot_safety.PinRateLimiter(max_attempts=5, lockout_sec=300.0)
 
     def test_relay_requires_token_and_never_exposes_pin(self) -> None:
@@ -571,24 +571,40 @@ class TestBackendRelayHardening(unittest.TestCase):
         with mock.patch.object(mod, "_get_relay_token", return_value="top-secret-relay"):
             r_bad = self.client.post(
                 "/api/robot/relay/push",
-                headers={"X-Robowski-Relay-Token": "wrong"},
+                headers={"X-Robowski-Agent-Token": "wrong"},
                 json={"status": {"state": "idle"}},
             )
             self.assertEqual(r_bad.status_code, 403)
 
-            # Valid push seeds relay status with controlEnabled=True
+            # Valid push seeds relay status with controlEnabled=True and reports longPollSupported=True
             r_ok = self.client.post(
                 "/api/robot/relay/push",
-                headers={"X-Robowski-Relay-Token": "top-secret-relay"},
-                json={"status": {"state": "idle", "hardware": {"controlEnabled": True, "connected": True, "homed": True}}},
+                headers={"X-Robowski-Agent-Token": "top-secret-relay"},
+                json={"status": {"state": "idle", "hardware": {"controlEnabled": True, "connected": True, "homed": True}}, "waitSec": 0.0},
             )
             self.assertEqual(r_ok.status_code, 200)
+            self.assertTrue(r_ok.json().get("longPollSupported"))
 
-            # Queue a command from browser with PIN in a background thread so we can inspect relay/push
+            # Queue a command from browser with PIN in a background thread while a real long-poll waits
             with mock.patch.object(mod, "_get_control_pin", return_value="LabSecret99"):
+                lp_holder: dict = {}
+
+                def _long_poll() -> None:
+                    t0 = time.monotonic()
+                    lp_holder["resp"] = self.client.post(
+                        "/api/robot/relay/push",
+                        headers={"X-Robowski-Agent-Token": "top-secret-relay"},
+                        json={"status": {"state": "idle", "hardware": {"controlEnabled": True, "connected": True, "homed": True}}, "waitSec": 5.0},
+                    )
+                    lp_holder["elapsed"] = time.monotonic() - t0
+
+                lp_thread = threading.Thread(target=_long_poll, daemon=True)
+                lp_thread.start()
+                time.sleep(0.08)
+
                 cmd_resp_holder: dict = {}
 
-                def _send_cmd():
+                def _send_cmd() -> None:
                     cmd_resp_holder["resp"] = self.client.post(
                         "/api/robot/command",
                         headers={"X-Robowski-Pin": "LabSecret99"},
@@ -598,18 +614,11 @@ class TestBackendRelayHardening(unittest.TestCase):
                 t = threading.Thread(target=_send_cmd, daemon=True)
                 t.start()
 
-                # Wait briefly until queued
-                pending = None
-                for _ in range(30):
-                    push_r = self.client.post(
-                        "/api/robot/relay/push",
-                        headers={"X-Robowski-Relay-Token": "top-secret-relay"},
-                        json={"status": {"state": "idle", "hardware": {"controlEnabled": True, "connected": True, "homed": True}}},
-                    )
-                    pending = push_r.json().get("pendingCommand")
-                    if pending:
-                        break
-                    time.sleep(0.05)
+                lp_thread.join(timeout=2.0)
+                self.assertIn("resp", lp_holder)
+                self.assertEqual(lp_holder["resp"].status_code, 200)
+                self.assertLess(lp_holder["elapsed"], 1.5)
+                pending = lp_holder["resp"].json().get("pendingCommand")
 
                 self.assertIsNotNone(pending)
                 # CRITICAL: PIN must NEVER appear in the relay push payload!
@@ -630,7 +639,7 @@ class TestBackendRelayHardening(unittest.TestCase):
                 # Ack running, then post result
                 ack_r = self.client.post(
                     "/api/robot/relay/ack",
-                    headers={"X-Robowski-Relay-Token": "top-secret-relay"},
+                    headers={"X-Robowski-Agent-Token": "top-secret-relay"},
                     json={"commandId": pending["id"], "state": "running"},
                 )
                 self.assertEqual(ack_r.status_code, 200)
@@ -640,7 +649,7 @@ class TestBackendRelayHardening(unittest.TestCase):
 
                 res_r = self.client.post(
                     "/api/robot/relay/result",
-                    headers={"X-Robowski-Relay-Token": "top-secret-relay"},
+                    headers={"X-Robowski-Agent-Token": "top-secret-relay"},
                     json={
                         "commandId": pending["id"],
                         "ok": True,
@@ -665,7 +674,7 @@ class TestBackendRelayHardening(unittest.TestCase):
             # Seed online relay
             self.client.post(
                 "/api/robot/relay/push",
-                headers={"X-Robowski-Relay-Token": "top-secret-relay"},
+                headers={"X-Robowski-Agent-Token": "top-secret-relay"},
                 json={"status": {"state": "idle", "hardware": {"controlEnabled": True, "connected": True, "homed": True}}},
             )
 
@@ -1573,7 +1582,7 @@ with open({str(out_json)!r}, 'w') as f:
         self.assertIn("Clear Alarm", alarm_msg)
 
     def test_keep_alive_and_zero_ack_command_dispatch(self) -> None:
-        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         import json
 
         seen_paths: list[str] = []
@@ -1597,7 +1606,8 @@ with open({str(out_json)!r}, 'w') as f:
                 self.end_headers()
                 self.wfile.write(body)
 
-        srv = HTTPServer(("127.0.0.1", 0), _KeepAliveHandler)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _KeepAliveHandler)
+        srv.daemon_threads = True
         port = srv.server_address[1]
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
@@ -1607,24 +1617,141 @@ with open({str(out_json)!r}, 'w') as f:
                 relay_token="tok",
                 simulate=True,
             )
-            # 1. Two consecutive _post_json calls reuse the exact same HTTPConnection socket
+            # 1. Two consecutive _post_json calls reuse the exact same 'poll' HTTPConnection socket
             r1 = agent._post_json("/api/robot/relay/push", {"status": {}, "waitSec": 0.0})
-            conn1 = getattr(agent._http_local, "conn", None)
+            conn1 = agent._http_channels["poll"]["conn"]
             r2 = agent._post_json("/api/robot/relay/push", {"status": {}, "waitSec": 0.0})
-            conn2 = getattr(agent._http_local, "conn", None)
+            conn2 = agent._http_channels["poll"]["conn"]
             self.assertIsNotNone(r1)
             self.assertIsNotNone(r2)
             self.assertIsNotNone(conn1)
             self.assertIs(conn1, conn2)
 
-            # 2. _run_command_worker executes immediately with NO pre-execution /relay/ack or extra /relay/push
+            # 2. _run_command_worker executes immediately (no /relay/ack) AND reuses the SAME
+            #    'result' Keep-Alive socket even across separate worker threads!
             seen_paths.clear()
-            agent._run_command_worker("cmd-fast-1", "init_hardware", {})
-            self.assertEqual(seen_paths, ["/api/robot/relay/result"])
-            agent._close_thread_http_conn()
+            t1 = threading.Thread(target=agent._run_command_worker, args=("cmd-fast-1", "init_hardware", {}))
+            t1.start()
+            t1.join(timeout=3.0)
+            res_conn_1 = agent._http_channels["result"]["conn"]
+
+            t2 = threading.Thread(target=agent._run_command_worker, args=("cmd-fast-2", "check_tip_status", {}))
+            t2.start()
+            t2.join(timeout=3.0)
+            res_conn_2 = agent._http_channels["result"]["conn"]
+
+            self.assertEqual(seen_paths, ["/api/robot/relay/result", "/api/robot/relay/result"])
+            self.assertIsNotNone(res_conn_1)
+            self.assertIs(res_conn_1, res_conn_2)
+
+            # 3. collect_status() called twice within 5s hits the disk cache cleanly with rawLogTail intact
+            st_first = agent.collect_status()
+            st_cached = agent.collect_status()
+            self.assertIn("rawLogTail", st_first)
+            self.assertIn("rawLogTail", st_cached)
+            self.assertEqual(st_first["rawLogTail"], st_cached["rawLogTail"])
+
+            agent._close_all_http_channels()
         finally:
             srv.shutdown()
             srv.server_close()
+
+        # 4. Regression guard: verify app.py imports 'time' at module scope (prevents HTTP 500 on long-poll)
+        import ast
+
+        app_src = (Path(__file__).resolve().parent.parent / "app.py").read_text(encoding="utf-8")
+        tree = ast.parse(app_src, filename="app.py")
+        top_imports = {
+            (a.asname or a.name.split(".")[0])
+            for node in tree.body
+            if isinstance(node, ast.Import)
+            for a in node.names
+        }
+        self.assertIn("time", top_imports)
+
+    def test_low_z_calibration_jog_and_safe_lift_return(self) -> None:
+        # 1. Validation strips allow_low_z when step > 10 mm
+        v_small = robot_safety.validate_robot_command_params(
+            "move_xy_rel", {"dx": 2.0, "dy": 0, "allow_low_z": True}
+        )
+        self.assertTrue(v_small.get("allow_low_z"))
+        v_big = robot_safety.validate_robot_command_params(
+            "move_xy_rel", {"dx": 20.0, "dy": 0, "allow_low_z": True}
+        )
+        self.assertFalse(v_big.get("allow_low_z", False))
+
+        # 2. Simulated robot allows <= 10 mm calibration jog at low Z (e.g. z=1650), blocks > 10 mm
+        agent = robot_pc_agent.RobotPcAgent(
+            server_url="http://127.0.0.1:8000",
+            relay_token="tok",
+            simulate=True,
+        )
+        agent.execute_command("init-lz", "init_hardware", {}, verified_relay=True)
+        agent.execute_command("mv-p0", "move_to_container", {"plate_id": 0, "container_id": 0}, verified_relay=True)
+        agent.execute_command("z-low", "move_z", {"z": 1650}, verified_relay=True)
+
+        # Without allow_low_z, jog at low Z is blocked
+        blocked = agent.execute_command("jog-blk", "move_xy_rel", {"dx": -2.0, "dy": 0}, verified_relay=True)
+        self.assertFalse(blocked["ok"])
+        self.assertIn("safe travel height", blocked["humanMessage"].lower())
+
+        # With allow_low_z and <= 10 mm, calibration jog succeeds at z=1650
+        ok_fine = agent.execute_command(
+            "jog-ok", "move_xy_rel", {"dx": -2.0, "dy": 0, "allow_low_z": True}, verified_relay=True
+        )
+        self.assertTrue(ok_fine["ok"], ok_fine)
+        self.assertEqual(agent.hw["currentZ"], 1650)
+
+        # 3. Real gantry that enforces traverse height automatically lifts -> jogs -> dips back to z=1650
+        z_trace: list[int] = []
+
+        class _StrictRealZm:
+            ZeusTraversePosition = 880
+            minZPosition = 500
+            maxZPosition = 2200
+
+            def __init__(self) -> None:
+                self.pos = 1650
+
+            def getAbsoluteZPosition(self) -> int:
+                return self.pos
+
+            def move_zeus_to_traverse_height(self) -> None:
+                self.pos = 880
+                z_trace.append(880)
+
+            def move_z(self, z: int) -> None:
+                self.pos = int(z)
+                z_trace.append(int(z))
+
+        class _StrictRealGt:
+            max_x = -440.0
+            max_y = -420.0
+
+            def __init__(self, zm: _StrictRealZm) -> None:
+                self.zm = zm
+                self.xy = [-100.0, -100.0]
+
+            def move_xy_rel(self, delta: tuple[float, float]) -> None:
+                if self.zm.pos > 880:
+                    raise RuntimeError("Zeus is not at safe traverse height!")
+                self.xy = [self.xy[0] + delta[0], self.xy[1] + delta[1]]
+
+        strict_zm = _StrictRealZm()
+        strict_gt = _StrictRealGt(strict_zm)
+        agent.hw["zm"] = strict_zm
+        agent.hw["gt"] = strict_gt
+        agent.hw["currentXY"] = [-100.0, -100.0]
+        agent.hw["currentZ"] = 1650
+
+        res_auto = agent.execute_command(
+            "jog-auto", "move_xy_rel", {"dx": -1.5, "dy": 0.5, "allow_low_z": True}, verified_relay=True
+        )
+        self.assertTrue(res_auto["ok"], res_auto)
+        self.assertEqual(z_trace, [880, 1650])
+        self.assertEqual(strict_gt.xy, [-101.5, -99.5])
+        self.assertEqual(agent.hw["currentZ"], 1650)
+        self.assertIn("dipped back to z = 1650", res_auto["humanMessage"])
 
 
 if __name__ == "__main__":

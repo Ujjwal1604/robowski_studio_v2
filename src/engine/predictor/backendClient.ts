@@ -775,6 +775,7 @@ export interface RobotLiveStatus {
   relaySource?: string;
   agentOnline?: boolean;
   agentLastSeenSecondsAgo?: number;
+  simAgentManaged?: boolean;
 }
 
 export interface RobotCommandResult {
@@ -828,6 +829,10 @@ export async function sendRobotCommand(
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (controlPin) headers['X-Robowski-Pin'] = controlPin;
     const isLongCmd =
+      command === 'init_hardware' ||
+      command === 'home_xy' ||
+      command === 'check_liquid_level' ||
+      command === 'balance_read' ||
       command === 'nanodrop_wash_cycle' ||
       command === 'nanodrop_flush' ||
       command === 'nanodrop_dry' ||
@@ -899,5 +904,76 @@ export async function cancelQueuedRobotCommand(
     };
   } catch {
     return { ok: false, humanMessage: 'Could not reach the Lab PC server to cancel.' };
+  }
+}
+
+export async function startSimulatedRobotAgent(
+  hood?: string,
+  overrideUrl?: string,
+  controlPin?: string
+): Promise<{ ok: boolean; running?: boolean; humanMessage: string }> {
+  const url = (overrideUrl ?? getPythonBackendUrl()).trim().replace(/\/+$/, '');
+  if (!url) {
+    return { ok: false, humanMessage: 'Lab PC server is not connected. Connect it in the top bar first.' };
+  }
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (controlPin) headers['X-Robowski-Pin'] = controlPin;
+    const resp = await fetchWithTimeout(
+      `${url}/api/robot/sim-agent/start`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ hood: hood || null }),
+      },
+      10000
+    );
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok) {
+      return {
+        ok: false,
+        humanMessage: data?.detail || data?.humanMessage || `Could not start Virtual Robot PC (HTTP ${resp.status}).`,
+      };
+    }
+    return {
+      ok: true,
+      running: Boolean(data?.running ?? true),
+      humanMessage: data?.humanMessage || 'Virtual Robot PC started.',
+    };
+  } catch {
+    return { ok: false, humanMessage: 'Could not reach the Lab PC server to start the Virtual Robot PC.' };
+  }
+}
+
+export async function stopSimulatedRobotAgent(
+  overrideUrl?: string,
+  controlPin?: string
+): Promise<{ ok: boolean; running?: boolean; humanMessage: string }> {
+  const url = (overrideUrl ?? getPythonBackendUrl()).trim().replace(/\/+$/, '');
+  if (!url) {
+    return { ok: false, humanMessage: 'Lab PC server is not connected.' };
+  }
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (controlPin) headers['X-Robowski-Pin'] = controlPin;
+    const resp = await fetchWithTimeout(
+      `${url}/api/robot/sim-agent/stop`,
+      { method: 'POST', headers },
+      8000
+    );
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok) {
+      return {
+        ok: false,
+        humanMessage: data?.detail || data?.humanMessage || `Could not stop Virtual Robot PC (HTTP ${resp.status}).`,
+      };
+    }
+    return {
+      ok: true,
+      running: false,
+      humanMessage: data?.humanMessage || 'Virtual Robot PC stopped.',
+    };
+  } catch {
+    return { ok: false, humanMessage: 'Could not reach the Lab PC server to stop the Virtual Robot PC.' };
   }
 }

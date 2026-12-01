@@ -23,6 +23,7 @@ import {
   type DeconvolutionReference,
   type ParsedNanoDropDataset,
 } from '../../utils/nanodropParser';
+import { NumericInput } from './NumericInput';
 
 const CURVE_COLORS = [
   '#2563eb',
@@ -697,10 +698,11 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
                   <span style={{ fontSize: '12px', color: 'var(--mut)' }}>Range (nm):</span>
-                  <input
-                    type="number"
+                  <NumericInput
+                    min={150}
+                    max={1100}
                     value={minNm}
-                    onChange={(e) => setMinNm(Number(e.target.value) || 190)}
+                    onChange={(v) => setMinNm(v)}
                     className="mono"
                     style={{
                       width: '68px',
@@ -714,10 +716,11 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
                     }}
                   />
                   <span style={{ fontSize: '12px', color: 'var(--mut)' }}>–</span>
-                  <input
-                    type="number"
+                  <NumericInput
+                    min={150}
+                    max={1100}
                     value={maxNm}
-                    onChange={(e) => setMaxNm(Number(e.target.value) || 850)}
+                    onChange={(v) => setMaxNm(v)}
                     className="mono"
                     style={{
                       width: '68px',

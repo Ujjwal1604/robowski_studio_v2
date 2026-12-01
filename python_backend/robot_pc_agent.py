@@ -24,6 +24,7 @@ import base64
 import copy
 import hmac
 import http.client
+import inspect
 import json
 import math
 import os
@@ -272,10 +273,16 @@ class _SimGantry:
         self.max_y = -420.0
         self.arm_position = "out"
 
-    def _check_safe_xy(self, x: float, y: float, ensure_traverse_height: bool = False) -> None:
+    def _check_safe_xy(
+        self,
+        x: float,
+        y: float,
+        ensure_traverse_height: bool = False,
+        allow_low_z: bool = False,
+    ) -> None:
         if ensure_traverse_height:
             self.zm.move_zeus_to_traverse_height()
-        if self.zm.pos > 950:
+        if not allow_low_z and self.zm.pos > 950:
             raise RuntimeError(
                 f"[SIM] Sideways XY crash prevented: Z={self.zm.pos} is below safe traverse height (880). Lift arm first."
             )
@@ -297,13 +304,14 @@ class _SimGantry:
     def move_to_xy(self, xy: Any) -> None:
         self.move_xy(xy, ensure_traverse_height=True)
 
-    def move_xy_relative(self, dx: float, dy: float) -> None:
+    def move_xy_relative(self, dx: float, dy: float, allow_low_z: bool = False) -> None:
         nx, ny = self.xy[0] + float(dx), self.xy[1] + float(dy)
-        self._check_safe_xy(nx, ny, ensure_traverse_height=False)
+        safe_fine = bool(allow_low_z and abs(float(dx)) <= 10.0 and abs(float(dy)) <= 10.0)
+        self._check_safe_xy(nx, ny, ensure_traverse_height=False, allow_low_z=safe_fine)
         self.xy = [round(nx, 3), round(ny, 3)]
 
-    def move_xy_rel(self, delta: Any) -> None:
-        self.move_xy_relative(float(delta[0]), float(delta[1]))
+    def move_xy_rel(self, delta: Any, allow_low_z: bool = False) -> None:
+        self.move_xy_relative(float(delta[0]), float(delta[1]), allow_low_z=allow_low_z)
 
     def move_to_trash_bin(self) -> None:
         self.move_xy([-380.0, -160.0], ensure_traverse_height=True)
@@ -476,7 +484,10 @@ class RobotPcAgent:
         self._disk_scan_cache_mono: float = 0.0
         self._disk_scan_cache_req: Optional[str] = None
         self._disk_scan_cache: Optional[Dict[str, Any]] = None
-        self._http_local = threading.local()
+        self._http_channels: Dict[str, Dict[str, Any]] = {
+            "poll": {"lock": threading.Lock(), "conn": None, "target": None},
+            "result": {"lock": threading.Lock(), "conn": None, "target": None},
+        }
         self._ssl_ctx = ssl.create_default_context()
         self.hw: Dict[str, Any] = {
             "zm": None,
@@ -1115,6 +1126,7 @@ class RobotPcAgent:
             available_runs = cached["available_runs"]
             active_run = cached["active_run"]
             recent_activity = cached["recent_activity"]
+            raw_tail = cached["raw_tail"]
             last_updated_iso = cached["last_updated_iso"]
             seconds_ago = cached["seconds_ago"]
         else:
@@ -1155,6 +1167,7 @@ class RobotPcAgent:
                 "available_runs": available_runs,
                 "active_run": active_run,
                 "recent_activity": recent_activity,
+                "raw_tail": raw_tail,
                 "last_updated_iso": last_updated_iso,
                 "seconds_ago": seconds_ago,
             }
@@ -3743,15 +3756,82 @@ class RobotPcAgent:
                 elif cmd == "move_xy_rel":
                     dx = float(params["dx"])
                     dy = float(params["dy"])
+                    allow_low_z = bool(params.get("allow_low_z")) and abs(dx) <= 10.0 and abs(dy) <= 10.0
                     self._check_xy_soft_limits(gt, dx, dy)
-                    gt.move_xy_rel((dx, dy))
+                    lifted_and_returned_z: Optional[int] = None
+                    if isinstance(gt, _SimGantry):
+                        gt.move_xy_rel((dx, dy), allow_low_z=allow_low_z)
+                    else:
+                        trav_z = int(getattr(zm, "ZeusTraversePosition", 880) or 880)
+                        cur_z = int(getattr(zm, "pos", None) or self.hw.get("currentZ") or trav_z)
+                        try:
+                            # If real pipetter.py accepts an override kwarg on move_xy_rel, move directly without lifting
+                            rel_kwargs: Dict[str, Any] = {}
+                            if allow_low_z:
+                                try:
+                                    sig_params = inspect.signature(gt.move_xy_rel).parameters
+                                    if "ensure_traverse_height" in sig_params:
+                                        rel_kwargs["ensure_traverse_height"] = False
+                                    elif "check_traverse_height" in sig_params:
+                                        rel_kwargs["check_traverse_height"] = False
+                                except Exception:
+                                    pass
+                            gt.move_xy_rel((dx, dy), **rel_kwargs)
+                        except Exception as jog_exc:
+                            low_err = str(jog_exc).lower()
+                            is_traverse_err = "traverse" in low_err or ("height" in low_err and ("safe" in low_err or "z" in low_err))
+                            if allow_low_z and is_traverse_err:
+                                # Next try gt.move_xy([x+dx, y+dy], ensure_traverse_height=False) so fine calibration
+                                # jogs move horizontally right above the well rim without lifting (just like manual GRBL).
+                                moved_direct = False
+                                cur_xy_now = self._read_gantry_xy(gt)
+                                if cur_xy_now is not None and hasattr(gt, "move_xy"):
+                                    try:
+                                        mxy_params = inspect.signature(gt.move_xy).parameters
+                                        if "ensure_traverse_height" in mxy_params:
+                                            gt.move_xy(
+                                                [round(cur_xy_now[0] + dx, 3), round(cur_xy_now[1] + dy, 3)],
+                                                ensure_traverse_height=False,
+                                            )
+                                            moved_direct = True
+                                    except Exception:
+                                        moved_direct = False
+                                if not moved_direct:
+                                    # Final fallback if pipetter.py strictly enforces z <= traverse on every XY method:
+                                    # safely lift to traverse, jog XY, then dip right back to cur_z to check alignment.
+                                    prev_z = cur_z
+                                    try:
+                                        live_z = zm.getAbsoluteZPosition() if hasattr(zm, "getAbsoluteZPosition") else None
+                                        if isinstance(live_z, (int, float)) and int(live_z) > trav_z:
+                                            prev_z = int(live_z)
+                                    except Exception:
+                                        pass
+                                    zm.move_zeus_to_traverse_height()
+                                    self.hw["currentZ"] = trav_z
+                                    gt.move_xy_rel((dx, dy))
+                                    if prev_z > trav_z + 20:
+                                        min_z = int(getattr(zm, "minZPosition", 500) or 500)
+                                        max_z = min(2200, int(getattr(zm, "maxZPosition", 2200) or 2200))
+                                        safe_prev_z = max(min_z, min(max_z, prev_z))
+                                        zm.move_z(safe_prev_z)
+                                        self.hw["currentZ"] = safe_prev_z
+                                        lifted_and_returned_z = safe_prev_z
+                            else:
+                                raise
                     cur_xy = self.hw.get("currentXY")
                     if isinstance(cur_xy, list) and len(cur_xy) == 2:
                         self.hw["currentXY"] = [round(float(cur_xy[0]) + dx, 3), round(float(cur_xy[1]) + dy, 3)]
                     self._read_gantry_xy(gt)
                     result_data["xy"] = self.hw.get("currentXY")
+                    result_data["zPosition"] = self.hw.get("currentZ")
                     self.hw["currentPosition"] = f"Jogged ({dx:+.1f}, {dy:+.1f}) mm"
-                    msg = f"Moved arm by X {dx:+.1f} mm, Y {dy:+.1f} mm."
+                    if lifted_and_returned_z is not None:
+                        msg = (
+                            f"Lifted safely, jogged X {dx:+.1f} mm, Y {dy:+.1f} mm, "
+                            f"and dipped back to z = {lifted_and_returned_z} ({lifted_and_returned_z / 10:.1f} mm)."
+                        )
+                    else:
+                        msg = f"Moved arm by X {dx:+.1f} mm, Y {dy:+.1f} mm."
                 elif cmd == "move_z":
                     min_z = int(getattr(zm, "minZPosition", 500) or 500)
                     max_z = min(2200, int(getattr(zm, "maxZPosition", 2200) or 2200))
@@ -3889,22 +3969,30 @@ class RobotPcAgent:
             # so skipping a pre-execution /relay/ack HTTP round-trip saves 200-600 ms per click!
             res = self.execute_command(cmd_id, cmd, params, verified_relay=True)
             # /relay/result already updates _RELAY_STATE["status"]["hardware"] and wakes the browser
-            self._post_json("/api/robot/relay/result", res, timeout=10.0)
+            self._post_json("/api/robot/relay/result", res, timeout=10.0, channel="result")
         finally:
             if self._active_cmd_id == cmd_id:
                 self._active_cmd_id = None
 
-    def _close_thread_http_conn(self) -> None:
-        conn = getattr(self._http_local, "conn", None)
+    def _close_http_channel(self, channel: str = "poll") -> None:
+        slot = self._http_channels.get(channel)
+        if not slot:
+            return
+        conn = slot.get("conn")
         if conn is not None:
             try:
                 conn.close()
             except Exception:
                 pass
-            self._http_local.conn = None
-            self._http_local.target = None
+            slot["conn"] = None
+            slot["target"] = None
 
-    def _get_thread_http_conn(self, timeout: float) -> Tuple[http.client.HTTPConnection, str]:
+    def _close_all_http_channels(self) -> None:
+        for ch_name, slot in self._http_channels.items():
+            with slot["lock"]:
+                self._close_http_channel(ch_name)
+
+    def _get_channel_http_conn_locked(self, channel: str, timeout: float) -> Tuple[http.client.HTTPConnection, str]:
         parsed = urllib.parse.urlsplit(self.server_url)
         scheme = (parsed.scheme or "http").lower()
         host = parsed.hostname or "127.0.0.1"
@@ -3912,17 +4000,18 @@ class RobotPcAgent:
         base_path = (parsed.path or "").rstrip("/")
         target_key = (scheme, host, port)
 
-        conn: Optional[http.client.HTTPConnection] = getattr(self._http_local, "conn", None)
-        if conn is not None and getattr(self._http_local, "target", None) == target_key:
+        slot = self._http_channels[channel]
+        conn: Optional[http.client.HTTPConnection] = slot.get("conn")
+        if conn is not None and slot.get("target") == target_key:
             conn.timeout = timeout
             if conn.sock is not None:
                 try:
                     conn.sock.settimeout(timeout)
                 except OSError:
-                    self._close_thread_http_conn()
+                    self._close_http_channel(channel)
                     conn = None
         else:
-            self._close_thread_http_conn()
+            self._close_http_channel(channel)
             conn = None
 
         if conn is None:
@@ -3936,11 +4025,19 @@ class RobotPcAgent:
                     conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 except OSError:
                     pass
-            self._http_local.conn = conn
-            self._http_local.target = target_key
+            slot["conn"] = conn
+            slot["target"] = target_key
         return conn, base_path
 
-    def _post_json(self, path: str, body: Dict[str, Any], timeout: float = 8.0) -> Optional[Dict[str, Any]]:
+    def _post_json(
+        self,
+        path: str,
+        body: Dict[str, Any],
+        timeout: float = 8.0,
+        channel: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        ch = channel or ("poll" if path.endswith("/relay/push") else "result")
+        slot = self._http_channels[ch]
         data = json.dumps(body).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
@@ -3950,31 +4047,32 @@ class RobotPcAgent:
         if self.relay_token:
             headers["X-Robowski-Agent-Token"] = self.relay_token
 
-        # Reuse a persistent Keep-Alive TCP/TLS socket per thread to avoid 200-600 ms
-        # handshake overhead on every command; retry once transparently if the peer closed an idle socket.
-        for attempt in range(2):
-            reused = getattr(self._http_local, "conn", None) is not None
-            try:
-                conn, base_path = self._get_thread_http_conn(timeout=timeout)
-                req_path = f"{base_path}{path}"
-                conn.request("POST", req_path, body=data, headers=headers)
-                resp = conn.getresponse()
-                raw = resp.read().decode("utf-8", errors="replace")
-                status = resp.status
-                will_close = resp.will_close
-                if will_close or status >= 500:
-                    self._close_thread_http_conn()
-                if 200 <= status < 300:
-                    self._last_post_error = ""
-                    return json.loads(raw) if raw else {}
-                self._last_post_error = f"HTTP {status} {resp.reason}"
-                return None
-            except (http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
-                self._close_thread_http_conn()
-                if attempt == 0 and reused and not isinstance(exc, ValueError):
-                    continue
-                self._last_post_error = str(exc)
-                return None
+        # Reuse persistent Keep-Alive TCP/TLS sockets per channel ('poll' and 'result') so
+        # neither long-polling nor command results pay TCP/TLS handshake overhead across commands.
+        with slot["lock"]:
+            for attempt in range(2):
+                reused = slot.get("conn") is not None
+                try:
+                    conn, base_path = self._get_channel_http_conn_locked(ch, timeout=timeout)
+                    req_path = f"{base_path}{path}"
+                    conn.request("POST", req_path, body=data, headers=headers)
+                    resp = conn.getresponse()
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    status = resp.status
+                    will_close = resp.will_close
+                    if will_close or status >= 500:
+                        self._close_http_channel(ch)
+                    if 200 <= status < 300:
+                        self._last_post_error = ""
+                        return json.loads(raw) if raw else {}
+                    self._last_post_error = f"HTTP {status} {resp.reason}"
+                    return None
+                except (http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
+                    self._close_http_channel(ch)
+                    if attempt == 0 and reused and not isinstance(exc, ValueError):
+                        continue
+                    self._last_post_error = str(exc)
+                    return None
         return None
 
     def run_forever(self) -> None:
@@ -4174,6 +4272,7 @@ class RobotPcAgent:
                 self._cmd_thread.join(timeout=5.0)
             if self.hw.get("connected") or self.hw.get("nanodropConnected"):
                 self._disconnect_hardware("Stopped cleanly (USB free)")
+            self._close_all_http_channels()
             for f in (pid_file, stop_flag):
                 try:
                     if f.exists():

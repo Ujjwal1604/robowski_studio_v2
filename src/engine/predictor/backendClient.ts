@@ -580,17 +580,23 @@ export interface RobotStockLiveLevel {
 export interface RobotRunProgress {
   fileName: string;
   relativePath: string;
+  sheetName?: string;
   updatedIso: string;
   totalVials: number;
   completedVials: number;
   inProgressVials: number;
   notStartedVials: number;
+  reagentStepsDone?: number;
+  reagentStepsTotal?: number;
+  hasStatusColumn?: boolean;
+  hasFullStatusColumn?: boolean;
   percentComplete: number;
   plateBarcode?: string | null;
   dilutionBarcodes?: string[];
   reactionDurationHours?: number | null;
   substances: RobotSubstanceProgress[];
   wellStates: Array<'completed' | 'in_progress' | 'not_started'>;
+  wellDetails?: string[];
   stocks: RobotStockLiveLevel[];
 }
 
@@ -881,6 +887,13 @@ export async function sendRobotCommand(
     const isLongCmd =
       command === 'init_hardware' ||
       command === 'home_xy' ||
+      command === 'move_idle' ||
+      command === 'move_to_trash' ||
+      command === 'move_to_balance' ||
+      command === 'move_to_nanodrop' ||
+      command === 'pick_tip' ||
+      command === 'discard_tip' ||
+      command === 'change_tip' ||
       command === 'check_liquid_level' ||
       command === 'balance_read' ||
       command === 'nanodrop_wash_cycle' ||

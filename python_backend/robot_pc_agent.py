@@ -20,11 +20,13 @@ How it finds your active Excel run:
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import copy
 import hmac
 import http.client
 import inspect
+import io
 import json
 import math
 import os
@@ -488,8 +490,8 @@ class RobotPcAgent:
         self._disk_scan_cache_req: Optional[str] = None
         self._disk_scan_cache: Optional[Dict[str, Any]] = None
         self._http_channels: Dict[str, Dict[str, Any]] = {
-            "poll": {"lock": threading.Lock(), "conn": None, "target": None},
-            "result": {"lock": threading.Lock(), "conn": None, "target": None},
+            "poll": {"lock": threading.Lock(), "conn": None, "target": None, "lastUsedMono": 0.0},
+            "result": {"lock": threading.Lock(), "conn": None, "target": None, "lastUsedMono": 0.0},
         }
         self._ssl_ctx = ssl.create_default_context()
         self.hw: Dict[str, Any] = {
@@ -1000,13 +1002,95 @@ class RobotPcAgent:
                 pass
         return None
 
+    @staticmethod
+    def _parse_full_status_dict(raw_val: Any) -> Optional[Dict[str, Any]]:
+        """Parses Robowski's full_status cell whether stored as JSON or a Python dict repr (single quotes, None, Timestamp, nan)."""
+        if isinstance(raw_val, dict):
+            return raw_val
+        if raw_val is None:
+            return None
+        text = str(raw_val).strip()
+        if not text or text.lower() in {"nan", "none", "null", "{}"}:
+            return None
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+        try:
+            parsed = ast.literal_eval(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+        # Handle pandas Timestamp('...'), datetime.datetime(...), np.float64(...), bare nan/NaN
+        try:
+            sanitized = re.sub(r"Timestamp\(([^)]*)\)", r"\1", text)
+            sanitized = re.sub(r"datetime\.datetime\([^)]*\)", "'timestamp'", sanitized)
+            sanitized = re.sub(r"np\.[a-zA-Z0-9_]+\(([^)]*)\)", r"\1", sanitized)
+            sanitized = re.sub(r"\b(?:nan|NaN|NaT)\b", "None", sanitized)
+            parsed = ast.literal_eval(sanitized)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _classify_step_state(val: Any) -> str:
+        """Normalizes a reagent/vial status value to 'completed' | 'in_progress' | 'skipped' | 'not_started'."""
+        if isinstance(val, (list, tuple)):
+            val = val[0] if val else ""
+        if isinstance(val, dict):
+            val = val.get("status") if "status" in val else val.get("state", "")
+        if isinstance(val, bool):
+            return "completed" if val else "not_started"
+        s = str(val if val is not None else "").strip().lower()
+        if s in {"completed", "complete", "done", "finished", "dispensed", "reacted", "ok", "success", "true", "1", "yes"}:
+            return "completed"
+        if s in {"skipped", "skip", "not_needed", "zero", "empty", "n/a", "na"}:
+            return "skipped"
+        if s in {
+            "in_progress",
+            "in progress",
+            "running",
+            "started",
+            "partial",
+            "pipetting",
+            "aspirating",
+            "dispensing",
+            "working",
+            "active",
+            "ongoing",
+        }:
+            return "in_progress"
+        return "not_started"
+
     def _parse_run_xlsx(self, xlsx_path: Path, base_dir: Optional[Path]) -> Optional[Dict[str, Any]]:
         if openpyxl is None:
             return None
-        try:
-            wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=True)
-        except Exception:
+        # Read bytes into memory with short retry so Windows never holds a file lock while main.py saves
+        raw_bytes: Optional[bytes] = None
+        for attempt in range(3):
+            try:
+                raw_bytes = xlsx_path.read_bytes()
+                if raw_bytes:
+                    break
+            except OSError:
+                if attempt < 2:
+                    time.sleep(0.12)
+        if not raw_bytes:
             return None
+        try:
+            wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+        except Exception:
+            # One retry in case main.py was mid-flush when we read bytes
+            time.sleep(0.15)
+            try:
+                wb = openpyxl.load_workbook(io.BytesIO(xlsx_path.read_bytes()), read_only=True, data_only=True)
+            except Exception:
+                return None
         try:
             sheet_name = None
             for cand in ("reactions_with_run_info", "reactions"):
@@ -1023,66 +1107,167 @@ class RobotPcAgent:
                 return None
             headers = [str(h).strip() if h is not None else "" for h in header_row]
             h_idx = {h: i for i, h in enumerate(headers) if h}
-            vol_subs = [h[4:] for h in headers if h.startswith("vol#") and len(h) > 4]
+            h_lower = {h.lower(): i for i, h in enumerate(headers) if h}
+            vol_subs = [h[4:].strip() for h in headers if h.lower().startswith("vol#") and len(h) > 4]
+            vol_col_by_sub = {h[4:].strip().lower(): i for i, h in enumerate(headers) if h.lower().startswith("vol#") and len(h) > 4}
+            status_col_by_sub = {
+                h.split("#", 1)[1].strip().lower(): i
+                for i, h in enumerate(headers)
+                if "#" in h and h.split("#", 1)[0].strip().lower() in {"status", "done", "state"}
+            }
+            canonical_sub_name = {s.lower(): s for s in vol_subs}
+
+            status_col = next(
+                (h_lower[k] for k in ("status", "reaction_status", "run_status", "pipetting_status", "state") if k in h_lower),
+                None,
+            )
+            full_status_col = next(
+                (h_lower[k] for k in ("full_status", "fullstatus", "detailed_status") if k in h_lower),
+                None,
+            )
+            barcode_col = h_lower.get("plate_barcode")
+            dil_barcode_col = h_lower.get("plate_barcodes_for_dilution")
+            dur_col = h_lower.get("reaction_duration")
 
             total_vials = completed_vials = in_progress_vials = not_started_vials = 0
+            reagent_steps_done = 0
+            reagent_steps_total = 0
             well_states: List[str] = []
+            well_details: List[str] = []
             sub_done: Dict[str, int] = {s: 0 for s in vol_subs}
             sub_total: Dict[str, int] = {s: 0 for s in vol_subs}
+            extra_sub_order: List[str] = []
             plate_barcode: Optional[str] = None
             dilution_barcodes: List[str] = []
             reaction_duration: Optional[float] = None
+            any_full_status_found = False
 
             for row in rows_iter:
-                if row is None or all(v is None for v in row):
+                if row is None or all(v is None or str(v).strip() == "" for v in row):
                     continue
                 total_vials += 1
-                raw_status = (
-                    str(row[h_idx["status"]]).strip().lower()
-                    if "status" in h_idx and h_idx["status"] < len(row) and row[h_idx["status"]] is not None
-                    else "not_started"
-                )
-                if raw_status == "completed":
-                    completed_vials += 1
-                    well_states.append("completed")
-                elif raw_status in {"in_progress", "running", "partial"}:
-                    in_progress_vials += 1
-                    well_states.append("in_progress")
-                else:
-                    not_started_vials += 1
-                    well_states.append("not_started")
 
-                if plate_barcode is None and "plate_barcode" in h_idx and h_idx["plate_barcode"] < len(row):
-                    val = row[h_idx["plate_barcode"]]
+                if plate_barcode is None and barcode_col is not None and barcode_col < len(row):
+                    val = row[barcode_col]
                     if val is not None and str(val).strip():
                         plate_barcode = str(val).strip()
 
-                if not dilution_barcodes and "plate_barcodes_for_dilution" in h_idx:
-                    idx = h_idx["plate_barcodes_for_dilution"]
-                    if idx < len(row) and row[idx] is not None:
-                        s_val = str(row[idx]).strip()
+                if not dilution_barcodes and dil_barcode_col is not None and dil_barcode_col < len(row):
+                    if row[dil_barcode_col] is not None:
+                        s_val = str(row[dil_barcode_col]).strip()
                         if s_val:
-                            dilution_barcodes = [p.strip() for p in re.split(r"[,;|\s]+", s_val) if p.strip()]
+                            dilution_barcodes = [p.strip(" []'\"") for p in re.split(r"[,;|\s]+", s_val) if p.strip(" []'\"")]
 
-                if reaction_duration is None and "reaction_duration" in h_idx:
-                    idx = h_idx["reaction_duration"]
-                    if idx < len(row) and row[idx] is not None:
+                if reaction_duration is None and dur_col is not None and dur_col < len(row):
+                    if row[dur_col] is not None:
                         try:
-                            reaction_duration = float(row[idx])
+                            reaction_duration = float(row[dur_col])
                         except (TypeError, ValueError):
                             pass
 
-                if "full_status" in h_idx and h_idx["full_status"] < len(row) and row[h_idx["full_status"]]:
-                    try:
-                        fs = json.loads(str(row[h_idx["full_status"]]))
-                        if isinstance(fs, dict):
-                            for s_name, s_val in fs.items():
-                                st = s_val[0] if isinstance(s_val, list) and s_val else s_val
-                                sub_total[s_name] = sub_total.get(s_name, 0) + 1
-                                if str(st).lower() == "completed":
-                                    sub_done[s_name] = sub_done.get(s_name, 0) + 1
-                    except Exception:
-                        pass
+                # Track expected non-zero reagent additions from vol# columns
+                row_nonzero_subs: List[str] = []
+                for s_name in vol_subs:
+                    ci = vol_col_by_sub.get(s_name.lower())
+                    if ci is not None and ci < len(row) and row[ci] is not None:
+                        try:
+                            if float(row[ci]) > 0.0:
+                                row_nonzero_subs.append(s_name)
+                        except (TypeError, ValueError):
+                            pass
+
+                raw_status_val = row[status_col] if (status_col is not None and status_col < len(row)) else None
+                col_state = self._classify_step_state(raw_status_val)
+
+                # Parse per-reagent progress from full_status (JSON or Python dict repr) or status#<sub_name>
+                fs_raw = row[full_status_col] if (full_status_col is not None and full_status_col < len(row)) else None
+                fs = self._parse_full_status_dict(fs_raw)
+
+                done_here = 0
+                active_here = 0
+                req_here = 0
+                done_names_here: List[str] = []
+
+                if isinstance(fs, dict) and fs:
+                    any_full_status_found = True
+                    for raw_k, s_val in fs.items():
+                        k_clean = str(raw_k).strip()
+                        if k_clean.lower().startswith("vol#"):
+                            k_clean = k_clean[4:].strip()
+                        if not k_clean:
+                            continue
+                        canon = canonical_sub_name.get(k_clean.lower(), k_clean)
+                        if canon not in sub_total:
+                            sub_total[canon] = 0
+                            sub_done[canon] = 0
+                            extra_sub_order.append(canon)
+                        st = self._classify_step_state(s_val)
+                        if st == "skipped":
+                            continue
+                        req_here += 1
+                        sub_total[canon] = sub_total.get(canon, 0) + 1
+                        if st == "completed":
+                            done_here += 1
+                            sub_done[canon] = sub_done.get(canon, 0) + 1
+                            done_names_here.append(canon)
+                        elif st == "in_progress":
+                            active_here += 1
+                elif status_col_by_sub:
+                    any_full_status_found = True
+                    for sub_low, ci in status_col_by_sub.items():
+                        if ci >= len(row) or row[ci] is None:
+                            continue
+                        canon = canonical_sub_name.get(sub_low, sub_low)
+                        if canon not in sub_total:
+                            sub_total[canon] = 0
+                            sub_done[canon] = 0
+                            extra_sub_order.append(canon)
+                        st = self._classify_step_state(row[ci])
+                        if st == "skipped":
+                            continue
+                        req_here += 1
+                        sub_total[canon] = sub_total.get(canon, 0) + 1
+                        if st == "completed":
+                            done_here += 1
+                            sub_done[canon] = sub_done.get(canon, 0) + 1
+                            done_names_here.append(canon)
+                        elif st == "in_progress":
+                            active_here += 1
+                else:
+                    # No full_status populated on this row — count non-zero vol# totals and infer from row status if completed
+                    for s_name in row_nonzero_subs:
+                        sub_total[s_name] = sub_total.get(s_name, 0) + 1
+                        if col_state == "completed":
+                            sub_done[s_name] = sub_done.get(s_name, 0) + 1
+
+                if req_here > 0:
+                    reagent_steps_total += req_here
+                    reagent_steps_done += done_here
+                    if done_here >= req_here:
+                        w_state = "completed"
+                    elif done_here > 0 or active_here > 0:
+                        w_state = "in_progress"
+                    elif col_state in {"completed", "in_progress"}:
+                        w_state = col_state
+                    else:
+                        w_state = "not_started"
+                    detail_str = f"{done_here}/{req_here} reagents"
+                    if done_names_here and done_here < req_here:
+                        detail_str += f" ({', '.join(done_names_here[:4])})"
+                    well_details.append(detail_str)
+                else:
+                    w_state = col_state if col_state in {"completed", "in_progress"} else "not_started"
+                    well_details.append(
+                        "Finished" if w_state == "completed" else ("In progress" if w_state == "in_progress" else "Waiting")
+                    )
+
+                if w_state == "completed":
+                    completed_vials += 1
+                elif w_state == "in_progress":
+                    in_progress_vials += 1
+                else:
+                    not_started_vials += 1
+                well_states.append(w_state)
 
             stocks_live: List[Dict[str, Any]] = []
             if "stock_solutions" in wb.sheetnames:
@@ -1133,7 +1318,8 @@ class RobotPcAgent:
                         )
 
             substances = []
-            for s_name in (vol_subs or list(sub_done.keys())):
+            ordered_subs = list(vol_subs) + [s for s in extra_sub_order if s not in vol_subs]
+            for s_name in ordered_subs:
                 tot = max(sub_total.get(s_name, 0), sub_done.get(s_name, 0))
                 dn = sub_done.get(s_name, 0)
                 if tot <= 0:
@@ -1142,11 +1328,13 @@ class RobotPcAgent:
                     {"substance": s_name, "completed": dn, "total": tot, "percent": round((dn / tot) * 100.0, 1)}
                 )
 
-            pct_complete = (
-                round(((completed_vials + 0.5 * in_progress_vials) / total_vials) * 100.0, 1)
-                if total_vials > 0
-                else 0.0
-            )
+            if reagent_steps_total > 0:
+                pct_complete = round(min(100.0, (reagent_steps_done / reagent_steps_total) * 100.0), 1)
+            elif total_vials > 0:
+                pct_complete = round(((completed_vials + 0.5 * in_progress_vials) / total_vials) * 100.0, 1)
+            else:
+                pct_complete = 0.0
+
             try:
                 rel = str(xlsx_path.resolve().relative_to(base_dir.resolve())).replace("\\", "/") if base_dir else xlsx_path.name
             except ValueError:
@@ -1155,17 +1343,23 @@ class RobotPcAgent:
             return {
                 "fileName": xlsx_path.name,
                 "relativePath": rel,
+                "sheetName": sheet_name,
                 "updatedIso": datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat(),
                 "totalVials": total_vials,
                 "completedVials": completed_vials,
                 "inProgressVials": in_progress_vials,
                 "notStartedVials": not_started_vials,
+                "reagentStepsDone": reagent_steps_done,
+                "reagentStepsTotal": reagent_steps_total,
+                "hasStatusColumn": status_col is not None,
+                "hasFullStatusColumn": (full_status_col is not None) or any_full_status_found,
                 "percentComplete": pct_complete,
                 "plateBarcode": plate_barcode,
                 "dilutionBarcodes": dilution_barcodes,
                 "reactionDurationHours": reaction_duration,
                 "substances": substances,
                 "wellStates": well_states[:162],
+                "wellDetails": well_details[:162],
                 "stocks": stocks_live,
             }
         finally:
@@ -1332,6 +1526,25 @@ class RobotPcAgent:
             and self._disk_scan_cache_req == self.requested_run_path
             and (now_mono - self._disk_scan_cache_mono) < 5.0
         )
+        # Immediately invalidate cache if the watched .xlsx or .log file changed on disk!
+        if cache_valid and self._disk_scan_cache is not None:
+            cached_t = self._disk_scan_cache.get("target_path")
+            cached_tm = self._disk_scan_cache.get("target_mtime")
+            if isinstance(cached_t, Path):
+                try:
+                    if cached_t.stat().st_mtime != cached_tm:
+                        cache_valid = False
+                except OSError:
+                    cache_valid = False
+            cached_lf = self._disk_scan_cache.get("log_file")
+            cached_lm = self._disk_scan_cache.get("log_mtime")
+            if cache_valid and isinstance(cached_lf, Path):
+                try:
+                    if cached_lf.stat().st_mtime != cached_lm:
+                        cache_valid = False
+                except OSError:
+                    cache_valid = False
+
         if cache_valid and self._disk_scan_cache is not None:
             cached = self._disk_scan_cache
             log_file = cached["log_file"]
@@ -1344,6 +1557,7 @@ class RobotPcAgent:
             seconds_ago = cached["seconds_ago"]
             watched_folders = cached["watched_folders"]
         else:
+            prev_cached = self._disk_scan_cache
             roots = self._watch_roots()
             watched_folders = [str(r) for r in roots]
             log_file = self._find_log_file(data_dir)
@@ -1398,23 +1612,40 @@ class RobotPcAgent:
                         available_runs[0].get("fullPath") or available_runs[0]["relativePath"],
                         script_xlsx=script_xlsx,
                     )
+            target_mtime: Optional[float] = None
             if target is not None:
+                try:
+                    target_mtime = target.stat().st_mtime
+                except OSError:
+                    target_mtime = None
                 active_run = self._parse_run_xlsx(target, data_dir)
+                # Keep last good snapshot if Windows had a transient mid-save read error
+                if (
+                    active_run is None
+                    and isinstance(prev_cached, dict)
+                    and prev_cached.get("target_path") == target
+                    and prev_cached.get("active_run") is not None
+                ):
+                    active_run = prev_cached["active_run"]
 
             recent_activity = [self._translate_log(ln) for ln in raw_tail[-25:]][::-1]
 
             last_updated_iso = None
             seconds_ago = None
+            log_mtime: Optional[float] = None
             if log_file is not None:
                 try:
-                    mtime = log_file.stat().st_mtime
-                    last_updated_iso = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
-                    seconds_ago = max(0, int(datetime.now(timezone.utc).timestamp() - mtime))
+                    log_mtime = log_file.stat().st_mtime
+                    last_updated_iso = datetime.fromtimestamp(log_mtime, tz=timezone.utc).isoformat()
+                    seconds_ago = max(0, int(datetime.now(timezone.utc).timestamp() - log_mtime))
                 except OSError:
                     pass
 
             self._disk_scan_cache = {
                 "log_file": log_file,
+                "log_mtime": log_mtime,
+                "target_path": target,
+                "target_mtime": target_mtime,
                 "tip_racks": tip_racks,
                 "available_runs": available_runs,
                 "active_run": active_run,
@@ -2814,6 +3045,7 @@ class RobotPcAgent:
                             script_state["active"] = False
                             script_state["finishedAt"] = datetime.now(timezone.utc).isoformat()
                             self.hw["busy"] = False
+                            self._push_status_now()
 
                     self._script_thread = threading.Thread(target=_sim_script_worker, daemon=True)
                     self._script_thread.start()
@@ -2935,6 +3167,7 @@ class RobotPcAgent:
                             if not pt_running and not nd_running:
                                 self.hw["busy"] = False
                             self.hw["lastActivityMono"] = time.monotonic()
+                            self._push_status_now()
 
                     self._script_thread = threading.Thread(target=_stream_script_output, daemon=True)
                     self._script_thread.start()
@@ -3436,6 +3669,7 @@ class RobotPcAgent:
                             job_state["finishedAt"] = datetime.now(timezone.utc).isoformat()
                             self.hw["busy"] = False
                             self.hw["lastActivityMono"] = time.monotonic()
+                            self._push_status_now()
 
                     self._plate_transfer_thread = threading.Thread(target=_worker, daemon=True)
                     self._plate_transfer_thread.start()
@@ -3999,6 +4233,7 @@ class RobotPcAgent:
                             nd_state["finishedAt"] = datetime.now(timezone.utc).isoformat()
                             self.hw["busy"] = False
                             self.hw["lastActivityMono"] = time.monotonic()
+                            self._push_status_now()
 
                     self._native_dilution_thread = threading.Thread(target=_native_dilution_worker, daemon=True)
                     self._native_dilution_thread.start()
@@ -4168,6 +4403,13 @@ class RobotPcAgent:
                     msg = f"Completed {cmd}."
 
             self.hw["lastError"] = None
+            pt_active = isinstance(self.hw.get("plateTransfer"), dict) and bool(self.hw["plateTransfer"].get("active"))
+            nd_active = self._is_native_dilution_active()
+            sr_active = self._is_script_running()
+            if not pt_active and not nd_active and not sr_active:
+                self.hw["busy"] = False
+            if self.hw.get("connected") or self.hw.get("nanodropConnected"):
+                self.hw["lastActivityMono"] = time.monotonic()
             return {
                 "commandId": cmd_id,
                 "ok": True,
@@ -4180,6 +4422,13 @@ class RobotPcAgent:
         except Exception as exc:
             friendly = _format_friendly_hardware_error(cmd, exc)
             self.hw["lastError"] = friendly
+            pt_active = isinstance(self.hw.get("plateTransfer"), dict) and bool(self.hw["plateTransfer"].get("active"))
+            nd_active = self._is_native_dilution_active()
+            sr_active = self._is_script_running()
+            if not pt_active and not nd_active and not sr_active:
+                self.hw["busy"] = False
+            if self.hw.get("connected") or self.hw.get("nanodropConnected"):
+                self.hw["lastActivityMono"] = time.monotonic()
             return {
                 "commandId": cmd_id,
                 "ok": False,
@@ -4228,6 +4477,20 @@ class RobotPcAgent:
             if self._active_cmd_id == cmd_id:
                 self._active_cmd_id = None
 
+    def _push_status_now(self) -> None:
+        """Immediately push fresh status (waitSec=0) when a background job finishes so the UI updates without waiting for the next long-poll."""
+        if not self.server_url or not self.relay_token:
+            return
+        try:
+            self._post_json(
+                "/api/robot/relay/push",
+                {"status": self.collect_status(), "waitSec": 0.0},
+                timeout=6.0,
+                channel="result",
+            )
+        except Exception:
+            pass
+
     def _close_http_channel(self, channel: str = "poll") -> None:
         slot = self._http_channels.get(channel)
         if not slot:
@@ -4240,6 +4503,7 @@ class RobotPcAgent:
                 pass
             slot["conn"] = None
             slot["target"] = None
+            slot["lastUsedMono"] = 0.0
 
     def _close_all_http_channels(self) -> None:
         for ch_name, slot in self._http_channels.items():
@@ -4256,6 +4520,13 @@ class RobotPcAgent:
 
         slot = self._http_channels[channel]
         conn: Optional[http.client.HTTPConnection] = slot.get("conn")
+        # Proactively recycle sockets idle >55s (under uvicorn's 65s timeout_keep_alive)
+        # so command results never stall waiting on a half-closed Keep-Alive socket.
+        last_used = float(slot.get("lastUsedMono") or 0.0)
+        if conn is not None and last_used > 0.0 and (time.monotonic() - last_used) > 55.0:
+            self._close_http_channel(channel)
+            conn = None
+
         if conn is not None and slot.get("target") == target_key:
             conn.timeout = timeout
             if conn.sock is not None:
@@ -4281,6 +4552,7 @@ class RobotPcAgent:
                     pass
             slot["conn"] = conn
             slot["target"] = target_key
+            slot["lastUsedMono"] = time.monotonic()
         return conn, base_path
 
     def _post_json(
@@ -4314,6 +4586,7 @@ class RobotPcAgent:
                     raw = resp.read().decode("utf-8", errors="replace")
                     status = resp.status
                     will_close = resp.will_close
+                    slot["lastUsedMono"] = time.monotonic()
                     if will_close or status >= 500:
                         self._close_http_channel(ch)
                     if 200 <= status < 300:
@@ -4378,8 +4651,8 @@ class RobotPcAgent:
                     break
                 try:
                     status = self.collect_status()
-                    busy_now = self._is_worker_busy()
-                    lp_wait = 1.5 if busy_now else 8.0
+                    busy_now = self._is_worker_busy() or status.get("state") == "running"
+                    lp_wait = 1.5 if busy_now else 6.0
                     reply = self._post_json(
                         "/api/robot/relay/push",
                         {"status": status, "waitSec": lp_wait},

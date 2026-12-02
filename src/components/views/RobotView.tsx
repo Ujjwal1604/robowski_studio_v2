@@ -17,6 +17,7 @@ import {
   FlaskConical,
   Home,
   Keyboard,
+  Loader2,
   Lock,
   Move,
   PauseCircle,
@@ -72,53 +73,6 @@ import {
   resolveActiveDeckLayout,
 } from '../../engine/robotDeckLayout';
 
-const STATUS_META: Record<
-  RobotLiveStatus['state'] | 'disconnected',
-  {
-    label: string;
-    color: string;
-    bg: string;
-    border: string;
-  }
-> = {
-  running: {
-    label: 'Working now',
-    color: 'var(--ok)',
-    bg: 'color-mix(in srgb, var(--ok) 10%, var(--panel))',
-    border: 'color-mix(in srgb, var(--ok) 45%, var(--line))',
-  },
-  waiting_user: {
-    label: 'Waiting for you',
-    color: 'var(--warn)',
-    bg: 'color-mix(in srgb, var(--warn) 12%, var(--panel))',
-    border: 'color-mix(in srgb, var(--warn) 50%, var(--line))',
-  },
-  idle: {
-    label: 'Idle & ready',
-    color: 'var(--acc)',
-    bg: 'color-mix(in srgb, var(--acc) 9%, var(--panel))',
-    border: 'color-mix(in srgb, var(--acc) 40%, var(--line))',
-  },
-  error: {
-    label: 'Needs attention',
-    color: 'var(--bad)',
-    bg: 'color-mix(in srgb, var(--bad) 10%, var(--panel))',
-    border: 'color-mix(in srgb, var(--bad) 50%, var(--line))',
-  },
-  not_configured: {
-    label: 'Waiting for Robot PC',
-    color: 'var(--mut)',
-    bg: 'var(--soft)',
-    border: 'var(--line)',
-  },
-  disconnected: {
-    label: 'Lab PC offline',
-    color: 'var(--mut)',
-    bg: 'var(--soft)',
-    border: 'var(--line)',
-  },
-};
-
 function formatTimeAgo(seconds: number | null | undefined): string {
   if (seconds == null || !Number.isFinite(seconds)) return 'just now';
   if (seconds < 5) return 'just now';
@@ -136,6 +90,41 @@ function formatCountdown(seconds: number | null | undefined): string {
   const m = Math.floor(s / 60);
   const rem = s % 60;
   return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
+}
+
+function formatCommandLabel(cmd: string): string {
+  const map: Record<string, string> = {
+    init_hardware: 'Connecting hardware',
+    disconnect_hardware: 'Releasing USB ports',
+    home_xy: 'Homing XY gantry',
+    move_idle: 'Parking arm at idle',
+    move_to_plate: 'Moving to plate slot',
+    move_to_plate_well: 'Moving to plate well',
+    move_xy_rel: 'Jogging XY',
+    move_z: 'Moving Z height',
+    move_z_rel: 'Jogging Z height',
+    move_z_traverse: 'Raising to safe Z height',
+    read_xy_position: 'Reading live position',
+    pick_tip: 'Picking up pipette tip',
+    discard_tip: 'Ejecting tip to trash',
+    change_tip: 'Changing pipette tip',
+    move_to_trash: 'Moving to trash bin',
+    move_to_balance: 'Moving to balance',
+    move_to_nanodrop: 'Moving to NanoDrop',
+    aspirate: 'Aspirating liquid',
+    dispense: 'Dispensing liquid',
+    transfer_liquid: 'Transferring liquid',
+    plate_transfer_start: 'Starting plate transfer',
+    plate_transfer_stop: 'Stopping plate transfer',
+    native_dilute_start: 'Starting native dilution',
+    native_dilute_stop: 'Stopping native dilution',
+    run_robowski_script: 'Starting Robowski script',
+    stop_robowski_script: 'Stopping Robowski script',
+    save_plate_preset: 'Saving plate preset',
+    delete_plate_preset: 'Deleting plate preset',
+    emergency_stop: 'Sending Software Stop',
+  };
+  return map[cmd] || cmd.replace(/_/g, ' ');
 }
 
 const ALERTS_STORAGE_KEY = 'robowski.robotAlerts.v1';
@@ -234,6 +223,9 @@ export const RobotView: React.FC = () => {
   // Hardware command controls state
   const [controlPin, setControlPin] = useState<string>('');
   const [cmdBusy, setCmdBusy] = useState<boolean>(false);
+  const [activeCmdLabel, setActiveCmdLabel] = useState<string>('');
+  const [cmdStartedAtMs, setCmdStartedAtMs] = useState<number | null>(null);
+  const [cmdElapsedSec, setCmdElapsedSec] = useState<number>(0);
   const [simAgentBusy, setSimAgentBusy] = useState<boolean>(false);
   const [lastCmdResult, setLastCmdResult] = useState<RobotCommandResult | null>(null);
   const [targetPlate, setTargetPlate] = useState<number>(3);
@@ -290,28 +282,26 @@ export const RobotView: React.FC = () => {
   }, []);
 
   const handleToggleSimMode = useCallback(() => {
-    setSimMode((prev) => {
-      const next = !prev;
-      if (next && simRef.current) {
-        simRef.current.reset(run, state.hood, true);
-        if (liveStatus?.hardware?.platePresets) {
-          simRef.current.syncPresetsFromExternal(liveStatus.hardware.platePresets);
-        }
-        setSimSnapshot(simRef.current.getSnapshot());
-        setReplayProgress(null);
-        setReplayingPlan(false);
-        replayAbortRef.current = false;
-        setRobotSubTab('manual');
-        toast('Simulation Mode ON — all buttons now control the virtual deck only (no hardware motion).');
-      } else {
-        replayAbortRef.current = true;
-        setReplayingPlan(false);
-        setReplayProgress(null);
-        toast('Exited Simulation Mode.');
+    const next = !simMode;
+    setSimMode(next);
+    if (next && simRef.current) {
+      simRef.current.reset(run, state.hood, true);
+      if (liveStatus?.hardware?.platePresets) {
+        simRef.current.syncPresetsFromExternal(liveStatus.hardware.platePresets);
       }
-      return next;
-    });
-  }, [run, state.hood, liveStatus?.hardware?.platePresets, toast]);
+      setSimSnapshot(simRef.current.getSnapshot());
+      setReplayProgress(null);
+      setReplayingPlan(false);
+      replayAbortRef.current = false;
+      setRobotSubTab('manual');
+      toast('Simulation Mode ON — all buttons now control the virtual deck only (no hardware motion).');
+    } else {
+      replayAbortRef.current = true;
+      setReplayingPlan(false);
+      setReplayProgress(null);
+      toast('Exited Simulation Mode.');
+    }
+  }, [simMode, run, state.hood, liveStatus?.hardware?.platePresets, toast]);
 
   const handleResetSimDeck = useCallback(() => {
     replayAbortRef.current = true;
@@ -513,7 +503,12 @@ export const RobotView: React.FC = () => {
   }, [isConnected, backendUrl, simAgentBusy, backendSimRunning, controlPin, state.hood, toast, refreshStatus]);
 
   const fastPolling = Boolean(
-    liveStatus?.hardware?.scriptRun?.active ||
+    cmdBusy ||
+      liveStatus?.hardware?.busy ||
+      liveStatus?.state === 'running' ||
+      liveStatus?.activeCommand?.state === 'running' ||
+      liveStatus?.activeCommand?.state === 'queued' ||
+      liveStatus?.hardware?.scriptRun?.active ||
       liveStatus?.hardware?.plateTransfer?.active ||
       liveStatus?.hardware?.nativeDilution?.active
   );
@@ -522,9 +517,23 @@ export const RobotView: React.FC = () => {
     if (!isConnected || !autoRefresh) return;
     const id = window.setInterval(() => {
       refreshStatus(true);
-    }, fastPolling ? 1800 : 5000);
+    }, fastPolling ? 1000 : 3000);
     return () => window.clearInterval(id);
   }, [isConnected, autoRefresh, fastPolling, refreshStatus]);
+
+  // Live elapsed timer while a robot command is actively executing
+  useEffect(() => {
+    if (!cmdBusy || cmdStartedAtMs === null) {
+      setCmdElapsedSec(0);
+      return;
+    }
+    const tick = () => {
+      setCmdElapsedSec(Math.max(0, (Date.now() - cmdStartedAtMs) / 1000));
+    };
+    tick();
+    const id = window.setInterval(tick, 200);
+    return () => window.clearInterval(id);
+  }, [cmdBusy, cmdStartedAtMs]);
 
   const runCommand = useCallback(
     async (command: string, params: Record<string, any> = {}): Promise<RobotCommandResult> => {
@@ -635,23 +644,57 @@ export const RobotView: React.FC = () => {
       }
 
       setCmdBusy(true);
+      setActiveCmdLabel(formatCommandLabel(command));
+      setCmdStartedAtMs(Date.now());
       const res = await sendRobotCommand(command, params, backendUrl || undefined, controlPin || undefined);
       setLastCmdResult(res);
       setCmdBusy(false);
+      setActiveCmdLabel('');
+      setCmdStartedAtMs(null);
       if (res.ok) {
         if (res.hardware) {
-          setLiveStatus((prev) => (prev ? { ...prev, hardware: res.hardware! } : prev));
+          setLiveStatus((prev) => {
+            if (!prev) return prev;
+            const hwNext = res.hardware!;
+            const bgActive = Boolean(
+              hwNext.plateTransfer?.active || hwNext.nativeDilution?.active || hwNext.scriptRun?.active
+            );
+            const isNowIdle = !res.pending && !hwNext.busy && !bgActive;
+            const nextTipRacks = Array.isArray(res.data?.tipRacks) ? res.data!.tipRacks : prev.tipRacks;
+            return {
+              ...prev,
+              hardware: hwNext,
+              tipRacks: nextTipRacks,
+              activeCommand: res.pending ? prev.activeCommand : null,
+              state: isNowIdle ? 'idle' : prev.state,
+              headline: isNowIdle ? `${prev.robotName} is idle and ready` : prev.headline,
+              detail: isNowIdle && res.humanMessage ? res.humanMessage : prev.detail,
+            };
+          });
         }
         if (res.pending) {
           toast(res.humanMessage || 'Command is still running on the Robot PC.');
           refreshStatus(true);
         } else {
           toast(res.executed ? res.humanMessage : 'Preview snippet ready (read-only monitor mode).');
-          if (res.executed) {
+          if (res.executed && !res.hardware) {
             refreshStatus(true);
           }
         }
       } else {
+        if (res.hardware) {
+          setLiveStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  hardware: res.hardware!,
+                  activeCommand: null,
+                  state: res.hardware!.busy ? prev.state : 'error',
+                  detail: res.humanMessage || prev.detail,
+                }
+              : prev
+          );
+        }
         toast(res.humanMessage || 'Robot command failed.');
       }
       return res;
@@ -989,7 +1032,6 @@ export const RobotView: React.FC = () => {
     : !isConnected
     ? 'disconnected'
     : effectiveStatus?.state || 'idle';
-  const statusStyle = STATUS_META[stateKey];
 
   const headline = simMode
     ? effectiveStatus?.headline || 'Simulation Mode active (virtual deck)'
@@ -1041,16 +1083,111 @@ export const RobotView: React.FC = () => {
       ? 'spectrum'
       : 'reaction';
 
+  const isHardwareMoving = Boolean(
+    cmdBusy ||
+      hw?.busy ||
+      effectiveStatus?.activeCommand?.state === 'running' ||
+      effectiveStatus?.activeCommand?.state === 'queued'
+  );
+  const isBgJobRunning = Boolean(
+    activeScript || hw?.plateTransfer?.active || hw?.nativeDilution?.active
+  );
+  const effectiveDockTone: 'moving' | 'working' | 'ready' | 'waiting' | 'error' | 'offline' =
+    stateKey === 'error' || (lastCmdResult && !lastCmdResult.ok && !isHardwareMoving && !isBgJobRunning && stateKey !== 'disconnected')
+      ? 'error'
+      : stateKey === 'disconnected' || stateKey === 'not_configured'
+      ? 'offline'
+      : stateKey === 'waiting_user'
+      ? 'waiting'
+      : isHardwareMoving
+      ? 'moving'
+      : stateKey === 'running' || isBgJobRunning
+      ? 'working'
+      : 'ready';
+
+  const dockPalette = {
+    moving: {
+      label: 'ROBOT MOVING',
+      color: 'var(--warn)',
+      bg: 'color-mix(in srgb, var(--warn) 14%, var(--panel))',
+      border: 'color-mix(in srgb, var(--warn) 65%, var(--line))',
+    },
+    working: {
+      label: 'RUNNING',
+      color: 'var(--ok)',
+      bg: 'color-mix(in srgb, var(--ok) 13%, var(--panel))',
+      border: 'color-mix(in srgb, var(--ok) 60%, var(--line))',
+    },
+    ready: {
+      label: 'READY',
+      color: 'var(--ok)',
+      bg: 'color-mix(in srgb, var(--ok) 8%, var(--panel))',
+      border: 'color-mix(in srgb, var(--ok) 45%, var(--line))',
+    },
+    waiting: {
+      label: 'WAITING FOR YOU',
+      color: 'var(--warn)',
+      bg: 'color-mix(in srgb, var(--warn) 14%, var(--panel))',
+      border: 'color-mix(in srgb, var(--warn) 60%, var(--line))',
+    },
+    error: {
+      label: 'NEEDS ATTENTION',
+      color: 'var(--bad)',
+      bg: 'color-mix(in srgb, var(--bad) 12%, var(--panel))',
+      border: 'color-mix(in srgb, var(--bad) 60%, var(--line))',
+    },
+    offline: {
+      label: stateKey === 'not_configured' ? 'WAITING FOR ROBOT PC' : 'LAB PC OFFLINE',
+      color: 'var(--mut)',
+      bg: 'color-mix(in srgb, var(--panel) 94%, var(--soft))',
+      border: 'var(--line)',
+    },
+  }[effectiveDockTone];
+
+  const liveXY = hw?.currentXY || null;
+  const liveZ = hw?.currentZ ?? null;
+  const isLowZ = liveZ !== null && liveZ > 950;
+  const activePlateTransfer = hw?.plateTransfer?.active ? hw.plateTransfer : null;
+  const activeDilution = hw?.nativeDilution?.active ? hw.nativeDilution : null;
+
+  const dockProgressPct: number | null = activePlateTransfer
+    ? activePlateTransfer.totalWells > 0
+      ? Math.min(100, Math.round((activePlateTransfer.completedWells / activePlateTransfer.totalWells) * 100))
+      : 0
+    : activeDilution
+    ? activeDilution.totalOps > 0
+      ? Math.min(100, Math.round((activeDilution.completedOps / activeDilution.totalOps) * 100))
+      : 0
+    : activeRun && activeRun.totalVials > 0 && stateKey === 'running'
+    ? Math.min(100, activeRun.percentComplete)
+    : null;
+
+  const primaryStatusLine = cmdBusy
+    ? `${activeCmdLabel || 'Executing robot command'}…`
+    : effectiveStatus?.activeCommand?.state === 'running'
+    ? `${formatCommandLabel(effectiveStatus.activeCommand.command)}…`
+    : activePlateTransfer
+    ? `Plate transfer: ${activePlateTransfer.completedWells}/${activePlateTransfer.totalWells} wells · ${activePlateTransfer.message}`
+    : activeDilution
+    ? `Native dilution: ${activeDilution.completedOps}/${activeDilution.totalOps} ops · ${activeDilution.message}`
+    : activeScript
+    ? `${activeScript.scriptFile}: ${activeScript.message}`
+    : lastCmdResult && !lastCmdResult.ok && stateKey !== 'disconnected'
+    ? lastCmdResult.humanMessage || headline
+    : lastCmdResult?.executed && lastCmdResult.humanMessage && effectiveDockTone === 'ready'
+    ? lastCmdResult.humanMessage
+    : headline;
+
   return (
     <div className="wrap robot-page">
-      {/* 1. COMPACT ALWAYS-VISIBLE TOP STATUS, PIN & STOP BAR */}
+      {/* 1. PROMINENT ALWAYS-VISIBLE STICKY LIVE ROBOT STATUS DOCK */}
       <div
-        className="card"
+        className="robot-live-dock"
+        role="status"
+        aria-live="polite"
         style={{
-          marginBottom: '14px',
-          padding: '14px 16px',
-          background: statusStyle.bg,
-          borderColor: statusStyle.border,
+          background: dockPalette.bg,
+          borderColor: dockPalette.border,
         }}
       >
         <div
@@ -1058,46 +1195,77 @@ export const RobotView: React.FC = () => {
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
-            gap: '12px',
+            gap: '10px 16px',
             flexWrap: 'wrap',
           }}
         >
-          {/* Left: Clean status summary + inline telemetry */}
-          <div style={{ flex: '1 1 300px', minWidth: 0 }}>
+          {/* Left: High-visibility live state + primary headline */}
+          <div style={{ flex: '1 1 320px', minWidth: 0 }}>
             <div
               style={{
                 display: 'flex',
                 alignItems: 'center',
                 gap: '8px',
-                fontSize: '12px',
-                fontWeight: 700,
-                color: statusStyle.color,
                 flexWrap: 'wrap',
               }}
             >
-              {stateKey === 'running' ? (
-                <Activity size={15} />
-              ) : stateKey === 'waiting_user' ? (
-                <PauseCircle size={15} />
-              ) : stateKey === 'error' ? (
-                <AlertOctagon size={15} />
-              ) : stateKey === 'idle' ? (
-                <CheckCircle2 size={15} />
-              ) : (
-                <Server size={15} />
+              <span
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  fontSize: '12px',
+                  fontWeight: 800,
+                  letterSpacing: '0.04em',
+                  color: dockPalette.color,
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {effectiveDockTone === 'moving' ? (
+                  <Loader2 size={16} className="robot-spin" />
+                ) : effectiveDockTone === 'working' ? (
+                  <Activity size={16} />
+                ) : effectiveDockTone === 'waiting' ? (
+                  <PauseCircle size={16} />
+                ) : effectiveDockTone === 'error' ? (
+                  <AlertOctagon size={16} />
+                ) : effectiveDockTone === 'ready' ? (
+                  <CheckCircle2 size={16} />
+                ) : (
+                  <Server size={16} />
+                )}
+                <span>{dockPalette.label}</span>
+              </span>
+
+              {cmdBusy && cmdElapsedSec > 0 && (
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: '12px',
+                    fontWeight: 700,
+                    color: dockPalette.color,
+                  }}
+                >
+                  · {cmdElapsedSec.toFixed(1)}s
+                </span>
               )}
-              <span>{statusStyle.label}</span>
-              <span style={{ color: 'var(--mut)', fontWeight: 500 }}>
+
+              <span style={{ fontSize: '12px', color: 'var(--mut)', fontWeight: 500 }}>
                 · {liveStatus?.robotName || profile.pipetterName}
-                {liveStatus?.relaySource === 'robot_pc_agent'
+                {simMode
+                  ? ' · Virtual Deck (Simulation)'
+                  : backendSimRunning
+                  ? ' · Virtual Robot PC (dry run)'
+                  : liveStatus?.relaySource === 'robot_pc_agent'
                   ? liveStatus.agentOnline
                     ? ' · Robot PC online'
-                    : ' · Robot PC paused'
+                    : ' · Robot PC offline'
                   : ''}
               </span>
-              {liveStatus?.lastUpdatedIso && (
-                <span style={{ color: 'var(--mut)', fontWeight: 400 }}>
-                  · {formatTimeAgo(liveStatus.secondsAgo)}
+
+              {liveStatus?.lastUpdatedIso && !simMode && (
+                <span className="robot-live-secondary-hide" style={{ fontSize: '11.5px', color: 'var(--mut)' }}>
+                  · updated {formatTimeAgo(liveStatus.secondsAgo)}
                 </span>
               )}
             </div>
@@ -1106,60 +1274,18 @@ export const RobotView: React.FC = () => {
               style={{
                 fontSize: '16px',
                 fontWeight: 700,
+                color: 'var(--fg)',
                 marginTop: '3px',
                 lineHeight: 1.3,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
               }}
             >
-              {headline}
-            </div>
-
-            <div
-              style={{
-                marginTop: '4px',
-                fontSize: '12px',
-                color: 'var(--fg2)',
-                display: 'flex',
-                flexWrap: 'wrap',
-                gap: '4px 10px',
-              }}
-            >
-              <span>
-                Tip:{' '}
-                <strong className="mono">
-                  {hw?.currentTip ? hw.currentTip.replace('ul', ' µL') : 'None'}
-                </strong>
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>
-                Arm: <strong>{hw?.currentPosition || 'Parked / idle'}</strong>
-              </span>
-              {activeRun && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    Vials:{' '}
-                    <strong className="mono" style={{ fontVariantNumeric: 'tabular-nums' }}>
-                      {activeRun.completedVials}/{activeRun.totalVials} ({activeRun.percentComplete}%)
-                    </strong>
-                  </span>
-                </>
-              )}
-              {backendSimRunning && !simMode && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span style={{ color: 'var(--warn)', fontWeight: 600 }}>Virtual Robot PC (dry run)</span>
-                </>
-              )}
-              {!isConnected && !simMode && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span style={{ color: 'var(--mut)' }}>{detail}</span>
-                </>
-              )}
+              {primaryStatusLine}
             </div>
           </div>
 
-          {/* Right: Always-reachable PIN + Simulation + Alerts + Refresh + Software Stop */}
+          {/* Right: Always-reachable PIN + Refresh + Software Stop */}
           <div
             className="robot-banner-actions"
             style={{ display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap' }}
@@ -1169,7 +1295,10 @@ export const RobotView: React.FC = () => {
                 style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
                 title="Control PIN required to run scripts or move the robot"
               >
-                <Lock size={13} style={{ color: 'var(--mut)', flexShrink: 0 }} />
+                <Lock
+                  size={13}
+                  style={{ color: controlPin.trim() ? 'var(--ok)' : 'var(--mut)', flexShrink: 0 }}
+                />
                 <input
                   type="password"
                   value={controlPin}
@@ -1178,11 +1307,11 @@ export const RobotView: React.FC = () => {
                   autoComplete="off"
                   aria-label="Robot Control PIN"
                   style={{
-                    width: '126px',
-                    height: '30px',
+                    width: '116px',
+                    height: '32px',
                     padding: '0 8px',
                     borderRadius: '6px',
-                    border: '1px solid var(--line)',
+                    border: `1px solid ${controlPin.trim() ? 'color-mix(in srgb, var(--ok) 45%, var(--line))' : 'var(--line)'}`,
                     background: 'var(--panel)',
                     color: 'var(--fg)',
                     fontSize: '12px',
@@ -1191,44 +1320,21 @@ export const RobotView: React.FC = () => {
               </div>
             )}
 
-            <button
-              type="button"
-              className={simMode ? 'btn sm pri' : 'btn sm'}
-              onClick={handleToggleSimMode}
-              title="Practice commands and full runs on a 1-to-1 offline virtual deck in your browser"
-              style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', whiteSpace: 'nowrap' }}
-            >
-              <FlaskConical size={13} />
-              <span>{simMode ? 'Exit Simulation' : 'Simulation'}</span>
-            </button>
-
-            {isConnected && !simMode && !realRobotOnline && (
+            {isConnected && !simMode && (
               <button
                 type="button"
-                className={backendSimRunning ? 'btn sm pri' : 'btn sm'}
-                disabled={simAgentBusy}
-                onClick={handleToggleBackendSimAgent}
-                title={
-                  backendSimRunning
-                    ? 'Stop the simulated Robot PC helper running on your Personal PC'
-                    : 'Start a simulated Robot PC helper right from the app to test the real Personal PC relay with zero hardware'
-                }
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', whiteSpace: 'nowrap' }}
+                className="btn sm"
+                disabled={loadingStatus}
+                onClick={() => refreshStatus(false)}
+                title={autoRefresh ? 'Auto-refreshing live (click to refresh now)' : 'Refresh status now'}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap' }}
               >
-                <Server size={13} />
-                <span>
-                  {simAgentBusy
-                    ? backendSimRunning
-                      ? 'Stopping…'
-                      : 'Starting…'
-                    : backendSimRunning
-                      ? 'Stop Virtual Robot'
-                      : 'Start Virtual Robot'}
-                </span>
+                <RefreshCw size={13} className={loadingStatus ? 'robot-spin' : undefined} />
+                <span className="robot-live-secondary-hide">{loadingStatus ? 'Checking…' : 'Refresh'}</span>
               </button>
             )}
 
-            {!isConnected ? (
+            {!isConnected && !simMode && (
               <button
                 type="button"
                 className="btn sm pri"
@@ -1238,52 +1344,6 @@ export const RobotView: React.FC = () => {
                 <Server size={13} />
                 <span>Connect Lab PC</span>
               </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  className="btn sm"
-                  onClick={toggleAlerts}
-                  title="Desktop & sound alerts when runs finish, pause, or tips run low"
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '4px',
-                    whiteSpace: 'nowrap',
-                    borderColor: alertPrefs.enabled
-                      ? 'color-mix(in srgb, var(--ok) 55%, var(--line))'
-                      : undefined,
-                    color: alertPrefs.enabled ? 'var(--ok)' : undefined,
-                  }}
-                >
-                  {alertPrefs.enabled ? <Bell size={13} /> : <BellOff size={13} />}
-                  <span>{alertPrefs.enabled ? 'Alerts On' : 'Alerts'}</span>
-                </button>
-
-                {alertPrefs.enabled && (
-                  <button
-                    type="button"
-                    className="btn sm"
-                    onClick={() => setAlertPrefs((p) => ({ ...p, sound: !p.sound }))}
-                    title={alertPrefs.sound ? 'Mute chime' : 'Enable chime'}
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                  >
-                    {alertPrefs.sound ? <Volume2 size={13} /> : <VolumeX size={13} />}
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  className="btn sm"
-                  disabled={loadingStatus}
-                  onClick={() => refreshStatus(false)}
-                  title={autoRefresh ? 'Auto-refreshing every 5s (click to refresh now)' : 'Refresh status now'}
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap' }}
-                >
-                  <RefreshCw size={13} />
-                  <span>{loadingStatus ? 'Checking…' : 'Refresh'}</span>
-                </button>
-              </>
             )}
 
             <button
@@ -1302,29 +1362,85 @@ export const RobotView: React.FC = () => {
                 whiteSpace: 'nowrap',
               }}
             >
-              <ShieldAlert size={13} />
+              <ShieldAlert size={14} />
               <span>Software Stop</span>
             </button>
           </div>
         </div>
 
-        {/* Live running script notice bar (visible across all 4 sub-tabs) */}
+        {/* Always-visible live coordinates & hardware telemetry row */}
+        <div className="robot-live-telemetry">
+          <span className="robot-live-metric">
+            <span className="robot-live-metric-label">XY</span>
+            <strong className="mono" style={{ color: 'var(--fg)' }}>
+              {liveXY
+                ? `${liveXY[0].toFixed(1)}, ${liveXY[1].toFixed(1)} mm`
+                : hw?.connected
+                ? hw.homed
+                  ? 'Homed'
+                  : 'Not homed'
+                : '—'}
+            </strong>
+          </span>
+          <span aria-hidden="true" style={{ color: 'var(--line)' }}>·</span>
+          <span className="robot-live-metric">
+            <span className="robot-live-metric-label">Z</span>
+            <strong
+              className="mono"
+              style={{ color: isLowZ ? 'var(--warn)' : 'var(--fg)' }}
+              title={isLowZ ? 'Pipette Z is currently lowered below traverse height (880)' : 'Zeus Z height (880 = safe top)'}
+            >
+              {liveZ !== null ? `${liveZ} (${(liveZ / 10).toFixed(1)} mm)${isLowZ ? ' LOW' : ''}` : '—'}
+            </strong>
+          </span>
+          <span aria-hidden="true" style={{ color: 'var(--line)' }}>·</span>
+          <span className="robot-live-metric">
+            <span className="robot-live-metric-label">Arm</span>
+            <strong style={{ color: 'var(--fg)' }}>{hw?.currentPosition || 'Parked / idle'}</strong>
+          </span>
+          <span aria-hidden="true" style={{ color: 'var(--line)' }}>·</span>
+          <span className="robot-live-metric">
+            <span className="robot-live-metric-label">Tip</span>
+            <strong className="mono" style={{ color: hw?.currentTip ? 'var(--acc)' : 'var(--fg)' }}>
+              {hw?.currentTip ? hw.currentTip.replace('ul', ' µL') : 'None'}
+            </strong>
+          </span>
+          {activeRun && (
+            <>
+              <span aria-hidden="true" style={{ color: 'var(--line)' }}>·</span>
+              <span className="robot-live-metric">
+                <span className="robot-live-metric-label">Vials</span>
+                <strong className="mono" style={{ color: 'var(--fg)' }}>
+                  {activeRun.completedVials}/{activeRun.totalVials} ({activeRun.percentComplete}%)
+                </strong>
+              </span>
+            </>
+          )}
+          {!isConnected && !simMode && (
+            <>
+              <span aria-hidden="true" style={{ color: 'var(--line)' }}>·</span>
+              <span style={{ color: 'var(--mut)' }}>{detail}</span>
+            </>
+          )}
+        </div>
+
+        {/* Live running script notice bar (pinned inside sticky dock so Stop Script is always visible) */}
         {activeScript && (
           <div
             style={{
-              marginTop: '10px',
-              paddingTop: '10px',
+              marginTop: '7px',
+              paddingTop: '7px',
               borderTop: '1px solid var(--line2)',
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
-              gap: '10px',
+              gap: '8px',
               flexWrap: 'wrap',
-              fontSize: '12.5px',
+              fontSize: '12px',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <Terminal size={14} style={{ color: 'var(--ok)' }} />
+            <div style={{ display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap' }}>
+              <Terminal size={13} style={{ color: 'var(--ok)' }} />
               <strong className="mono">{activeScript.scriptFile}</strong>
               <span style={{ color: 'var(--ok)', fontWeight: 600 }}>Running</span>
               <span style={{ color: 'var(--fg2)' }}>· {activeScript.message}</span>
@@ -1359,28 +1475,28 @@ export const RobotView: React.FC = () => {
           </div>
         )}
 
-        {/* Live running Native Dilution notice bar (visible across all 4 sub-tabs) */}
-        {hw?.nativeDilution?.active && (
+        {/* Live running Native Dilution notice bar */}
+        {activeDilution && (
           <div
             style={{
-              marginTop: '10px',
-              paddingTop: '10px',
+              marginTop: '7px',
+              paddingTop: '7px',
               borderTop: '1px solid var(--line2)',
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
-              gap: '10px',
+              gap: '8px',
               flexWrap: 'wrap',
-              fontSize: '12.5px',
+              fontSize: '12px',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <Droplets size={14} style={{ color: 'var(--acc)' }} />
+            <div style={{ display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap' }}>
+              <Droplets size={13} style={{ color: 'var(--acc)' }} />
               <strong>Native Dilution</strong>
-              <span style={{ color: hw.nativeDilution.state === 'paused' ? 'var(--warn)' : 'var(--ok)', fontWeight: 600 }}>
-                {hw.nativeDilution.state === 'paused' ? 'Paused' : 'Running'}
+              <span style={{ color: activeDilution.state === 'paused' ? 'var(--warn)' : 'var(--ok)', fontWeight: 600 }}>
+                {activeDilution.state === 'paused' ? 'Paused' : 'Running'}
               </span>
-              <span style={{ color: 'var(--fg2)' }}>· {hw.nativeDilution.message}</span>
+              <span style={{ color: 'var(--fg2)' }}>· {activeDilution.message}</span>
             </div>
             <div style={{ display: 'inline-flex', gap: '6px' }}>
               {robotSubTab !== 'dilution' && (
@@ -1412,33 +1528,156 @@ export const RobotView: React.FC = () => {
           </div>
         )}
 
-        {/* Simulation Mode quick jump when viewing non-manual tab */}
-        {simMode && robotSubTab !== 'manual' && (
+        {/* Bottom edge live progress / moving bar */}
+        {(isHardwareMoving || dockProgressPct !== null) && (
           <div
+            aria-hidden="true"
             style={{
-              marginTop: '10px',
-              paddingTop: '8px',
-              borderTop: '1px solid var(--line2)',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              gap: '10px',
-              flexWrap: 'wrap',
-              fontSize: '12px',
-              color: 'var(--fg2)',
+              position: 'absolute',
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: '3px',
+              background: 'color-mix(in srgb, var(--line) 55%, transparent)',
+              overflow: 'hidden',
             }}
           >
-            <span>
-              <strong>Simulation Mode is ON</strong> — script launches here show a dry-run preview without touching hardware.
-            </span>
+            {dockProgressPct !== null && !cmdBusy ? (
+              <div
+                style={{
+                  width: `${dockProgressPct}%`,
+                  height: '100%',
+                  background: dockPalette.color,
+                  transition: 'width 0.3s ease',
+                }}
+              />
+            ) : (
+              <div
+                className="robot-live-bar-indeterminate"
+                style={{ background: dockPalette.color }}
+              />
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* 1B. COMPACT UTILITY BAR (Simulation, Virtual Robot PC, Alerts, Auto-refresh) */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '8px',
+          flexWrap: 'wrap',
+          marginBottom: '12px',
+          padding: '0 2px',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className={simMode ? 'btn sm pri' : 'btn sm'}
+            onClick={handleToggleSimMode}
+            title="Practice commands and full runs on a 1-to-1 offline virtual deck in your browser"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', whiteSpace: 'nowrap' }}
+          >
+            <FlaskConical size={13} />
+            <span>{simMode ? 'Exit Simulation' : 'Simulation'}</span>
+          </button>
+
+          {isConnected && !simMode && !realRobotOnline && (
+            <button
+              type="button"
+              className={backendSimRunning ? 'btn sm pri' : 'btn sm'}
+              disabled={simAgentBusy}
+              onClick={handleToggleBackendSimAgent}
+              title={
+                backendSimRunning
+                  ? 'Stop the simulated Robot PC helper running on your Personal PC'
+                  : 'Start a simulated Robot PC helper right from the app to test the real Personal PC relay with zero hardware'
+              }
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', whiteSpace: 'nowrap' }}
+            >
+              <Server size={13} />
+              <span>
+                {simAgentBusy
+                  ? backendSimRunning
+                    ? 'Stopping…'
+                    : 'Starting…'
+                  : backendSimRunning
+                    ? 'Stop Virtual Robot'
+                    : 'Start Virtual Robot'}
+              </span>
+            </button>
+          )}
+
+          {isConnected && (
+            <>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={toggleAlerts}
+                title="Desktop & sound alerts when runs finish, pause, or tips run low"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  whiteSpace: 'nowrap',
+                  borderColor: alertPrefs.enabled
+                    ? 'color-mix(in srgb, var(--ok) 55%, var(--line))'
+                    : undefined,
+                  color: alertPrefs.enabled ? 'var(--ok)' : undefined,
+                }}
+              >
+                {alertPrefs.enabled ? <Bell size={13} /> : <BellOff size={13} />}
+                <span>{alertPrefs.enabled ? 'Alerts On' : 'Alerts'}</span>
+              </button>
+
+              {alertPrefs.enabled && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => setAlertPrefs((p) => ({ ...p, sound: !p.sound }))}
+                  title={alertPrefs.sound ? 'Mute chime' : 'Enable chime'}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                >
+                  {alertPrefs.sound ? <Volume2 size={13} /> : <VolumeX size={13} />}
+                </button>
+              )}
+            </>
+          )}
+
+          {simMode && robotSubTab !== 'manual' && (
             <button
               type="button"
               className="btn sm"
               onClick={() => setRobotSubTab('manual')}
+              style={{ whiteSpace: 'nowrap' }}
             >
               Open Virtual Deck
             </button>
-          </div>
+          )}
+        </div>
+
+        {isConnected && (
+          <label
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '6px',
+              fontSize: '12px',
+              color: 'var(--mut)',
+              cursor: 'pointer',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={autoRefresh}
+              onChange={(e) => setAutoRefresh(e.target.checked)}
+            />
+            <span>Auto-refresh</span>
+          </label>
         )}
       </div>
 
@@ -1501,28 +1740,6 @@ export const RobotView: React.FC = () => {
             );
           })}
         </div>
-
-        {isConnected && (
-          <label
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px',
-              fontSize: '11.5px',
-              color: 'var(--mut)',
-              padding: '0 8px',
-              cursor: 'pointer',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            <input
-              type="checkbox"
-              checked={autoRefresh}
-              onChange={(e) => setAutoRefresh(e.target.checked)}
-            />
-            <span>Auto-refresh</span>
-          </label>
-        )}
       </div>
 
       {/* =================================================================== */}
@@ -1779,12 +1996,19 @@ export const RobotView: React.FC = () => {
                     justifyContent: 'space-between',
                     fontSize: '12.5px',
                     marginBottom: '5px',
+                    gap: '8px',
+                    flexWrap: 'wrap',
                   }}
                 >
                   <span>
                     <strong>{activeRun.completedVials}</strong> finished ·{' '}
                     <strong>{activeRun.inProgressVials}</strong> in progress ·{' '}
                     <strong>{activeRun.notStartedVials}</strong> waiting
+                    {activeRun.reagentStepsTotal && activeRun.reagentStepsTotal > 0 ? (
+                      <span style={{ color: 'var(--mut)', marginLeft: '6px' }}>
+                        ({activeRun.reagentStepsDone ?? 0}/{activeRun.reagentStepsTotal} dispenses)
+                      </span>
+                    ) : null}
                   </span>
                   <span className="mono" style={{ fontWeight: 700 }}>
                     {activeRun.percentComplete}%
@@ -1808,9 +2032,26 @@ export const RobotView: React.FC = () => {
                     }}
                   />
                 </div>
+                {activeRun.hasStatusColumn === false && activeRun.hasFullStatusColumn === false && (
+                  <div
+                    style={{
+                      marginTop: '8px',
+                      padding: '7px 10px',
+                      borderRadius: '6px',
+                      border: '1px solid color-mix(in srgb, var(--warn) 45%, var(--line))',
+                      background: 'color-mix(in srgb, var(--warn) 10%, var(--panel))',
+                      fontSize: '11.5px',
+                      color: 'var(--fg2)',
+                    }}
+                  >
+                    This workbook has no <span className="mono">status</span> or <span className="mono">full_status</span>{' '}
+                    column yet — either Robowski hasn&apos;t saved its first dispense yet, or it is writing live progress to a
+                    different <span className="mono">.xlsx</span> copy in the run folder.
+                  </div>
+                )}
               </div>
 
-              {/* 54-vial live map */}
+              {/* Live vial map */}
               {activeRun.wellStates.length > 0 && (
                 <div style={{ marginBottom: '14px' }}>
                   <div
@@ -1824,16 +2065,19 @@ export const RobotView: React.FC = () => {
                     }}
                   >
                     <span>Plate vials ({activeRun.wellStates.length} shown)</span>
-                    <span>Green = done · Amber = working · Grey = waiting</span>
+                    <span>Green = done · Amber = filling · Grey = waiting</span>
                   </div>
                   <div
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: 'repeat(9, minmax(0, 1fr))',
+                      gridTemplateColumns:
+                        activeRun.wellStates.length === 96 || activeRun.wellStates.length === 48
+                          ? 'repeat(12, minmax(0, 1fr))'
+                          : 'repeat(9, minmax(0, 1fr))',
                       gap: '4px',
                     }}
                   >
-                    {activeRun.wellStates.slice(0, 54).map((ws, idx) => {
+                    {activeRun.wellStates.map((ws, idx) => {
                       const bg =
                         ws === 'completed'
                           ? 'var(--ok)'
@@ -1842,16 +2086,18 @@ export const RobotView: React.FC = () => {
                           : 'var(--soft)';
                       const fg =
                         ws === 'completed' || ws === 'in_progress' ? '#ffffff' : 'var(--mut)';
+                      const detailLabel =
+                        activeRun.wellDetails && activeRun.wellDetails[idx]
+                          ? activeRun.wellDetails[idx]
+                          : ws === 'completed'
+                          ? 'Finished'
+                          : ws === 'in_progress'
+                          ? 'Currently being pipetted'
+                          : 'Waiting';
                       return (
                         <div
                           key={idx}
-                          title={`Vial ${idx}: ${
-                            ws === 'completed'
-                              ? 'Finished'
-                              : ws === 'in_progress'
-                              ? 'Currently being pipetted'
-                              : 'Waiting'
-                          }`}
+                          title={`Vial ${idx}: ${detailLabel}`}
                           className="mono"
                           style={{
                             height: '22px',

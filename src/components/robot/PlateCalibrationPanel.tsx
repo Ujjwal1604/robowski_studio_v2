@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -15,6 +15,8 @@ import {
   RefreshCw,
   Save,
   Trash2,
+  Upload,
+  X,
 } from 'lucide-react';
 import type {
   RobotHardwareState,
@@ -24,6 +26,10 @@ import {
   analyzeThreeCorners,
   rowLetter,
 } from '../../utils/plateFormats';
+import {
+  parseHamiltonRck,
+  type HamiltonRckData,
+} from '../../utils/hamiltonRck';
 import { NumericInput } from './NumericInput';
 
 interface PlateCalibrationPanelProps {
@@ -109,6 +115,10 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
   const [keyboardNudge, setKeyboardNudge] = useState<boolean>(false);
   const [localHint, setLocalHint] = useState<string>('');
   const [showManualCoords, setShowManualCoords] = useState<boolean>(false);
+  const [importedRck, setImportedRck] = useState<HamiltonRckData | null>(null);
+  const [swapRckPitch, setSwapRckPitch] = useState<boolean>(false);
+  const [rckError, setRckError] = useState<string>('');
+  const rckFileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setPlateSlot(initialSlot);
@@ -119,6 +129,16 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
   const oppositeLabel = `${rowLetter(rows - 1)}${cols}`;
   const oppositeWellIdx = rows * cols - 1;
   const estPitch = defaultPitchForGrid(rows, cols);
+  const colPitchEst = importedRck
+    ? swapRckPitch
+      ? importedRck.rowPitchMm
+      : importedRck.colPitchMm
+    : estPitch;
+  const rowPitchEst = importedRck
+    ? swapRckPitch
+      ? importedRck.colPitchMm
+      : importedRck.rowPitchMm
+    : estPitch;
 
   const capturedCount =
     (capturedFlags.a1 ? 1 : 0) + (capturedFlags.tr ? 1 : 0) + (capturedFlags.bl ? 1 : 0);
@@ -132,20 +152,20 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
   // Predicted TR and BL from A1 using Robowski deck orientation (-X right, -Y front by default)
   const dirSign = flipDeckAxes ? 1 : -1;
   const estimatedTrXY = useMemo<[number, number]>(() => {
-    const colSpan = Math.max(0, cols - 1) * estPitch;
+    const colSpan = Math.max(0, cols - 1) * colPitchEst;
     return [
       Number(clamp(a1X + dirSign * colSpan, -435, 5).toFixed(2)),
       Number(clamp(a1Y, -415, 5).toFixed(2)),
     ];
-  }, [a1X, a1Y, cols, estPitch, dirSign]);
+  }, [a1X, a1Y, cols, colPitchEst, dirSign]);
 
   const estimatedBlXY = useMemo<[number, number]>(() => {
-    const rowSpan = Math.max(0, rows - 1) * estPitch;
+    const rowSpan = Math.max(0, rows - 1) * rowPitchEst;
     return [
       Number(clamp(a1X, -435, 5).toFixed(2)),
       Number(clamp(a1Y + dirSign * rowSpan, -415, 5).toFixed(2)),
     ];
-  }, [a1X, a1Y, rows, estPitch, dirSign]);
+  }, [a1X, a1Y, rows, rowPitchEst, dirSign]);
 
   const disabled = cmdBusy || ptActive;
   const motionDisabled = disabled || !hardwareReady;
@@ -154,6 +174,9 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
   const resetForNewPlate = () => {
     setEditingId('');
     setLastSaved(null);
+    setImportedRck(null);
+    setSwapRckPitch(false);
+    setRckError('');
     setCapturedFlags({ a1: false, tr: false, bl: false });
     setActiveCorner('a1');
     setA1X(0);
@@ -168,6 +191,9 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
   const applyTemplate = (tpl: (typeof TEMPLATES)[number]) => {
     setEditingId('');
     setLastSaved(null);
+    setImportedRck(null);
+    setSwapRckPitch(false);
+    setRckError('');
     setName(tpl.name);
     setRows(tpl.rows);
     setCols(tpl.cols);
@@ -177,9 +203,61 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
     setLocalHint(`Selected ${tpl.label} (${tpl.sub}, ~${tpl.pitch} mm pitch).`);
   };
 
+  const handleImportRckFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    // Reset input value so selecting the same file again still triggers onChange
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const rawText = await file.text();
+      const parsed = parseHamiltonRck(rawText, file.name);
+      if ('error' in parsed) {
+        setRckError(parsed.error);
+        setImportedRck(null);
+        return;
+      }
+      const d = parsed.data;
+      setRckError('');
+      setImportedRck(d);
+      setSwapRckPitch(false);
+      setEditingId('');
+      setLastSaved(null);
+      setName(d.plateName);
+      setRows(d.rows);
+      setCols(d.cols);
+      setCapturedFlags((prev) => ({ a1: prev.a1, tr: false, bl: false }));
+      setActiveCorner(capturedFlags.a1 ? 'tr' : 'a1');
+      setLocalHint(
+        `Loaded Hamilton .rck "${d.fileName}" (${d.rows}×${d.cols}, ${d.colPitchMm}×${d.rowPitchMm} mm spacing). ` +
+          (capturedFlags.a1
+            ? `Click "Jump near A${d.cols}" or "Fill from A1" to place the other two corners, then verify the far corner & Z.`
+            : 'Capture A1 on Robowski first — the app will predict the exact positions of the other two corners.')
+      );
+    } catch (err) {
+      setRckError(err instanceof Error ? err.message : 'Could not read the selected .rck file.');
+      setImportedRck(null);
+    }
+  };
+
+  const handleApplyRckCornersFromA1 = () => {
+    if (!importedRck || !capturedFlags.a1) return;
+    setTrX(estimatedTrXY[0]);
+    setTrY(estimatedTrXY[1]);
+    setBlX(estimatedBlXY[0]);
+    setBlY(estimatedBlXY[1]);
+    setCapturedFlags({ a1: true, tr: true, bl: true });
+    setLocalHint(
+      `Filled ${topRightLabel} and ${bottomLeftLabel} using ${importedRck.fileName} spacing (${colPitchEst}×${rowPitchEst} mm). ` +
+        `Click "Verify ${oppositeLabel}" over the far corner before saving to confirm there is no tilt, and check Z height.`
+    );
+  };
+
   const loadPresetForEdit = (p: RobotPlatePreset) => {
     setEditingId(p.id);
     setLastSaved(null);
+    setImportedRck(null);
+    setSwapRckPitch(false);
+    setRckError('');
     setName(p.name);
     setPlateSlot(p.plateSlot);
     setRows(p.rows);
@@ -746,9 +824,9 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
             </span>
           </div>
 
-          <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap', alignItems: 'center' }}>
             {TEMPLATES.map((tpl) => {
-              const active = rows === tpl.rows && cols === tpl.cols;
+              const active = !importedRck && rows === tpl.rows && cols === tpl.cols;
               return (
                 <button
                   key={tpl.id}
@@ -761,8 +839,144 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
                 </button>
               );
             })}
+            <input
+              ref={rckFileInputRef}
+              type="file"
+              accept=".rck,.rckx,.xml,.txt"
+              onChange={handleImportRckFile}
+              style={{ display: 'none' }}
+              aria-label="Import Hamilton .rck labware file"
+            />
+            <button
+              type="button"
+              className={`btn sm${importedRck ? ' pri' : ''}`}
+              onClick={() => rckFileInputRef.current?.click()}
+              title="Import a Hamilton Vantage / VENUS .rck file to pre-fill rows, columns, and exact well spacing"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '5px',
+                fontSize: '11px',
+                padding: '3px 9px',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              <Upload size={12} />
+              <span>Import .rck</span>
+            </button>
           </div>
         </div>
+
+        {/* Imported Hamilton .rck geometry summary / error */}
+        {rckError && (
+          <div
+            style={{
+              padding: '8px 10px',
+              borderRadius: '6px',
+              background: 'color-mix(in srgb, var(--bad) 8%, var(--bg))',
+              border: '1px solid color-mix(in srgb, var(--bad) 40%, var(--line))',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '8px',
+              fontSize: '11.5px',
+              color: 'var(--bad)',
+            }}
+          >
+            <span>{rckError}</span>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => setRckError('')}
+              aria-label="Dismiss .rck error"
+              style={{ padding: '2px 5px' }}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
+
+        {importedRck && (
+          <div
+            style={{
+              padding: '9px 11px',
+              borderRadius: '6px',
+              background: 'color-mix(in srgb, var(--acc) 7%, var(--bg))',
+              border: '1px solid color-mix(in srgb, var(--acc) 35%, var(--line))',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '6px',
+              fontSize: '11.5px',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: '8px',
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap' }}>
+                <strong style={{ color: 'var(--fg)' }}>Hamilton .rck loaded</strong>
+                <span className="mono" style={{ color: 'var(--acc)', fontWeight: 600 }}>
+                  {importedRck.fileName}
+                </span>
+                <span className="mono" style={{ color: 'var(--fg2)' }}>
+                  · {importedRck.rows}×{importedRck.cols} · Spacing {colPitchEst.toFixed(2)}×{rowPitchEst.toFixed(2)} mm
+                  {importedRck.dimDxMm && importedRck.dimDyMm
+                    ? ` · Plate ${importedRck.dimDxMm}×${importedRck.dimDyMm}${importedRck.dimDzMm ? `×${importedRck.dimDzMm}` : ''} mm`
+                    : ''}
+                </span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+                {Math.abs(importedRck.colPitchMm - importedRck.rowPitchMm) > 0.05 && (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => setSwapRckPitch((s) => !s)}
+                    title="Use if your plate sits rotated 90° on Robowski compared to Hamilton"
+                    style={{ fontSize: '11px', padding: '3px 8px', whiteSpace: 'nowrap' }}
+                  >
+                    Swap X/Y pitch
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn sm pri"
+                  disabled={!capturedFlags.a1}
+                  onClick={handleApplyRckCornersFromA1}
+                  title={
+                    capturedFlags.a1
+                      ? `Fill ${topRightLabel} and ${bottomLeftLabel} from A1 using exact .rck spacing (verify ${oppositeLabel} afterwards)`
+                      : 'Capture A1 on Robowski first'
+                  }
+                  style={{ fontSize: '11px', padding: '3px 9px', whiteSpace: 'nowrap' }}
+                >
+                  Fill {topRightLabel} &amp; {bottomLeftLabel} from A1
+                </button>
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => {
+                    setImportedRck(null);
+                    setSwapRckPitch(false);
+                  }}
+                  title="Clear imported .rck spacing"
+                  aria-label="Clear imported .rck spacing"
+                  style={{ padding: '2px 5px' }}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            </div>
+            <div style={{ color: 'var(--mut)', lineHeight: 1.4 }}>
+              Exact well spacing is now used for “Jump near {topRightLabel}” and “Jump near {bottomLeftLabel}”. Still teach <strong>A1</strong> on Robowski, verify the far corner <strong>{oppositeLabel}</strong> to check for holder tilt, and confirm safe <strong>Z</strong> height.
+              {importedRck.warnings.length > 0 && ` Note: ${importedRck.warnings.join(' ')}`}
+            </div>
+          </div>
+        )}
 
         {/* Plate metadata compact row */}
         <div

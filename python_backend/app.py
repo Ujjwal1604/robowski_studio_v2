@@ -17,6 +17,7 @@ Run on your personal lab PC with uv:
 
 from __future__ import annotations
 
+import ast
 import atexit
 import copy
 import csv
@@ -1276,6 +1277,13 @@ _FALLBACK_LIQUID_CLASS: Dict[tuple[str, str], int] = {
 _LONG_ROBOT_COMMANDS = {
     "init_hardware",
     "home_xy",
+    "move_idle",
+    "move_to_trash",
+    "move_to_balance",
+    "move_to_nanodrop",
+    "pick_tip",
+    "discard_tip",
+    "change_tip",
     "check_liquid_level",
     "balance_read",
     "nanodrop_wash_cycle",
@@ -1765,9 +1773,82 @@ def _resolve_confined_run_xlsx(
     return None
 
 
-def _parse_robot_run_xlsx(xlsx_path: Path, data_dir: Path) -> Optional[Dict[str, Any]]:
+def _parse_full_status_dict(raw_val: Any) -> Optional[Dict[str, Any]]:
+    if isinstance(raw_val, dict):
+        return raw_val
+    if raw_val is None:
+        return None
+    text = str(raw_val).strip()
+    if not text or text.lower() in {"nan", "none", "null", "{}"}:
+        return None
     try:
-        wb = load_workbook(xlsx_path, read_only=True, data_only=True)
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    try:
+        parsed = ast.literal_eval(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    try:
+        sanitized = re.sub(r"Timestamp\(([^)]*)\)", r"\1", text)
+        sanitized = re.sub(r"datetime\.datetime\([^)]*\)", "'timestamp'", sanitized)
+        sanitized = re.sub(r"np\.[a-zA-Z0-9_]+\(([^)]*)\)", r"\1", sanitized)
+        sanitized = re.sub(r"\b(?:nan|NaN|NaT)\b", "None", sanitized)
+        parsed = ast.literal_eval(sanitized)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    return None
+
+
+def _classify_step_state(val: Any) -> str:
+    if isinstance(val, (list, tuple)):
+        val = val[0] if val else ""
+    if isinstance(val, dict):
+        val = val.get("status") if "status" in val else val.get("state", "")
+    if isinstance(val, bool):
+        return "completed" if val else "not_started"
+    s = str(val if val is not None else "").strip().lower()
+    if s in {"completed", "complete", "done", "finished", "dispensed", "reacted", "ok", "success", "true", "1", "yes"}:
+        return "completed"
+    if s in {"skipped", "skip", "not_needed", "zero", "empty", "n/a", "na"}:
+        return "skipped"
+    if s in {
+        "in_progress",
+        "in progress",
+        "running",
+        "started",
+        "partial",
+        "pipetting",
+        "aspirating",
+        "dispensing",
+        "working",
+        "active",
+        "ongoing",
+    }:
+        return "in_progress"
+    return "not_started"
+
+
+def _parse_robot_run_xlsx(xlsx_path: Path, data_dir: Path) -> Optional[Dict[str, Any]]:
+    raw_bytes: Optional[bytes] = None
+    for attempt in range(3):
+        try:
+            raw_bytes = xlsx_path.read_bytes()
+            if raw_bytes:
+                break
+        except OSError:
+            if attempt < 2:
+                time.sleep(0.12)
+    if not raw_bytes:
+        return None
+    try:
+        wb = load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
     except Exception:
         return None
     try:
@@ -1784,25 +1865,43 @@ def _parse_robot_run_xlsx(xlsx_path: Path, data_dir: Path) -> Optional[Dict[str,
             return None
 
         headers = [str(c or "").strip() for c in rx_rows[0]]
-        col_idx = {h: i for i, h in enumerate(headers)}
-        vol_substances = [h[4:].strip() for h in headers if h.startswith("vol#")]
+        col_lower = {h.lower(): i for i, h in enumerate(headers) if h}
+        vol_substances = [h[4:].strip() for h in headers if h.lower().startswith("vol#") and len(h) > 4]
+        vol_col_by_sub = {h[4:].strip().lower(): i for i, h in enumerate(headers) if h.lower().startswith("vol#") and len(h) > 4}
+        status_col_by_sub = {
+            h.split("#", 1)[1].strip().lower(): i
+            for i, h in enumerate(headers)
+            if "#" in h and h.split("#", 1)[0].strip().lower() in {"status", "done", "state"}
+        }
+        canonical_sub_name = {s.lower(): s for s in vol_substances}
 
-        status_col = col_idx.get("status")
-        full_status_col = col_idx.get("full_status")
-        barcode_col = col_idx.get("plate_barcode")
-        dil_barcode_col = col_idx.get("plate_barcodes_for_dilution")
-        dur_col = col_idx.get("reaction_duration")
+        status_col = next(
+            (col_lower[k] for k in ("status", "reaction_status", "run_status", "pipetting_status", "state") if k in col_lower),
+            None,
+        )
+        full_status_col = next(
+            (col_lower[k] for k in ("full_status", "fullstatus", "detailed_status") if k in col_lower),
+            None,
+        )
+        barcode_col = col_lower.get("plate_barcode")
+        dil_barcode_col = col_lower.get("plate_barcodes_for_dilution")
+        dur_col = col_lower.get("reaction_duration")
 
         total_vials = 0
         completed_vials = 0
         in_progress_vials = 0
         not_started_vials = 0
+        reagent_steps_done = 0
+        reagent_steps_total = 0
         well_states: List[str] = []
+        well_details: List[str] = []
         sub_done: Dict[str, int] = {s: 0 for s in vol_substances}
         sub_total: Dict[str, int] = {s: 0 for s in vol_substances}
+        extra_sub_order: List[str] = []
         plate_barcode: Optional[str] = None
         dilution_barcodes: List[str] = []
         reaction_duration: Optional[float] = None
+        any_full_status_found = False
 
         for row in rx_rows[1:]:
             if not row or all(v is None or str(v).strip() == "" for v in row):
@@ -1822,42 +1921,96 @@ def _parse_robot_run_xlsx(xlsx_path: Path, data_dir: Path) -> Optional[Dict[str,
                 except Exception:
                     pass
 
+            row_nonzero_subs: List[str] = []
             for sub in vol_substances:
-                ci = col_idx.get(f"vol#{sub}")
+                ci = vol_col_by_sub.get(sub.lower())
                 try:
-                    if ci is not None and ci < len(row) and float(row[ci] or 0) >= 0.5:
-                        sub_total[sub] = sub_total.get(sub, 0) + 1
+                    if ci is not None and ci < len(row) and float(row[ci] or 0) > 0.0:
+                        row_nonzero_subs.append(sub)
                 except Exception:
                     pass
 
             fs_raw = row[full_status_col] if (full_status_col is not None and full_status_col < len(row)) else None
-            st_raw = str(row[status_col]).strip().lower() if (status_col is not None and status_col < len(row) and row[status_col] is not None) else ""
+            st_raw = row[status_col] if (status_col is not None and status_col < len(row)) else None
+            col_state = _classify_step_state(st_raw)
+            fs_dict = _parse_full_status_dict(fs_raw)
 
-            w_state = "not_started"
-            if fs_raw:
-                try:
-                    fs_dict = json.loads(str(fs_raw))
-                    if isinstance(fs_dict, dict) and fs_dict:
-                        done_here = 0
-                        total_here = 0
-                        for k, val in fs_dict.items():
-                            state_str = str(val[0] if isinstance(val, list) and val else val).lower()
-                            total_here += 1
-                            if state_str == "completed":
-                                done_here += 1
-                                sub_done[k] = sub_done.get(k, 0) + 1
-                                if k not in sub_total:
-                                    sub_total[k] = total_vials
-                        if total_here > 0 and done_here >= total_here:
-                            w_state = "completed"
-                        elif done_here > 0:
-                            w_state = "in_progress"
-                except Exception:
-                    pass
-            elif st_raw in {"completed", "done", "finished"}:
-                w_state = "completed"
-            elif st_raw in {"in_progress", "running", "started"}:
-                w_state = "in_progress"
+            done_here = 0
+            active_here = 0
+            req_here = 0
+            done_names_here: List[str] = []
+
+            if isinstance(fs_dict, dict) and fs_dict:
+                any_full_status_found = True
+                for raw_k, val in fs_dict.items():
+                    k_clean = str(raw_k).strip()
+                    if k_clean.lower().startswith("vol#"):
+                        k_clean = k_clean[4:].strip()
+                    if not k_clean:
+                        continue
+                    canon = canonical_sub_name.get(k_clean.lower(), k_clean)
+                    if canon not in sub_total:
+                        sub_total[canon] = 0
+                        sub_done[canon] = 0
+                        extra_sub_order.append(canon)
+                    st = _classify_step_state(val)
+                    if st == "skipped":
+                        continue
+                    req_here += 1
+                    sub_total[canon] = sub_total.get(canon, 0) + 1
+                    if st == "completed":
+                        done_here += 1
+                        sub_done[canon] = sub_done.get(canon, 0) + 1
+                        done_names_here.append(canon)
+                    elif st == "in_progress":
+                        active_here += 1
+            elif status_col_by_sub:
+                any_full_status_found = True
+                for sub_low, ci in status_col_by_sub.items():
+                    if ci >= len(row) or row[ci] is None:
+                        continue
+                    canon = canonical_sub_name.get(sub_low, sub_low)
+                    if canon not in sub_total:
+                        sub_total[canon] = 0
+                        sub_done[canon] = 0
+                        extra_sub_order.append(canon)
+                    st = _classify_step_state(row[ci])
+                    if st == "skipped":
+                        continue
+                    req_here += 1
+                    sub_total[canon] = sub_total.get(canon, 0) + 1
+                    if st == "completed":
+                        done_here += 1
+                        sub_done[canon] = sub_done.get(canon, 0) + 1
+                        done_names_here.append(canon)
+                    elif st == "in_progress":
+                        active_here += 1
+            else:
+                for sub in row_nonzero_subs:
+                    sub_total[sub] = sub_total.get(sub, 0) + 1
+                    if col_state == "completed":
+                        sub_done[sub] = sub_done.get(sub, 0) + 1
+
+            if req_here > 0:
+                reagent_steps_total += req_here
+                reagent_steps_done += done_here
+                if done_here >= req_here:
+                    w_state = "completed"
+                elif done_here > 0 or active_here > 0:
+                    w_state = "in_progress"
+                elif col_state in {"completed", "in_progress"}:
+                    w_state = col_state
+                else:
+                    w_state = "not_started"
+                detail_str = f"{done_here}/{req_here} reagents"
+                if done_names_here and done_here < req_here:
+                    detail_str += f" ({', '.join(done_names_here[:4])})"
+                well_details.append(detail_str)
+            else:
+                w_state = col_state if col_state in {"completed", "in_progress"} else "not_started"
+                well_details.append(
+                    "Finished" if w_state == "completed" else ("In progress" if w_state == "in_progress" else "Waiting")
+                )
 
             if w_state == "completed":
                 completed_vials += 1
@@ -1911,7 +2064,8 @@ def _parse_robot_run_xlsx(xlsx_path: Path, data_dir: Path) -> Optional[Dict[str,
                     )
 
         substances = []
-        for s_name in (vol_substances or list(sub_done.keys())):
+        ordered_subs = list(vol_substances) + [s for s in extra_sub_order if s not in vol_substances]
+        for s_name in ordered_subs:
             tot = max(sub_total.get(s_name, 0), sub_done.get(s_name, 0))
             dn = sub_done.get(s_name, 0)
             if tot <= 0:
@@ -1925,27 +2079,38 @@ def _parse_robot_run_xlsx(xlsx_path: Path, data_dir: Path) -> Optional[Dict[str,
                 }
             )
 
-        pct_complete = (
-            round(((completed_vials + 0.5 * in_progress_vials) / total_vials) * 100.0, 1)
-            if total_vials > 0
-            else 0.0
-        )
-        rel = str(xlsx_path.resolve().relative_to(data_dir.resolve())).replace("\\", "/")
+        if reagent_steps_total > 0:
+            pct_complete = round(min(100.0, (reagent_steps_done / reagent_steps_total) * 100.0), 1)
+        elif total_vials > 0:
+            pct_complete = round(((completed_vials + 0.5 * in_progress_vials) / total_vials) * 100.0, 1)
+        else:
+            pct_complete = 0.0
+
+        try:
+            rel = str(xlsx_path.resolve().relative_to(data_dir.resolve())).replace("\\", "/")
+        except Exception:
+            rel = xlsx_path.name
         mtime = xlsx_path.stat().st_mtime
         return {
             "fileName": xlsx_path.name,
             "relativePath": rel,
+            "sheetName": sheet_name,
             "updatedIso": datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat(),
             "totalVials": total_vials,
             "completedVials": completed_vials,
             "inProgressVials": in_progress_vials,
             "notStartedVials": not_started_vials,
+            "reagentStepsDone": reagent_steps_done,
+            "reagentStepsTotal": reagent_steps_total,
+            "hasStatusColumn": status_col is not None,
+            "hasFullStatusColumn": (full_status_col is not None) or any_full_status_found,
             "percentComplete": pct_complete,
             "plateBarcode": plate_barcode,
             "dilutionBarcodes": dilution_barcodes,
             "reactionDurationHours": reaction_duration,
             "substances": substances,
             "wellStates": well_states[:162],
+            "wellDetails": well_details[:162],
             "stocks": stocks_live,
         }
     finally:
@@ -2281,11 +2446,13 @@ def api_robot_relay_ack(payload: RelayAckPayload, request: Request) -> Dict[str,
 def api_robot_relay_result(payload: RelayCommandResultPayload, request: Request) -> Dict[str, Any]:
     """Receives execution result for a relayed hardware command from robot_pc_agent.py."""
     _verify_relay_token(request)
+    now_ts = datetime.now(timezone.utc).timestamp()
     now_iso = datetime.now(timezone.utc).isoformat()
     dumped = payload.model_dump()
     final_state = "completed" if payload.ok else "failed"
     dumped["state"] = final_state
     with _RELAY_LOCK:
+        _RELAY_STATE["pushedAt"] = now_ts
         rec = _RELAY_STATE["commands"].get(payload.commandId)
         if isinstance(rec, dict):
             rec["state"] = final_state
@@ -2293,12 +2460,30 @@ def api_robot_relay_result(payload: RelayCommandResultPayload, request: Request)
             rec["result"] = dumped
         if _RELAY_STATE.get("activeCommandId") == payload.commandId:
             _RELAY_STATE["activeCommandId"] = None
+        if isinstance(_RELAY_STATE["status"], dict):
+            st = _RELAY_STATE["status"]
+            if payload.hardware:
+                st["hardware"] = payload.hardware
+            if isinstance(payload.data, dict) and isinstance(payload.data.get("tipRacks"), list):
+                st["tipRacks"] = payload.data["tipRacks"]
+            hw_now = st.get("hardware") if isinstance(st.get("hardware"), dict) else {}
+            pt_act = isinstance(hw_now.get("plateTransfer"), dict) and bool(hw_now["plateTransfer"].get("active"))
+            nd_act = isinstance(hw_now.get("nativeDilution"), dict) and bool(hw_now["nativeDilution"].get("active"))
+            sr_act = isinstance(hw_now.get("scriptRun"), dict) and bool(hw_now["scriptRun"].get("active"))
+            if not hw_now.get("busy") and not pt_act and not nd_act and not sr_act:
+                rname = str(st.get("robotName") or ROBOT_NAME)
+                if payload.ok:
+                    st["state"] = "idle"
+                    st["headline"] = f"{rname} is idle and ready"
+                    st["detail"] = payload.humanMessage or "Last command completed."
+                else:
+                    st["state"] = "error"
+                    st["headline"] = f"{rname} command did not complete"
+                    st["detail"] = payload.humanMessage or payload.error or "Command failed."
         waiter = _RELAY_STATE["waiters"].get(payload.commandId)
         if waiter is not None:
             waiter["result"] = dumped
             waiter["event"].set()
-        if payload.hardware and isinstance(_RELAY_STATE["status"], dict):
-            _RELAY_STATE["status"]["hardware"] = payload.hardware
     return {"ok": True}
 
 
@@ -3830,6 +4015,9 @@ def api_robot_command(req: RobotCommandRequest, request: Request) -> Dict[str, A
                 human_msg = f"Zeus Z={z_pos}, tip {'attached' if tip_on else 'none'}, error={err_code or 'none'}."
 
         _ROBOT_HW["lastError"] = None
+        pt_active_now = isinstance(_ROBOT_HW.get("plateTransfer"), dict) and bool(_ROBOT_HW["plateTransfer"].get("active"))
+        if not pt_active_now:
+            _ROBOT_HW["busy"] = False
         return {
             "ok": True,
             "executed": True,
@@ -3842,6 +4030,9 @@ def api_robot_command(req: RobotCommandRequest, request: Request) -> Dict[str, A
     except Exception as exc:
         friendly = _format_friendly_hardware_error(cmd, exc)
         _ROBOT_HW["lastError"] = friendly
+        pt_active_now = isinstance(_ROBOT_HW.get("plateTransfer"), dict) and bool(_ROBOT_HW["plateTransfer"].get("active"))
+        if not pt_active_now:
+            _ROBOT_HW["busy"] = False
         return {
             "ok": False,
             "executed": True,
@@ -3865,4 +4056,4 @@ if __name__ == "__main__":
 
     host = os.environ.get("ROBOWSKI_HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "8000"))
-    uvicorn.run("app:app", host=host, port=port, reload=False)
+    uvicorn.run("app:app", host=host, port=port, reload=False, timeout_keep_alive=65)

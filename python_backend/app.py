@@ -3015,6 +3015,43 @@ def _command_snippet(cmd: str, p: Dict[str, Any]) -> tuple[str, str]:
         return ("Resume paused native dilution", "# Resume signal sent to paused native dilution worker")
     if cmd == "native_dilute_stop":
         return ("Stop native dilution cleanly after current well", "# Stop signal sent to active native dilution worker")
+    if cmd == "inspect_reaction_xlsx":
+        src = str(p.get("source_mode", "existing"))
+        return (
+            f"Pre-flight audit reaction workbook ({src})",
+            "# Inspect reactions_with_run_info & stock_solutions for tip counts, bottle levels, and completed events",
+        )
+    if cmd == "native_reaction_start":
+        seq = "by substance" if str(p.get("sequence", "by_solvent")) == "by_solvent" else "vial-by-vial"
+        src = str(p.get("source_mode", "existing"))
+        return (
+            f"Start Native Reaction Runner ({src}, {seq})",
+            f"# Native Reaction Runner ({seq}) with dual-layer Excel backup, atomic per-dispense Excel/checkpoint saves, and live Z tracking",
+        )
+    if cmd == "native_reaction_pause":
+        return ("Pause native reaction safely after current dispense", "# Pause signal sent to active native reaction worker")
+    if cmd == "native_reaction_resume":
+        return ("Resume paused native reaction", "# Resume signal sent to paused native reaction worker")
+    if cmd == "native_reaction_stop":
+        return ("Stop native reaction cleanly after current dispense", "# Stop signal sent to active native reaction worker")
+    if cmd == "native_reaction_skip_failed":
+        return ("Skip failed dispense and continue native reaction", "# Skip failed dispense event and resume native reaction worker")
+    if cmd == "native_reaction_retry_failed":
+        return ("Retry failed dispense in native reaction", "# Retry failed dispense event in native reaction worker")
+    if cmd == "native_reaction_skip_delay":
+        return ("Skip active reagent delay timer now", "# Skip active reagent delay countdown in native reaction worker")
+    if cmd == "resume_checkpoint":
+        jt = str(p.get("job_type", "reaction"))
+        return (
+            f"Resume interrupted {jt.replace('_', ' ')} run from saved checkpoint",
+            f"# Reload atomic checkpoint for {jt} and continue from next uncompleted step",
+        )
+    if cmd == "discard_checkpoint":
+        jt = str(p.get("job_type", "reaction"))
+        return (
+            f"Discard saved checkpoint for {jt.replace('_', ' ')}",
+            f"# Remove saved crash-recovery checkpoint file for {jt}",
+        )
     if cmd == "save_plate_preset":
         name = str(p.get("name", "Custom plate")).strip()
         r = int(p.get("rows", 8))
@@ -3302,6 +3339,13 @@ def api_robot_command(req: RobotCommandRequest, request: Request) -> Dict[str, A
             "native_dilute_stop",
             "native_dilute_pause",
             "native_dilute_resume",
+            "native_reaction_stop",
+            "native_reaction_pause",
+            "native_reaction_resume",
+            "native_reaction_skip_failed",
+            "native_reaction_retry_failed",
+            "native_reaction_skip_delay",
+            "discard_checkpoint",
             "stop_robowski_script",
         }
 
@@ -4069,6 +4113,21 @@ def api_robot_command(req: RobotCommandRequest, request: Request) -> Dict[str, A
                 err_code = zm.getErrorCode()
                 result_data = {"zPosition": z_pos, "tipPresent": tip_on, "errorCode": err_code}
                 human_msg = f"Zeus Z={z_pos}, tip {'attached' if tip_on else 'none'}, error={err_code or 'none'}."
+            elif cmd in {
+                "inspect_reaction_xlsx",
+                "native_reaction_start",
+                "native_reaction_pause",
+                "native_reaction_resume",
+                "native_reaction_stop",
+                "native_reaction_skip_failed",
+                "native_reaction_retry_failed",
+                "native_reaction_skip_delay",
+                "resume_checkpoint",
+                "discard_checkpoint",
+            }:
+                raise RuntimeError(
+                    "Native Reaction Runner and Checkpoint Recovery run via the Robot PC helper (robot_pc_agent.py v2.3.0+)."
+                )
 
         _ROBOT_HW["lastError"] = None
         pt_active_now = isinstance(_ROBOT_HW.get("plateTransfer"), dict) and bool(_ROBOT_HW["plateTransfer"].get("active"))

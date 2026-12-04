@@ -16,8 +16,10 @@ import type {
   RobotLiveStatus,
   RobotNativeDilutionStageProgress,
   RobotNativeDilutionState,
+  RobotNativeReactionState,
   RobotPlatePreset,
   RobotPlateTransferState,
+  RobotRecoverableCheckpoint,
   RobotTipRackSummary,
 } from './predictor/backendClient';
 
@@ -180,6 +182,17 @@ const COMMANDS_ALLOWED_WITHOUT_HOMING = new Set([
   'save_plate_preset',
   'delete_plate_preset',
   'plate_transfer_stop',
+  'native_dilute_pause',
+  'native_dilute_resume',
+  'native_dilute_stop',
+  'inspect_reaction_xlsx',
+  'native_reaction_pause',
+  'native_reaction_resume',
+  'native_reaction_stop',
+  'native_reaction_skip_failed',
+  'native_reaction_retry_failed',
+  'native_reaction_skip_delay',
+  'discard_checkpoint',
   'nanodrop_connect',
   'nanodrop_disconnect',
   'nanodrop_lid_open',
@@ -385,6 +398,11 @@ export class RobotSimulator {
   private nativeDilution: RobotNativeDilutionState | null = null;
   private nativeDilutionStopRequested = false;
   private nativeDilutionPaused = false;
+  private nativeReaction: RobotNativeReactionState | null = null;
+  private nativeReactionStopRequested = false;
+  private nativeReactionPaused = false;
+  private nativeReactionSkipDelayRequested = false;
+  private simCheckpoints: Record<string, RobotRecoverableCheckpoint> = {};
 
   private trail: SimTrailPoint[] = [];
   private accidents: SimAccident[] = [];
@@ -446,6 +464,11 @@ export class RobotSimulator {
     this.nativeDilution = null;
     this.nativeDilutionStopRequested = false;
     this.nativeDilutionPaused = false;
+    this.nativeReaction = null;
+    this.nativeReactionStopRequested = false;
+    this.nativeReactionPaused = false;
+    this.nativeReactionSkipDelayRequested = false;
+    this.simCheckpoints = {};
     this.trail = [];
     this.accidents = [];
     this.log = [];
@@ -715,11 +738,26 @@ export class RobotSimulator {
     return this.nativeDilutionPaused && !this.isNativeDilutionStopRequested();
   }
 
+  public isNativeReactionStopRequested(): boolean {
+    return this.nativeReactionStopRequested || this.emergencyStopped;
+  }
+
+  public isNativeReactionPaused(): boolean {
+    return this.nativeReactionPaused && !this.isNativeReactionStopRequested();
+  }
+
+  public isNativeReactionSkipDelayRequested(): boolean {
+    return this.nativeReactionSkipDelayRequested;
+  }
+
   public requestEmergencyStop(): RobotCommandResult {
     this.emergencyStopped = true;
     this.plateTransferStopRequested = true;
     this.nativeDilutionStopRequested = true;
     this.nativeDilutionPaused = false;
+    this.nativeReactionStopRequested = true;
+    this.nativeReactionPaused = false;
+    this.nativeReactionSkipDelayRequested = true;
     this.activeLiquidPhase = 'idle';
     this.busy = false;
     if (this.plateTransfer && this.plateTransfer.active) {
@@ -736,6 +774,14 @@ export class RobotSimulator {
         active: false,
         state: 'stopped',
         message: 'Software Stop triggered — virtual native dilution halted immediately.',
+      };
+    }
+    if (this.nativeReaction && this.nativeReaction.active) {
+      this.nativeReaction = {
+        ...this.nativeReaction,
+        active: false,
+        state: 'stopped',
+        message: 'Software Stop triggered — virtual native reaction halted immediately.',
       };
     }
     this.lastCommand = 'emergency_stop';
@@ -786,6 +832,18 @@ export class RobotSimulator {
             logTail: [...this.nativeDilution.logTail],
           }
         : null,
+      nativeReaction: this.nativeReaction
+        ? {
+            ...this.nativeReaction,
+            logTail: [...this.nativeReaction.logTail],
+          }
+        : null,
+      recoverableCheckpoints: Object.values(this.simCheckpoints).filter((cp) => {
+        if (cp.jobType === 'reaction' && this.nativeReaction?.active) return false;
+        if (cp.jobType === 'native_dilution' && this.nativeDilution?.active) return false;
+        if (cp.jobType === 'plate_transfer' && this.plateTransfer?.active) return false;
+        return true;
+      }),
       platePresets: [...this.platePresets],
       deckLayout: defaultDeckLayoutForHood(this.hood),
       deckLayoutLive: false,
@@ -821,14 +879,18 @@ export class RobotSimulator {
 
   public toLiveStatus(): RobotLiveStatus {
     const hw = this.getHardwareSnapshot();
-    const isWorking = Boolean(hw.busy || hw.plateTransfer?.active || hw.nativeDilution?.active);
+    const isWorking = Boolean(
+      hw.busy || hw.plateTransfer?.active || hw.nativeDilution?.active || hw.nativeReaction?.active
+    );
     const hasCrash = this.accidents.some((a) => a.severity === 'crash');
     return {
       ok: true,
       robotName: `${robotProfileForHood(this.hood).pipetterName} (Simulator)`,
       state: hasCrash && this.emergencyStopped ? 'error' : isWorking ? 'running' : 'idle',
       headline: isWorking
-        ? hw.nativeDilution?.active
+        ? hw.nativeReaction?.active
+          ? hw.nativeReaction.message
+          : hw.nativeDilution?.active
           ? hw.nativeDilution.message
           : hw.plateTransfer?.active
           ? hw.plateTransfer.message
@@ -1799,11 +1861,66 @@ export class RobotSimulator {
       return this.cmdRes(true, true, command, '[SIM] No native dilution is currently running.');
     }
 
+    if (command === 'native_reaction_pause') {
+      if (this.nativeReaction && this.nativeReaction.active) {
+        this.nativeReactionPaused = true;
+        this.nativeReaction.state = 'paused';
+        this.nativeReaction.message = '[SIM] Paused — click Resume to continue.';
+        return this.cmdRes(true, true, command, '[SIM] Native reaction paused.');
+      }
+      return this.cmdRes(true, true, command, '[SIM] No native reaction is currently running.');
+    }
+
+    if (command === 'native_reaction_resume') {
+      if (this.nativeReaction && this.nativeReaction.active) {
+        this.nativeReactionPaused = false;
+        this.nativeReaction.state = 'running';
+        this.nativeReaction.message = '[SIM] Resumed virtual native reaction…';
+        return this.cmdRes(true, true, command, '[SIM] Native reaction resumed.');
+      }
+      return this.cmdRes(true, true, command, '[SIM] No paused native reaction to resume.');
+    }
+
+    if (command === 'native_reaction_stop') {
+      if (this.nativeReaction && this.nativeReaction.active) {
+        this.nativeReactionStopRequested = true;
+        this.nativeReactionPaused = false;
+        this.nativeReactionSkipDelayRequested = true;
+        this.nativeReaction.message = '[SIM] Stop requested — finishing current dispense cleanly…';
+        return this.cmdRes(true, true, command, '[SIM] Stop requested — finishing current dispense cleanly.');
+      }
+      return this.cmdRes(true, true, command, '[SIM] No native reaction is currently running.');
+    }
+
+    if (command === 'native_reaction_skip_delay') {
+      this.nativeReactionSkipDelayRequested = true;
+      if (this.nativeReaction) this.nativeReaction.activeDelay = null;
+      return this.cmdRes(true, true, command, '[SIM] Skipped reagent delay timer.');
+    }
+
+    if (command === 'native_reaction_retry_failed' || command === 'native_reaction_skip_failed') {
+      return this.cmdRes(true, true, command, `[SIM] Handled ${command}.`);
+    }
+
+    if (command === 'discard_checkpoint') {
+      const jt = String(params.job_type || 'reaction');
+      const existed = Boolean(this.simCheckpoints[jt]);
+      delete this.simCheckpoints[jt];
+      return this.cmdRes(
+        true,
+        true,
+        command,
+        existed ? `[SIM] Discarded saved ${jt.replace('_', ' ')} checkpoint.` : `[SIM] No saved ${jt} checkpoint.`
+      );
+    }
+
     if (command === 'kill_alarm') {
       this.emergencyStopped = false;
       this.plateTransferStopRequested = false;
       this.nativeDilutionStopRequested = false;
       this.nativeDilutionPaused = false;
+      this.nativeReactionStopRequested = false;
+      this.nativeReactionPaused = false;
       this.pushLog('ok', command, 'Cleared virtual alarm / Software Stop state.');
       return this.cmdRes(true, true, command, '[SIM] Virtual alarm cleared — ready for motion.');
     }
@@ -3196,6 +3313,169 @@ export class RobotSimulator {
       };
     }
     this.pushLog(state === 'completed' ? 'ok' : state === 'stopped' ? 'warning' : 'crash', 'native_dilute_start', message);
+  }
+
+  public initNativeReactionRun(
+    steps: SimPlannedStep[],
+    meta: {
+      fileName: string;
+      sequence: 'by_solvent' | 'by_vial';
+      totalVials: number;
+      startIndex?: number;
+    }
+  ): { ok: boolean; error?: string } {
+    if (!this.connected || !this.homed) {
+      const msg = 'Virtual robot must be Connected & Homed before starting Native Reaction.';
+      this.recordAccident('warning', 'unhomed_move', 'native_reaction_start', 'Native reaction blocked before homing', msg);
+      return { ok: false, error: msg };
+    }
+    if (steps.length === 0) {
+      return { ok: false, error: 'No reaction dispense steps to simulate.' };
+    }
+    const startIdx = Math.max(0, Math.min(steps.length, meta.startIndex || 0));
+    const plates = [...new Set(steps.map((s) => s.dstPlate))].sort((a, b) => a - b);
+    const substances = [...new Set(steps.map((s) => s.substance))];
+    this.nativeReactionStopRequested = false;
+    this.nativeReactionPaused = false;
+    this.nativeReactionSkipDelayRequested = false;
+    this.busy = true;
+    const first = steps[startIdx] || steps[0];
+    this.nativeReaction = {
+      active: true,
+      state: 'running',
+      excelFileName: meta.fileName,
+      backupFilePath: `backups/${meta.fileName.replace(/\.xlsx$/i, '')}_before_run.xlsx`,
+      hasReactionsBackup: true,
+      hasStockBackup: true,
+      sequence: meta.sequence,
+      totalEvents: steps.length,
+      alreadyCompletedEvents: startIdx,
+      completedEvents: startIdx,
+      skippedEvents: 0,
+      totalVials: meta.totalVials,
+      completedVials: 0,
+      plates,
+      substances,
+      currentPlate: first.dstPlate,
+      currentWell: first.dstSlot,
+      currentWellLabel: formatSimWellName(first.dstSlot, 9),
+      currentSubstance: first.substance,
+      currentVolumeUl: first.volumeUl,
+      currentTipType: first.tipType,
+      activeDelay: null,
+      failedEvent: null,
+      logTail: [
+        `[SIM Native Reaction] Starting ${meta.fileName} (${steps.length - startIdx} dispenses, ${meta.sequence.replace('_', ' ')})`,
+        `[SIM Backup] Created reactions_backup + stock_solutions_backup + backups/ copy`,
+      ],
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      message: `[SIM] Starting Native Reaction (${steps.length - startIdx} dispenses)…`,
+      error: null,
+    };
+    this.pushLog('info', 'native_reaction_start', this.nativeReaction.message);
+    return { ok: true };
+  }
+
+  public async executeNativeReactionStepAsync(
+    step: SimPlannedStep,
+    idx: number,
+    total: number,
+    hooks?: SimMotionHooks
+  ): Promise<{ continueJob: boolean; error?: string }> {
+    if (!this.nativeReaction) return { continueJob: false };
+    if (this.isNativeReactionStopRequested() || hooks?.isAborted?.()) {
+      return { continueJob: false };
+    }
+    const wellLbl = formatSimWellName(step.dstSlot, 9);
+    this.nativeReaction.currentPlate = step.dstPlate;
+    this.nativeReaction.currentWell = step.dstSlot;
+    this.nativeReaction.currentWellLabel = wellLbl;
+    this.nativeReaction.currentSubstance = step.substance;
+    this.nativeReaction.currentVolumeUl = step.volumeUl;
+    this.nativeReaction.currentTipType = step.tipType;
+    this.nativeReaction.message = `[SIM] Dispensing ${step.volumeUl.toFixed(1)} µL ${step.substance} → plate${step.dstPlate} ${wellLbl} (${idx + 1}/${total})`;
+
+    if (step.pickTip) {
+      const tipCmd = this.currentTip ? 'change_tip' : 'pick_tip';
+      const tipRes = await this.executeCommandAsync(tipCmd, { tip_type: step.tipType }, hooks);
+      if (!tipRes.ok) {
+        return { continueJob: false, error: tipRes.error || tipRes.humanMessage };
+      }
+    }
+
+    const res = await this.executeCommandAsync(
+      'transfer_once',
+      {
+        src_plate: step.srcPlate,
+        src_slot: step.srcSlot,
+        dst_plate: step.dstPlate,
+        dst_slot: step.dstSlot,
+        volume_ul: step.volumeUl,
+        solvent: step.solvent,
+        tip_type: step.tipType,
+        src_z: step.srcZ,
+        dst_z: step.dstZ,
+        drop_tip: false,
+      },
+      hooks
+    );
+    if (!res.ok) {
+      return { continueJob: false, error: res.error || res.humanMessage };
+    }
+
+    if (step.dropTip) {
+      await this.executeCommandAsync('discard_tip', {}, hooks);
+    }
+
+    this.nativeReaction.completedEvents = idx + 1;
+    this.nativeReaction.logTail = [
+      ...this.nativeReaction.logTail,
+      `  ✓ plate${step.dstPlate} ${wellLbl}: ${step.volumeUl.toFixed(1)} µL ${step.substance}`,
+    ].slice(-120);
+
+    // Persist simulated checkpoint after each dispense
+    this.simCheckpoints.reaction = {
+      jobType: 'reaction',
+      title: this.nativeReaction.excelFileName,
+      state: 'running',
+      completedSteps: idx + 1,
+      totalSteps: total,
+      skippedSteps: this.nativeReaction.skippedEvents,
+      updatedAt: new Date().toISOString(),
+      excelFileName: this.nativeReaction.excelFileName,
+      backupFilePath: this.nativeReaction.backupFilePath,
+      summary: `${this.nativeReaction.substances.length} reagents • ${this.nativeReaction.totalVials} vials`,
+      nextStepLabel: idx + 1 < total ? `Step ${idx + 2}/${total}` : '',
+    };
+
+    return { continueJob: true };
+  }
+
+  public finishNativeReaction(state: 'completed' | 'stopped' | 'error', message: string): void {
+    this.busy = false;
+    this.nativeReactionPaused = false;
+    if (this.nativeReaction) {
+      this.nativeReaction = {
+        ...this.nativeReaction,
+        active: false,
+        state,
+        activeDelay: null,
+        finishedAt: new Date().toISOString(),
+        message,
+        logTail: [...this.nativeReaction.logTail, `[SIM Native Reaction] ${message}`].slice(-120),
+      };
+      if (state === 'completed') {
+        delete this.simCheckpoints.reaction;
+      } else if (this.simCheckpoints.reaction) {
+        this.simCheckpoints.reaction = {
+          ...this.simCheckpoints.reaction,
+          state,
+          updatedAt: new Date().toISOString(),
+        };
+      }
+    }
+    this.pushLog(state === 'completed' ? 'ok' : state === 'stopped' ? 'warning' : 'crash', 'native_reaction_start', message);
   }
 }
 

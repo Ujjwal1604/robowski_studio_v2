@@ -35,6 +35,7 @@ import {
   type TransferMappingMode,
 } from '../../utils/plateFormats';
 import { PlateCalibrationPanel } from './PlateCalibrationPanel';
+import { CheckpointRecoveryBanner } from './CheckpointRecoveryBanner';
 import { NumericInput } from './NumericInput';
 
 const TRANSFER_SOLVENTS = [
@@ -797,6 +798,11 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
       (ptJob.completedPairs ? ptJob.completedPairs.length : (ptJob.completedList || []).length)
     : 0;
 
+  const transferCheckpoint = useMemo(
+    () => (hw?.recoverableCheckpoints || []).find((cp) => cp.jobType === 'plate_transfer') || null,
+    [hw?.recoverableCheckpoints]
+  );
+
   return (
     <div
       style={{
@@ -807,6 +813,19 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
         border: '1px solid var(--line)',
       }}
     >
+      {sectionMode !== 'calibrate' && (
+        <CheckpointRecoveryBanner
+          checkpoint={transferCheckpoint}
+          disabled={cmdBusy || ptActive}
+          isHomed={Boolean(hw?.connected && hw?.homed)}
+          onResume={async () => {
+            await onRunCommand('resume_checkpoint', { job_type: 'plate_transfer' });
+          }}
+          onDiscard={async () => {
+            await onRunCommand('discard_checkpoint', { job_type: 'plate_transfer' });
+          }}
+        />
+      )}
       {/* Header + 3-mode switcher */}
       <div
         style={{

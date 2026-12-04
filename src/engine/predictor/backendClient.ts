@@ -577,7 +577,7 @@ export interface RobotStockLiveLevel {
   percentRemaining: number;
 }
 
-export const EXPECTED_ROBOT_AGENT_VERSION = '2.2.0';
+export const EXPECTED_ROBOT_AGENT_VERSION = '2.3.0';
 
 export interface RobotCalibratedDeckCoords {
   version?: number;
@@ -732,6 +732,99 @@ export interface RobotNativeDilutionState {
   error?: string | null;
 }
 
+export interface RobotRecoverableCheckpoint {
+  jobType: 'reaction' | 'native_dilution' | 'plate_transfer';
+  title: string;
+  state: 'interrupted' | 'paused' | 'stopped' | 'error' | 'error_paused' | 'running';
+  completedSteps: number;
+  totalSteps: number;
+  skippedSteps?: number;
+  updatedAt?: string | null;
+  excelPath?: string | null;
+  excelFileName?: string | null;
+  backupFilePath?: string | null;
+  summary: string;
+  nextStepLabel?: string;
+}
+
+export interface RobotReactionPreflightBottle {
+  substance: string;
+  plateId: number | null;
+  containerId: number | null;
+  solvent: string;
+  requiredUl: number;
+  availableUl: number;
+  surfaceZ: number | null;
+  measured: boolean;
+  shortfallUl: number;
+  ok: boolean;
+}
+
+export interface RobotReactionPreflightReport {
+  excelPath: string;
+  excelFileName: string;
+  sheetName: string;
+  sequence: 'by_solvent' | 'by_vial';
+  totalVials: number;
+  completedVials: number;
+  totalEvents: number;
+  alreadyCompletedEvents: number;
+  remainingEvents: number;
+  plates: number[];
+  substances: string[];
+  tipsRequired: Record<'50ul' | '300ul' | '1000ul', number>;
+  tipsAvailable: Record<'50ul' | '300ul' | '1000ul', number>;
+  bottles: RobotReactionPreflightBottle[];
+  hasReactionsBackup: boolean;
+  hasStockBackup: boolean;
+  warnings: string[];
+  ready: boolean;
+}
+
+export interface RobotNativeReactionState {
+  active: boolean;
+  state: 'running' | 'paused' | 'error_paused' | 'stopped' | 'completed' | 'error';
+  excelPath?: string;
+  excelFileName: string;
+  backupFilePath?: string | null;
+  hasReactionsBackup?: boolean;
+  hasStockBackup?: boolean;
+  sequence: 'by_solvent' | 'by_vial';
+  totalEvents: number;
+  alreadyCompletedEvents: number;
+  completedEvents: number;
+  skippedEvents: number;
+  totalVials: number;
+  completedVials: number;
+  plates: number[];
+  substances: string[];
+  currentPlate: number | null;
+  currentWell: number | null;
+  currentWellLabel?: string | null;
+  currentSubstance?: string | null;
+  currentVolumeUl?: number | null;
+  currentTipType?: string | null;
+  activeDelay?: {
+    substance: string;
+    remainingSec: number;
+    totalSec: number;
+  } | null;
+  failedEvent?: {
+    eventId: string;
+    plateId: number;
+    containerId: number;
+    wellLabel: string;
+    substance: string;
+    volumeUl: number;
+    error: string;
+  } | null;
+  logTail: string[];
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  message: string;
+  error?: string | null;
+}
+
 export interface RobotDeckPlateInfo {
   plateId: number;
   containerName: string;
@@ -767,6 +860,8 @@ export interface RobotHardwareState {
   idleSecondsRemaining?: number | null;
   plateTransfer?: RobotPlateTransferState | null;
   nativeDilution?: RobotNativeDilutionState | null;
+  nativeReaction?: RobotNativeReactionState | null;
+  recoverableCheckpoints?: RobotRecoverableCheckpoint[];
   scriptRun?: RobotScriptRunState | null;
   defaultSaveFolder?: string | null;
   platePresets?: RobotPlatePreset[];

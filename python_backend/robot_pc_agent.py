@@ -31,6 +31,7 @@ import json
 import math
 import os
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -41,6 +42,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -483,6 +485,14 @@ class RobotPcAgent:
         self._native_dilution_stop = threading.Event()
         self._native_dilution_pause = threading.Event()
         self._native_dilution_thread: Optional[threading.Thread] = None
+        self._native_reaction_stop = threading.Event()
+        self._native_reaction_pause = threading.Event()
+        self._native_reaction_skip_delay = threading.Event()
+        self._native_reaction_error_event = threading.Event()
+        self._native_reaction_error_action: Optional[str] = None
+        self._native_reaction_thread: Optional[threading.Thread] = None
+        self._checkpoints_dir = (SCRIPT_DIR / "checkpoints").resolve()
+        self._checkpoint_lock = threading.Lock()
         self._script_lock = threading.Lock()
         self._script_proc: Optional[subprocess.Popen[str]] = None
         self._script_thread: Optional[threading.Thread] = None
@@ -521,6 +531,7 @@ class RobotPcAgent:
             "lastError": None,
             "plateTransfer": None,
             "nativeDilution": None,
+            "nativeReaction": None,
             "scriptRun": None,
         }
 
@@ -1677,6 +1688,8 @@ class RobotPcAgent:
         pt_snap = copy.deepcopy(pt_job) if isinstance(pt_job, dict) else None
         nd_job = self.hw.get("nativeDilution")
         nd_snap = copy.deepcopy(nd_job) if isinstance(nd_job, dict) else None
+        nr_job = self.hw.get("nativeReaction")
+        nr_snap = copy.deepcopy(nr_job) if isinstance(nr_job, dict) else None
         sr_job = self.hw.get("scriptRun")
         sr_snap = copy.deepcopy(sr_job) if isinstance(sr_job, dict) else None
         return {
@@ -1701,6 +1714,8 @@ class RobotPcAgent:
             "idleSecondsRemaining": idle_rem,
             "plateTransfer": pt_snap,
             "nativeDilution": nd_snap,
+            "nativeReaction": nr_snap,
+            "recoverableCheckpoints": self._load_recoverable_checkpoints(),
             "scriptRun": sr_snap,
             "defaultSaveFolder": str(self._default_save_dir()),
             "platePresets": self._load_plate_presets(),
@@ -1765,8 +1780,16 @@ class RobotPcAgent:
             logged_xlsx = self._extract_logged_excel_path(log_file, raw_tail)
 
             script_xlsx: Optional[Path] = None
+            nr_cur = self.hw.get("nativeReaction")
+            if isinstance(nr_cur, dict) and nr_cur.get("excelPath"):
+                try:
+                    nrc = Path(str(nr_cur["excelPath"])).expanduser().resolve()
+                    if nrc.is_file() and nrc.suffix.lower() == ".xlsx":
+                        script_xlsx = nrc
+                except OSError:
+                    pass
             sr_cur = self.hw.get("scriptRun")
-            if isinstance(sr_cur, dict) and sr_cur.get("excelPath"):
+            if script_xlsx is None and isinstance(sr_cur, dict) and sr_cur.get("excelPath"):
                 try:
                     sc = Path(str(sr_cur["excelPath"])).expanduser().resolve()
                     if sc.is_file() and sc.suffix.lower() == ".xlsx":
@@ -1786,7 +1809,10 @@ class RobotPcAgent:
 
             active_run = None
             target: Optional[Path] = requested_xlsx
-            if target is None and script_xlsx is not None and isinstance(sr_cur, dict) and sr_cur.get("active"):
+            if target is None and script_xlsx is not None and (
+                (isinstance(nr_cur, dict) and nr_cur.get("active"))
+                or (isinstance(sr_cur, dict) and sr_cur.get("active"))
+            ):
                 target = script_xlsx
 
             # Helper to check if Robowski's log was written very recently (meaning logged_xlsx is actively running right now)
@@ -2665,6 +2691,741 @@ class RobotPcAgent:
         nd_job = self.hw.get("nativeDilution")
         return isinstance(nd_job, dict) and bool(nd_job.get("active"))
 
+    def _is_native_reaction_active(self) -> bool:
+        nr_job = self.hw.get("nativeReaction")
+        return isinstance(nr_job, dict) and bool(nr_job.get("active"))
+
+    def _checkpoint_path(self, job_type: str) -> Path:
+        if job_type not in {"reaction", "native_dilution", "plate_transfer"}:
+            raise ValueError(f"Unknown checkpoint job_type '{job_type}'.")
+        return (self._checkpoints_dir / f"{job_type}.json").resolve()
+
+    def _save_checkpoint_atomic(self, job_type: str, payload: Dict[str, Any]) -> None:
+        try:
+            with self._checkpoint_lock:
+                self._checkpoints_dir.mkdir(parents=True, exist_ok=True)
+                target = self._checkpoint_path(job_type)
+                doc = copy.deepcopy(payload)
+                doc["jobType"] = job_type
+                doc["pid"] = os.getpid()
+                doc["updatedAt"] = datetime.now(timezone.utc).isoformat()
+                tmp = target.with_name(f".{job_type}_cp_tmp_{os.getpid()}.json")
+                tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+                os.replace(tmp, target)
+        except Exception:
+            pass
+
+    def _clear_checkpoint(self, job_type: str) -> bool:
+        try:
+            with self._checkpoint_lock:
+                target = self._checkpoint_path(job_type)
+                if target.exists():
+                    target.unlink(missing_ok=True)
+                    return True
+                return False
+        except Exception:
+            return False
+
+    def _read_checkpoint_raw(self, job_type: str) -> Optional[Dict[str, Any]]:
+        try:
+            with self._checkpoint_lock:
+                target = self._checkpoint_path(job_type)
+                if not target.exists() or not target.is_file():
+                    return None
+                raw = json.loads(target.read_text(encoding="utf-8"))
+                return raw if isinstance(raw, dict) else None
+        except Exception:
+            return None
+
+    def _load_recoverable_checkpoints(self) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        active_map = {
+            "reaction": self._is_native_reaction_active(),
+            "native_dilution": self._is_native_dilution_active(),
+            "plate_transfer": isinstance(self.hw.get("plateTransfer"), dict)
+            and bool(self.hw["plateTransfer"].get("active")),
+        }
+        cur_pid = os.getpid()
+        for jt in ("reaction", "native_dilution", "plate_transfer"):
+            if active_map.get(jt):
+                continue
+            cp = self._read_checkpoint_raw(jt)
+            if not cp:
+                continue
+            st = str(cp.get("state") or "interrupted")
+            comp = int(cp.get("completedSteps") or 0)
+            tot = int(cp.get("totalSteps") or 0)
+            if st == "completed" or (tot > 0 and comp >= tot and st not in {"error", "error_paused"}):
+                continue
+            # If the process crashed or power failed while state == "running", mark it clearly as interrupted
+            effective_state = "interrupted" if (st == "running" and cp.get("pid") != cur_pid) else st
+            out.append(
+                {
+                    "jobType": jt,
+                    "title": str(cp.get("title") or jt.replace("_", " ").title()),
+                    "state": effective_state,
+                    "completedSteps": comp,
+                    "totalSteps": tot,
+                    "skippedSteps": int(cp.get("skippedSteps") or 0),
+                    "updatedAt": cp.get("updatedAt"),
+                    "excelPath": cp.get("excelPath"),
+                    "excelFileName": cp.get("excelFileName"),
+                    "backupFilePath": cp.get("backupFilePath"),
+                    "summary": str(cp.get("summary") or ""),
+                    "nextStepLabel": str(cp.get("nextStepLabel") or ""),
+                }
+            )
+        return out
+
+    @staticmethod
+    def _atomic_save_workbook(wb: Any, target: Path) -> None:
+        tmp_dest = target.with_name(f".{target.stem}_nr_tmp_{os.getpid()}_{int(time.time() * 1000) % 100000}.xlsx")
+        try:
+            wb.save(tmp_dest)
+            os.replace(tmp_dest, target)
+        except OSError:
+            try:
+                tmp_dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+            wb.save(target)
+
+    def _ensure_excel_backups(
+        self,
+        xlsx_path: Path,
+        create_backup_file: bool = True,
+        create_backup_sheets: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Dual-layer safe Excel backup matching Ujjwal1604/robowski conventions:
+        1. Timestamped pre-run copy in `<xlsx_dir>/backups/<stem>_<timestamp>_before_run.xlsx`.
+        2. Original sheets copied once inside the workbook (`reactions_backup`, `stock_solutions_backup`,
+           and `version` if missing) — never overwritten on resume.
+        """
+        if openpyxl is None:
+            raise RuntimeError("openpyxl is required on the Robot PC for Native Reaction Runner.")
+        target = xlsx_path.expanduser().resolve()
+        if not target.exists() or not target.is_file():
+            raise RuntimeError(f"Reaction Excel file not found: '{target}'.")
+
+        backup_file_path: Optional[str] = None
+        if create_backup_file:
+            bdir = (target.parent / "backups").resolve()
+            bdir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            bdest = (bdir / f"{target.stem}_{stamp}_before_run.xlsx").resolve()
+            shutil.copy2(target, bdest)
+            backup_file_path = str(bdest)
+
+        has_rxn_backup = False
+        has_stock_backup = False
+        wb = openpyxl.load_workbook(target)
+        try:
+            changed = False
+            # Support workbooks that only have `reactions` by creating `reactions_with_run_info`
+            if "reactions_with_run_info" not in wb.sheetnames and "reactions" in wb.sheetnames:
+                ws_new = wb.copy_worksheet(wb["reactions"])
+                ws_new.title = "reactions_with_run_info"
+                changed = True
+            if create_backup_sheets:
+                if "reactions_with_run_info" in wb.sheetnames and "reactions_backup" not in wb.sheetnames:
+                    ws_b = wb.copy_worksheet(wb["reactions_with_run_info"])
+                    ws_b.title = "reactions_backup"
+                    changed = True
+                if "stock_solutions" in wb.sheetnames and "stock_solutions_backup" not in wb.sheetnames:
+                    ws_sb = wb.copy_worksheet(wb["stock_solutions"])
+                    ws_sb.title = "stock_solutions_backup"
+                    changed = True
+            if "version" not in wb.sheetnames:
+                ws_v = wb.create_sheet(title="version")
+                ws_v.append(["version"])
+                ws_v.append([f"robowski_studio_native_{AGENT_VERSION}"])
+                changed = True
+            has_rxn_backup = "reactions_backup" in wb.sheetnames
+            has_stock_backup = "stock_solutions_backup" in wb.sheetnames
+            if changed:
+                self._atomic_save_workbook(wb, target)
+        finally:
+            wb.close()
+
+        return {
+            "backupFilePath": backup_file_path,
+            "hasReactionsBackup": has_rxn_backup,
+            "hasStockBackup": has_stock_backup,
+        }
+
+    def _resolve_reaction_excel_path(self, params: Dict[str, Any]) -> Path:
+        mode = str(params.get("source_mode") or "existing").strip().lower()
+        mapped = {
+            "excel_source": mode,
+            "excel_rel_path": params.get("excel_rel_path", ""),
+            "excel_full_path": params.get("excel_full_path", ""),
+            "excel_filename": params.get("excel_filename", "studio_reaction.xlsx"),
+            "excel_base64": params.get("excel_base64", ""),
+            "save_dir": params.get("save_dir", ""),
+        }
+        p_str = self._prepare_script_excel_path(mapped)
+        if not p_str:
+            raise RuntimeError("No reaction Excel workbook was provided.")
+        return Path(p_str).expanduser().resolve()
+
+    def _plate_capacity_for_slot(self, plate_slot: int, plate_presets_map: Optional[Dict[str, str]] = None) -> Tuple[int, int, int, str]:
+        preset_id = "default_54"
+        if isinstance(plate_presets_map, dict):
+            preset_id = str(plate_presets_map.get(str(plate_slot)) or "default_54")
+        if preset_id != "default_54":
+            preset = self._get_preset_by_id(preset_id)
+            if preset is not None:
+                rows = int(preset["rows"])
+                cols = int(preset["cols"])
+                return rows, cols, rows * cols, str(preset["name"])
+        return 6, 9, 54, "54-vial (6×9)"
+
+    def _prepare_reaction_workbook_columns(
+        self,
+        xlsx_path: Path,
+        plate_barcodes: Optional[List[str]] = None,
+        temperature_c: float = 25.0,
+        plate_presets_map: Optional[Dict[str, str]] = None,
+    ) -> None:
+        """
+        Matches Ujjwal1604/robowski `prepare_reaction.py` 1-to-1:
+        Ensures `uuid`, `temperature`, `slot_id`, `plate_barcode`, `container_id`, `status`,
+        `plate_barcodes_for_dilution`, `timestamp`, and `full_status` columns exist on
+        `reactions_with_run_info`, initializing ONLY empty cells so resumed runs stay intact.
+        """
+        if openpyxl is None:
+            raise RuntimeError("openpyxl is required on the Robot PC for Native Reaction Runner.")
+        target = xlsx_path.expanduser().resolve()
+        barcodes = [str(b).strip() for b in (plate_barcodes or []) if str(b).strip()]
+        wb = openpyxl.load_workbook(target)
+        try:
+            if "reactions_with_run_info" not in wb.sheetnames:
+                if "reactions" in wb.sheetnames:
+                    ws_new = wb.copy_worksheet(wb["reactions"])
+                    ws_new.title = "reactions_with_run_info"
+                else:
+                    raise RuntimeError(
+                        f"Workbook '{target.name}' is missing the 'reactions_with_run_info' worksheet."
+                    )
+            ws = wb["reactions_with_run_info"]
+            headers: List[str] = [
+                str(ws.cell(row=1, column=c).value or "").strip() for c in range(1, ws.max_column + 1)
+            ]
+            col_map: Dict[str, int] = {h: idx + 1 for idx, h in enumerate(headers) if h}
+            required_cols = [
+                "uuid",
+                "temperature",
+                "slot_id",
+                "plate_barcode",
+                "container_id",
+                "status",
+                "plate_barcodes_for_dilution",
+                "timestamp",
+                "full_status",
+            ]
+            changed = False
+            for rc in required_cols:
+                if rc not in col_map:
+                    new_col = len(headers) + 1
+                    ws.cell(row=1, column=new_col, value=rc)
+                    headers.append(rc)
+                    col_map[rc] = new_col
+                    changed = True
+
+            vol_cols: List[Tuple[str, int]] = [
+                (h[4:].strip(), idx + 1)
+                for idx, h in enumerate(headers)
+                if h.startswith("vol#") and h[4:].strip()
+            ]
+
+            slot_cycle = [0, 1, 2]
+            slot_caps = [self._plate_capacity_for_slot(s, plate_presets_map)[2] for s in slot_cycle]
+            plate_idx_cursor = 0
+            in_plate_cursor = 0
+            data_row_idx = 0
+
+            for r in range(2, ws.max_row + 1):
+                # Skip completely empty trailing rows
+                has_any_vol = False
+                row_sub_vols: Dict[str, float] = {}
+                for sub_name, c_idx in vol_cols:
+                    raw_v = ws.cell(row=r, column=c_idx).value
+                    try:
+                        fv = float(raw_v) if raw_v is not None and str(raw_v).strip() != "" else 0.0
+                    except (TypeError, ValueError):
+                        fv = 0.0
+                    if fv > 0.0:
+                        has_any_vol = True
+                        row_sub_vols[sub_name] = fv
+                if not has_any_vol and ws.cell(row=r, column=col_map["uuid"]).value is None:
+                    continue
+
+                slot_cycle_pos = plate_idx_cursor % len(slot_cycle)
+                assigned_slot = slot_cycle[slot_cycle_pos]
+                cap_here = max(1, slot_caps[slot_cycle_pos])
+                assigned_container = in_plate_cursor
+                in_plate_cursor += 1
+                if in_plate_cursor >= cap_here:
+                    in_plate_cursor = 0
+                    plate_idx_cursor += 1
+
+                if not ws.cell(row=r, column=col_map["uuid"]).value:
+                    ws.cell(row=r, column=col_map["uuid"], value=uuid.uuid4().hex[:22])
+                    changed = True
+                if ws.cell(row=r, column=col_map["temperature"]).value is None:
+                    ws.cell(row=r, column=col_map["temperature"], value=round(float(temperature_c), 2))
+                    changed = True
+                if ws.cell(row=r, column=col_map["slot_id"]).value is None:
+                    ws.cell(row=r, column=col_map["slot_id"], value=assigned_slot)
+                    changed = True
+                if ws.cell(row=r, column=col_map["container_id"]).value is None:
+                    ws.cell(row=r, column=col_map["container_id"], value=assigned_container)
+                    changed = True
+                if not ws.cell(row=r, column=col_map["plate_barcode"]).value:
+                    bc_idx = int(ws.cell(row=r, column=col_map["slot_id"]).value or 0)
+                    bc = barcodes[bc_idx] if 0 <= bc_idx < len(barcodes) else f"PLATE_{bc_idx}"
+                    ws.cell(row=r, column=col_map["plate_barcode"], value=bc)
+                    changed = True
+                if not ws.cell(row=r, column=col_map["status"]).value:
+                    ws.cell(row=r, column=col_map["status"], value="not_started")
+                    changed = True
+                if not ws.cell(row=r, column=col_map["full_status"]).value:
+                    fs_init = {sub_name: ["not_started", 0] for sub_name in row_sub_vols.keys()}
+                    ws.cell(row=r, column=col_map["full_status"], value=json.dumps(fs_init))
+                    changed = True
+                data_row_idx += 1
+
+            if changed:
+                self._atomic_save_workbook(wb, target)
+        finally:
+            wb.close()
+
+    def _parse_reaction_workbook(
+        self,
+        xlsx_path: Path,
+        sequence: str = "by_solvent",
+        change_tip_every_dispense: bool = False,
+        rerun_completed: bool = False,
+        selected_wells: Optional[List[int]] = None,
+        plate_presets_map: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Parses `reactions_with_run_info` (or `reactions`) and `stock_solutions`, constructs the
+        exact ordered dispense event queue, and computes a full pre-flight audit of tips, bottle
+        volumes/Z heights, already-completed events, and backup status.
+        """
+        if openpyxl is None:
+            raise RuntimeError("openpyxl is required on the Robot PC to inspect reaction workbooks.")
+        target = xlsx_path.expanduser().resolve()
+        if not target.exists() or not target.is_file():
+            raise RuntimeError(f"Reaction Excel file not found: '{target}'.")
+
+        wb = openpyxl.load_workbook(target, data_only=True)
+        try:
+            rxn_sheet_name = (
+                "reactions_with_run_info"
+                if "reactions_with_run_info" in wb.sheetnames
+                else ("reactions" if "reactions" in wb.sheetnames else None)
+            )
+            if rxn_sheet_name is None:
+                raise RuntimeError(
+                    f"Workbook '{target.name}' does not contain a 'reactions_with_run_info' or 'reactions' sheet."
+                )
+            if "stock_solutions" not in wb.sheetnames:
+                raise RuntimeError(
+                    f"Workbook '{target.name}' does not contain a 'stock_solutions' sheet."
+                )
+
+            has_rxn_backup = "reactions_backup" in wb.sheetnames
+            has_stock_backup = "stock_solutions_backup" in wb.sheetnames
+
+            # 1. Parse stock_solutions
+            ws_stock = wb["stock_solutions"]
+            s_headers = [
+                str(ws_stock.cell(row=1, column=c).value or "").strip()
+                for c in range(1, ws_stock.max_column + 1)
+            ]
+            s_col = {h: i + 1 for i, h in enumerate(s_headers) if h}
+            stocks_by_name: Dict[str, Dict[str, Any]] = {}
+            for r in range(2, ws_stock.max_row + 1):
+                sub = str(ws_stock.cell(row=r, column=s_col.get("substance", 1)).value or "").strip()
+                if not sub:
+                    continue
+                def _sval(col_name: str, default: Any = None) -> Any:
+                    ci = s_col.get(col_name)
+                    if not ci:
+                        return default
+                    v = ws_stock.cell(row=r, column=ci).value
+                    return default if v is None else v
+
+                try:
+                    b_plate = int(float(_sval("breadboard_plate_id", 3)))
+                except (TypeError, ValueError):
+                    b_plate = 3
+                try:
+                    b_cont = int(float(_sval("container_id", 0)))
+                except (TypeError, ValueError):
+                    b_cont = 0
+                try:
+                    b_vol = float(_sval("volume", 0.0))
+                except (TypeError, ValueError):
+                    b_vol = 0.0
+                try:
+                    raw_z = _sval("liquid_surface_height", None)
+                    b_z = float(raw_z) if raw_z is not None and str(raw_z).strip() != "" else None
+                except (TypeError, ValueError):
+                    b_z = None
+                try:
+                    b_dens = float(_sval("density", 1.0))
+                except (TypeError, ValueError):
+                    b_dens = 1.0
+
+                solv_raw = str(_sval("solvent", "ethanol") or "ethanol").strip()
+                stocks_by_name[sub] = {
+                    "substance": sub,
+                    "rowIndex": r,
+                    "plateId": b_plate,
+                    "containerId": b_cont,
+                    "solvent": solv_raw,
+                    "density": b_dens,
+                    "volumeUl": max(0.0, b_vol),
+                    "surfaceZ": b_z,
+                    "pipettingMode": str(_sval("pipetting_mode", "default") or "default").strip(),
+                }
+
+            # 2. Parse reactions_with_run_info
+            ws_rxn = wb[rxn_sheet_name]
+            r_headers = [
+                str(ws_rxn.cell(row=1, column=c).value or "").strip()
+                for c in range(1, ws_rxn.max_column + 1)
+            ]
+            r_col = {h: i + 1 for i, h in enumerate(r_headers) if h}
+            vol_cols: List[Tuple[str, int]] = [
+                (h[4:].strip(), i + 1)
+                for i, h in enumerate(r_headers)
+                if h.startswith("vol#") and h[4:].strip()
+            ]
+            if not vol_cols:
+                raise RuntimeError(
+                    f"No 'vol#<reagent>' columns were found in '{rxn_sheet_name}'."
+                )
+
+            sub_order_map = {sub: idx for idx, (sub, _ci) in enumerate(vol_cols)}
+            selected_set = set(selected_wells) if isinstance(selected_wells, list) and len(selected_wells) > 0 else None
+
+            all_events: List[Dict[str, Any]] = []
+            total_vials = 0
+            completed_vials = 0
+            plates_seen: set[int] = set()
+            substances_used: List[str] = []
+            substances_used_set: set[str] = set()
+            required_ul_by_sub: Dict[str, float] = {}
+            warnings: List[str] = []
+
+            slot_cycle = [0, 1, 2]
+            slot_caps = [self._plate_capacity_for_slot(s, plate_presets_map)[2] for s in slot_cycle]
+            plate_idx_cursor = 0
+            in_plate_cursor = 0
+            logical_vial_idx = 0
+
+            for r in range(2, ws_rxn.max_row + 1):
+                row_vols: List[Tuple[str, float]] = []
+                for sub_name, c_idx in vol_cols:
+                    val = ws_rxn.cell(row=r, column=c_idx).value
+                    try:
+                        fv = float(val) if val is not None and str(val).strip() != "" else 0.0
+                    except (TypeError, ValueError):
+                        fv = 0.0
+                    if fv >= 0.5:
+                        row_vols.append((sub_name, round(fv, 2)))
+                if not row_vols:
+                    continue
+
+                # Determine plate & container IDs
+                raw_slot = ws_rxn.cell(row=r, column=r_col["slot_id"]).value if "slot_id" in r_col else None
+                raw_cont = ws_rxn.cell(row=r, column=r_col["container_id"]).value if "container_id" in r_col else None
+                if raw_slot is not None and raw_cont is not None:
+                    try:
+                        plate_id = int(float(raw_slot))
+                        container_id = int(float(raw_cont))
+                    except (TypeError, ValueError):
+                        plate_id = slot_cycle[plate_idx_cursor % len(slot_cycle)]
+                        container_id = in_plate_cursor
+                else:
+                    slot_cycle_pos = plate_idx_cursor % len(slot_cycle)
+                    plate_id = slot_cycle[slot_cycle_pos]
+                    container_id = in_plate_cursor
+                    in_plate_cursor += 1
+                    if in_plate_cursor >= max(1, slot_caps[slot_cycle_pos]):
+                        in_plate_cursor = 0
+                        plate_idx_cursor += 1
+
+                cur_vial_num = logical_vial_idx
+                logical_vial_idx += 1
+
+                if selected_set is not None and cur_vial_num not in selected_set and container_id not in selected_set:
+                    continue
+
+                total_vials += 1
+                plates_seen.add(plate_id)
+                _pr, p_cols, _pcap, _pname = self._plate_capacity_for_slot(plate_id, plate_presets_map)
+                well_label = _format_well_name(container_id, p_cols)
+
+                raw_status = str(ws_rxn.cell(row=r, column=r_col["status"]).value or "").strip().lower() if "status" in r_col else ""
+                raw_fs = ws_rxn.cell(row=r, column=r_col["full_status"]).value if "full_status" in r_col else None
+                fs_dict: Dict[str, Any] = {}
+                if isinstance(raw_fs, str) and raw_fs.strip():
+                    try:
+                        parsed_fs = json.loads(raw_fs)
+                        if isinstance(parsed_fs, dict):
+                            fs_dict = parsed_fs
+                    except json.JSONDecodeError:
+                        fs_dict = {}
+
+                row_all_done = True
+                row_sub_names = [s for s, _v in row_vols]
+                for sub_name, vol_ul in row_vols:
+                    if sub_name not in substances_used_set:
+                        substances_used_set.add(sub_name)
+                        substances_used.append(sub_name)
+                    sub_fs = fs_dict.get(sub_name)
+                    sub_done = False
+                    if isinstance(sub_fs, list) and len(sub_fs) >= 1 and str(sub_fs[0]).lower() in {"completed", "skipped"}:
+                        sub_done = True
+                    elif raw_status == "completed" and not fs_dict:
+                        sub_done = True
+                    if not sub_done:
+                        row_all_done = False
+
+                    tip_type = "50ul" if vol_ul <= 50.0 else ("300ul" if vol_ul <= 300.0 else "1000ul")
+                    ev_id = f"r{r}_p{plate_id}_c{container_id}_{sub_name}"
+                    all_events.append(
+                        {
+                            "eventId": ev_id,
+                            "rowIndex": r,
+                            "vialNumber": cur_vial_num,
+                            "plateId": plate_id,
+                            "containerId": container_id,
+                            "wellLabel": well_label,
+                            "substance": sub_name,
+                            "substanceOrder": sub_order_map.get(sub_name, 999),
+                            "volumeUl": vol_ul,
+                            "tipType": tip_type,
+                            "alreadyCompleted": sub_done,
+                            "rowSubstances": row_sub_names,
+                        }
+                    )
+                    if not sub_done or rerun_completed:
+                        required_ul_by_sub[sub_name] = required_ul_by_sub.get(sub_name, 0.0) + vol_ul
+
+                if row_all_done:
+                    completed_vials += 1
+
+            # 3. Sort events according to selected sequence
+            if sequence == "by_vial":
+                all_events.sort(
+                    key=lambda e: (e["plateId"], e["containerId"], e["substanceOrder"])
+                )
+            else:
+                # Matches Robowski planner.py `sort_events_by_substance_volume`:
+                # plate ascending, substance order, highest volume first
+                all_events.sort(
+                    key=lambda e: (e["plateId"], e["substanceOrder"], -e["volumeUl"], e["containerId"])
+                )
+
+            remaining_events = [e for e in all_events if rerun_completed or not e["alreadyCompleted"]]
+            already_completed_count = len(all_events) - len(remaining_events)
+
+            # 4. Estimate tip requirements accurately across remaining events
+            tips_req = {"50ul": 0, "300ul": 0, "1000ul": 0}
+            prev_plate: Optional[int] = None
+            prev_sub: Optional[str] = None
+            prev_tip: Optional[str] = None
+            for ev in remaining_events:
+                need_new_tip = (
+                    change_tip_every_dispense
+                    or prev_tip is None
+                    or ev["plateId"] != prev_plate
+                    or ev["substance"] != prev_sub
+                    or ev["tipType"] != prev_tip
+                )
+                if need_new_tip:
+                    tips_req[ev["tipType"]] = tips_req.get(ev["tipType"], 0) + 1
+                prev_plate = ev["plateId"]
+                prev_sub = ev["substance"]
+                prev_tip = ev["tipType"]
+
+            # Read live tip rack counts
+            racks = self._read_tip_racks(self._data_dir())
+            tips_avail = {"50ul": 0, "300ul": 0, "1000ul": 0}
+            for rk in racks:
+                lbl = str(rk.get("label") or "").lower()
+                rem = int(rk.get("remaining") or 0)
+                if "1000" in lbl:
+                    tips_avail["1000ul"] += rem
+                elif "300" in lbl:
+                    tips_avail["300ul"] += rem
+                elif "50" in lbl:
+                    tips_avail["50ul"] += rem
+
+            for t_key in ("50ul", "300ul", "1000ul"):
+                if tips_req[t_key] > tips_avail[t_key]:
+                    warnings.append(
+                        f"Need {tips_req[t_key]} × {t_key.replace('ul', ' µL')} tips, only {tips_avail[t_key]} remaining in rack."
+                    )
+
+            # 5. Bottle volume & Z audit
+            bottles_audit: List[Dict[str, Any]] = []
+            for sub_name in substances_used:
+                req_ul = round(required_ul_by_sub.get(sub_name, 0.0), 1)
+                stk = stocks_by_name.get(sub_name)
+                if stk is None:
+                    warnings.append(f"Substance '{sub_name}' is missing from the 'stock_solutions' sheet.")
+                    bottles_audit.append(
+                        {
+                            "substance": sub_name,
+                            "plateId": None,
+                            "containerId": None,
+                            "solvent": "unknown",
+                            "requiredUl": req_ul,
+                            "availableUl": 0.0,
+                            "surfaceZ": None,
+                            "measured": False,
+                            "shortfallUl": req_ul,
+                            "ok": False,
+                        }
+                    )
+                    continue
+                avail_ul = round(float(stk["volumeUl"]), 1)
+                surf_z = stk["surfaceZ"]
+                # Add ~1.5 mL dead-volume margin warning if bottle is tight
+                shortfall = round(max(0.0, req_ul - avail_ul), 1)
+                measured = surf_z is not None and 880 <= surf_z <= 2200
+                if shortfall > 0:
+                    warnings.append(
+                        f"'{sub_name}' needs {req_ul / 1000:.2f} mL but stock sheet lists {avail_ul / 1000:.2f} mL."
+                    )
+                if not measured and req_ul > 0:
+                    warnings.append(
+                        f"'{sub_name}' has no liquid_surface_height (Z) — will auto-estimate from volume or probe with Bottle Z Wizard."
+                    )
+                bottles_audit.append(
+                    {
+                        "substance": sub_name,
+                        "plateId": stk["plateId"],
+                        "containerId": stk["containerId"],
+                        "solvent": stk["solvent"],
+                        "requiredUl": req_ul,
+                        "availableUl": avail_ul,
+                        "surfaceZ": round(surf_z, 1) if surf_z is not None else None,
+                        "measured": measured,
+                        "shortfallUl": shortfall,
+                        "ok": shortfall <= 0 and stk["plateId"] is not None,
+                    }
+                )
+
+            missing_stocks = [b["substance"] for b in bottles_audit if b["plateId"] is None]
+            return {
+                "excelPath": str(target),
+                "excelFileName": target.name,
+                "sheetName": rxn_sheet_name,
+                "sequence": sequence,
+                "totalVials": total_vials,
+                "completedVials": completed_vials,
+                "totalEvents": len(all_events),
+                "alreadyCompletedEvents": already_completed_count,
+                "remainingEvents": len(remaining_events),
+                "plates": sorted(list(plates_seen)),
+                "substances": substances_used,
+                "tipsRequired": tips_req,
+                "tipsAvailable": tips_avail,
+                "bottles": bottles_audit,
+                "hasReactionsBackup": has_rxn_backup,
+                "hasStockBackup": has_stock_backup,
+                "warnings": warnings,
+                "ready": len(remaining_events) > 0 and len(missing_stocks) == 0,
+                "_events": remaining_events,
+                "_allEventsCount": len(all_events),
+                "_stocksByName": stocks_by_name,
+            }
+        finally:
+            wb.close()
+
+    def _record_reaction_dispense_to_xlsx(
+        self,
+        xlsx_path: Path,
+        row_idx: int,
+        substance: str,
+        step_status: str,
+        unix_ts: int,
+        stock_row_idx: Optional[int],
+        new_surface_z: Optional[float],
+        row_substances: List[str],
+    ) -> None:
+        """
+        Matches Ujjwal1604/robowski `planner.py` (`execute_event`) 1-to-1:
+        Updates `reactions_with_run_info` (`full_status`, `status`, `timestamp`) and
+        `stock_solutions` (`liquid_surface_height`), then saves via atomic temp-file swap.
+        """
+        if openpyxl is None:
+            return
+        target = xlsx_path.expanduser().resolve()
+        wb = openpyxl.load_workbook(target)
+        try:
+            if "reactions_with_run_info" in wb.sheetnames:
+                ws = wb["reactions_with_run_info"]
+                headers = [
+                    str(ws.cell(row=1, column=c).value or "").strip()
+                    for c in range(1, ws.max_column + 1)
+                ]
+                col_map = {h: i + 1 for i, h in enumerate(headers) if h}
+                fs_col = col_map.get("full_status")
+                st_col = col_map.get("status")
+                ts_col = col_map.get("timestamp")
+
+                fs_dict: Dict[str, Any] = {}
+                if fs_col:
+                    raw_fs = ws.cell(row=row_idx, column=fs_col).value
+                    if isinstance(raw_fs, str) and raw_fs.strip():
+                        try:
+                            parsed = json.loads(raw_fs)
+                            if isinstance(parsed, dict):
+                                fs_dict = parsed
+                        except json.JSONDecodeError:
+                            fs_dict = {}
+                    for s_name in row_substances:
+                        if s_name not in fs_dict:
+                            fs_dict[s_name] = ["not_started", 0]
+                    fs_dict[substance] = [step_status, int(unix_ts)]
+                    ws.cell(row=row_idx, column=fs_col, value=json.dumps(fs_dict))
+
+                all_done = True
+                for s_name in row_substances:
+                    entry = fs_dict.get(s_name)
+                    if not (isinstance(entry, list) and len(entry) >= 1 and str(entry[0]).lower() in {"completed", "skipped"}):
+                        all_done = False
+                        break
+
+                if st_col:
+                    ws.cell(row=row_idx, column=st_col, value="completed" if all_done else "not_completed")
+                if ts_col and all_done:
+                    ws.cell(row=row_idx, column=ts_col, value=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+
+            if stock_row_idx is not None and new_surface_z is not None and "stock_solutions" in wb.sheetnames:
+                ws_s = wb["stock_solutions"]
+                s_headers = [
+                    str(ws_s.cell(row=1, column=c).value or "").strip()
+                    for c in range(1, ws_s.max_column + 1)
+                ]
+                if "liquid_surface_height" in s_headers:
+                    z_col = s_headers.index("liquid_surface_height") + 1
+                    ws_s.cell(row=stock_row_idx, column=z_col, value=round(float(new_surface_z), 3))
+
+            self._atomic_save_workbook(wb, target)
+        finally:
+            wb.close()
+
     @staticmethod
     def _calc_surface_z(kind: str, vol_ul: float) -> int:
         if kind == "jar":
@@ -2770,6 +3531,11 @@ class RobotPcAgent:
         self._plate_transfer_stop.set()
         self._native_dilution_stop.set()
         self._native_dilution_pause.clear()
+        self._native_reaction_stop.set()
+        self._native_reaction_pause.clear()
+        self._native_reaction_skip_delay.set()
+        self._native_reaction_error_action = "stop"
+        self._native_reaction_error_event.set()
         script_stopped, script_stop_msg = self._stop_script_process("Halted by Software Stop")
         zm = self.hw.get("zm")
         gt = self.hw.get("gt")
@@ -3083,6 +3849,185 @@ class RobotPcAgent:
                 "hardware": self._hardware_snapshot(),
             }
 
+        if cmd == "native_reaction_pause":
+            nr_job = self.hw.get("nativeReaction")
+            if isinstance(nr_job, dict) and nr_job.get("active"):
+                self._native_reaction_pause.set()
+                nr_job["state"] = "paused"
+                nr_job["message"] = "Pause requested — pausing safely after current dispense..."
+                return {
+                    "commandId": cmd_id,
+                    "ok": True,
+                    "executed": True,
+                    "command": cmd,
+                    "humanMessage": "Native reaction paused — click Resume to continue from the next dispense.",
+                    "data": {"nativeReaction": copy.deepcopy(nr_job)},
+                    "hardware": self._hardware_snapshot(),
+                }
+            return {
+                "commandId": cmd_id,
+                "ok": True,
+                "executed": True,
+                "command": cmd,
+                "humanMessage": "No native reaction is running right now.",
+                "hardware": self._hardware_snapshot(),
+            }
+
+        if cmd == "native_reaction_resume":
+            nr_job = self.hw.get("nativeReaction")
+            if isinstance(nr_job, dict) and nr_job.get("active"):
+                self._native_reaction_pause.clear()
+                if nr_job.get("state") == "paused":
+                    nr_job["state"] = "running"
+                nr_job["message"] = "Resuming native reaction..."
+                return {
+                    "commandId": cmd_id,
+                    "ok": True,
+                    "executed": True,
+                    "command": cmd,
+                    "humanMessage": "Resumed native reaction.",
+                    "data": {"nativeReaction": copy.deepcopy(nr_job)},
+                    "hardware": self._hardware_snapshot(),
+                }
+            return {
+                "commandId": cmd_id,
+                "ok": True,
+                "executed": True,
+                "command": cmd,
+                "humanMessage": "No paused native reaction to resume.",
+                "hardware": self._hardware_snapshot(),
+            }
+
+        if cmd == "native_reaction_stop":
+            nr_job = self.hw.get("nativeReaction")
+            if isinstance(nr_job, dict) and nr_job.get("active"):
+                self._native_reaction_stop.set()
+                self._native_reaction_pause.clear()
+                self._native_reaction_skip_delay.set()
+                self._native_reaction_error_action = "stop"
+                self._native_reaction_error_event.set()
+                nr_job["message"] = "Stop requested — finishing current dispense cleanly before halting..."
+                return {
+                    "commandId": cmd_id,
+                    "ok": True,
+                    "executed": True,
+                    "command": cmd,
+                    "humanMessage": "Stop requested — the robot will finish the current dispense, save Excel & checkpoint, and stop cleanly.",
+                    "data": {"nativeReaction": copy.deepcopy(nr_job)},
+                    "hardware": self._hardware_snapshot(),
+                }
+            return {
+                "commandId": cmd_id,
+                "ok": True,
+                "executed": True,
+                "command": cmd,
+                "humanMessage": "No native reaction is running right now.",
+                "hardware": self._hardware_snapshot(),
+            }
+
+        if cmd == "native_reaction_retry_failed":
+            nr_job = self.hw.get("nativeReaction")
+            if isinstance(nr_job, dict) and nr_job.get("active") and nr_job.get("state") == "error_paused":
+                self._native_reaction_error_action = "retry"
+                self._native_reaction_error_event.set()
+                nr_job["state"] = "running"
+                nr_job["message"] = "Retrying failed dispense..."
+                return {
+                    "commandId": cmd_id,
+                    "ok": True,
+                    "executed": True,
+                    "command": cmd,
+                    "humanMessage": "Retrying failed dispense.",
+                    "data": {"nativeReaction": copy.deepcopy(nr_job)},
+                    "hardware": self._hardware_snapshot(),
+                }
+            return {
+                "commandId": cmd_id,
+                "ok": True,
+                "executed": True,
+                "command": cmd,
+                "humanMessage": "No failed dispense is waiting for retry.",
+                "hardware": self._hardware_snapshot(),
+            }
+
+        if cmd == "native_reaction_skip_failed":
+            nr_job = self.hw.get("nativeReaction")
+            if isinstance(nr_job, dict) and nr_job.get("active") and nr_job.get("state") == "error_paused":
+                self._native_reaction_error_action = "skip"
+                self._native_reaction_error_event.set()
+                nr_job["state"] = "running"
+                nr_job["message"] = "Skipping failed dispense and continuing..."
+                return {
+                    "commandId": cmd_id,
+                    "ok": True,
+                    "executed": True,
+                    "command": cmd,
+                    "humanMessage": "Skipped failed dispense — continuing to next step.",
+                    "data": {"nativeReaction": copy.deepcopy(nr_job)},
+                    "hardware": self._hardware_snapshot(),
+                }
+            return {
+                "commandId": cmd_id,
+                "ok": True,
+                "executed": True,
+                "command": cmd,
+                "humanMessage": "No failed dispense is waiting to be skipped.",
+                "hardware": self._hardware_snapshot(),
+            }
+
+        if cmd == "native_reaction_skip_delay":
+            nr_job = self.hw.get("nativeReaction")
+            if isinstance(nr_job, dict) and nr_job.get("active"):
+                self._native_reaction_skip_delay.set()
+                nr_job["activeDelay"] = None
+                nr_job["message"] = "Skipping reagent delay timer..."
+                return {
+                    "commandId": cmd_id,
+                    "ok": True,
+                    "executed": True,
+                    "command": cmd,
+                    "humanMessage": "Skipped active reagent delay timer.",
+                    "data": {"nativeReaction": copy.deepcopy(nr_job)},
+                    "hardware": self._hardware_snapshot(),
+                }
+            return {
+                "commandId": cmd_id,
+                "ok": True,
+                "executed": True,
+                "command": cmd,
+                "humanMessage": "No reagent delay timer is active right now.",
+                "hardware": self._hardware_snapshot(),
+            }
+
+        if cmd == "discard_checkpoint":
+            try:
+                clean_dc = validate_robot_command_params(cmd, params, deck_layout=self._get_deck_layout())
+            except ValueError as exc:
+                return {
+                    "commandId": cmd_id,
+                    "ok": False,
+                    "executed": False,
+                    "command": cmd,
+                    "humanMessage": str(exc),
+                    "error": str(exc),
+                    "hardware": self._hardware_snapshot(),
+                }
+            jt = str(clean_dc["job_type"])
+            removed = self._clear_checkpoint(jt)
+            return {
+                "commandId": cmd_id,
+                "ok": True,
+                "executed": True,
+                "command": cmd,
+                "humanMessage": (
+                    f"Discarded saved {jt.replace('_', ' ')} checkpoint."
+                    if removed
+                    else f"No saved {jt.replace('_', ' ')} checkpoint to discard."
+                ),
+                "data": {"discarded": removed, "jobType": jt},
+                "hardware": self._hardware_snapshot(),
+            }
+
         if cmd == "stop_robowski_script":
             stopped, stop_msg = self._stop_script_process("Stopped from Robowski Studio UI")
             return {
@@ -3142,6 +4087,17 @@ class RobotPcAgent:
                 "command": cmd,
                 "humanMessage": "A native dilution run is currently active. Pause, Stop, or wait for it to finish first.",
                 "error": "Native dilution active",
+                "hardware": self._hardware_snapshot(),
+            }
+
+        if self._is_native_reaction_active():
+            return {
+                "commandId": cmd_id,
+                "ok": False,
+                "executed": False,
+                "command": cmd,
+                "humanMessage": "A native reaction run is currently active. Pause, Stop, or wait for it to finish first.",
+                "error": "Native reaction active",
                 "hardware": self._hardware_snapshot(),
             }
 
@@ -3270,6 +4226,45 @@ class RobotPcAgent:
                 self._save_plate_presets(new_presets)
                 result_data["platePresets"] = new_presets
                 msg = f"Deleted plate preset '{pid}'."
+            elif cmd == "inspect_reaction_xlsx":
+                tmp_inspect_path: Optional[Path] = None
+                if str(params.get("source_mode")) == "upload":
+                    raw_bytes = base64.b64decode(str(params.get("excel_base64") or ""), validate=True)
+                    with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tf:
+                        tf.write(raw_bytes)
+                        tmp_inspect_path = Path(tf.name)
+                    target_xlsx = tmp_inspect_path
+                else:
+                    target_xlsx = self._resolve_reaction_excel_path(params)
+                try:
+                    audit = self._parse_reaction_workbook(
+                        target_xlsx,
+                        sequence=str(params.get("sequence", "by_solvent")),
+                        change_tip_every_dispense=bool(params.get("change_tip_every_dispense", False)),
+                        rerun_completed=bool(params.get("rerun_completed", False)),
+                        selected_wells=params.get("selected_wells"),
+                    )
+                    if tmp_inspect_path is not None:
+                        audit["excelFileName"] = str(params.get("excel_filename") or "studio_reaction.xlsx")
+                        audit["excelPath"] = ""
+                    public_audit = {k: v for k, v in audit.items() if not k.startswith("_")}
+                    result_data["preflight"] = public_audit
+                    msg = (
+                        f"Pre-flight check for {public_audit['excelFileName']}: "
+                        f"{public_audit['remainingEvents']} remaining dispense(s) across {public_audit['totalVials']} vial(s)"
+                        + (
+                            f" ({public_audit['alreadyCompletedEvents']} already done)"
+                            if public_audit["alreadyCompletedEvents"] > 0
+                            else ""
+                        )
+                        + "."
+                    )
+                finally:
+                    if tmp_inspect_path is not None:
+                        try:
+                            tmp_inspect_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
             elif cmd == "run_robowski_script":
                 script_key = str(params["script"])
                 script_filename = f"{script_key}.py"
@@ -3477,6 +4472,40 @@ class RobotPcAgent:
                         )
 
                 zm, gt, pt, brb = self.hw["zm"], self.hw["gt"], self.hw["pt"], self.hw["brb"]
+                if cmd == "resume_checkpoint":
+                    jt = str(params["job_type"])
+                    cp = self._read_checkpoint_raw(jt)
+                    if not cp:
+                        raise RuntimeError(f"No saved checkpoint was found for {jt.replace('_', ' ')}.")
+                    saved_cfg = dict(cp.get("config") or {})
+                    if jt == "reaction":
+                        cp_xlsx = str(cp.get("excelPath") or "").strip()
+                        if not cp_xlsx:
+                            raise RuntimeError("Saved reaction checkpoint is missing its Excel workbook path.")
+                        saved_cfg["source_mode"] = "robot_path"
+                        saved_cfg["excel_full_path"] = cp_xlsx
+                        saved_cfg["create_backup_file"] = False
+                        saved_cfg["rerun_completed"] = False
+                        cmd = "native_reaction_start"
+                        params = validate_robot_command_params(cmd, saved_cfg, deck_layout=self._get_deck_layout())
+                        params["_resumed_from_checkpoint"] = True
+                    elif jt == "native_dilution":
+                        rp = cp.get("resumePoint")
+                        if isinstance(rp, dict):
+                            saved_cfg["resume_from"] = {
+                                "stage_index": int(rp.get("stageIndex", rp.get("stage_index", 0))),
+                                "phase": str(rp.get("phase", "solvent")),
+                                "well_offset": int(rp.get("wellOffset", rp.get("well_offset", 0))),
+                            }
+                        cmd = "native_dilute_start"
+                        params = validate_robot_command_params(cmd, saved_cfg, deck_layout=self._get_deck_layout())
+                    elif jt == "plate_transfer":
+                        cmd = "plate_transfer_start"
+                        params = validate_robot_command_params(cmd, saved_cfg, deck_layout=self._get_deck_layout())
+                        params["_resume_completed_pairs"] = list(cp.get("completedPairs") or [])
+                    else:
+                        raise RuntimeError(f"Unsupported checkpoint type '{jt}'.")
+
                 if cmd == "init_hardware":
                     self._safe_home_xy(zm, gt)
                     msg = f"Connected to {self.robot_name} and homed arm to (0, 0)."
@@ -3791,6 +4820,18 @@ class RobotPcAgent:
                     mix_after = bool(params["mix_after"])
                     drop_tip_at_end = bool(params["drop_tip_at_end"])
 
+                    prior_completed_pairs: List[List[int]] = []
+                    if isinstance(params.get("_resume_completed_pairs"), list):
+                        for cp_item in params["_resume_completed_pairs"]:
+                            if isinstance(cp_item, list) and len(cp_item) == 2:
+                                prior_completed_pairs.append([int(cp_item[0]), int(cp_item[1])])
+                    completed_set = {(p[0], p[1]) for p in prior_completed_pairs}
+                    remaining_pairs = [p for p in pairs if (p[0], p[1]) not in completed_set]
+                    if not remaining_pairs:
+                        self._clear_checkpoint("plate_transfer")
+                        raise RuntimeError("All wells in this saved plate transfer checkpoint are already completed.")
+
+                    pt_cp_config = {k: v for k, v in params.items() if not k.startswith("_")}
                     self._plate_transfer_stop.clear()
                     job_state: Dict[str, Any] = {
                         "active": True,
@@ -3810,24 +4851,41 @@ class RobotPcAgent:
                         "tipType": tip_type,
                         "changeTipEachVial": change_tip_each,
                         "totalWells": len(pairs),
-                        "completedWells": 0,
-                        "currentWell": pairs[0][0],
-                        "currentPair": pairs[0],
+                        "completedWells": len(prior_completed_pairs),
+                        "currentWell": remaining_pairs[0][0],
+                        "currentPair": remaining_pairs[0],
                         "failedWell": None,
                         "failedPair": None,
                         "wells": wells,
                         "pairs": pairs,
-                        "completedList": [],
-                        "completedPairs": [],
+                        "completedList": [p[0] for p in prior_completed_pairs],
+                        "completedPairs": list(prior_completed_pairs),
                         "startedAt": datetime.now(timezone.utc).isoformat(),
                         "finishedAt": None,
                         "message": (
-                            f"Starting transfer of {len(pairs)} well(s): "
+                            f"{'Resuming' if prior_completed_pairs else 'Starting'} transfer of {len(remaining_pairs)} well(s): "
                             f"plate{src_plate} ({src_name}) → plate{dst_plate} ({dst_name})..."
                         ),
                         "error": None,
                     }
                     self.hw["plateTransfer"] = job_state
+
+                    def _save_pt_cp(cp_state: str, next_lbl: str = "") -> None:
+                        self._save_checkpoint_atomic(
+                            "plate_transfer",
+                            {
+                                "title": f"Plate{src_plate} → Plate{dst_plate} ({vol_ul:g} µL {solvent})",
+                                "state": cp_state,
+                                "completedSteps": int(job_state["completedWells"]),
+                                "totalSteps": len(pairs),
+                                "completedPairs": list(job_state["completedPairs"]),
+                                "summary": f"{vol_ul:g} µL {solvent} • {src_name} → {dst_name}",
+                                "nextStepLabel": next_lbl,
+                                "config": pt_cp_config,
+                            },
+                        )
+
+                    _save_pt_cp("running", _format_well_name(remaining_pairs[0][0], src_cols))
 
                     def _worker() -> None:
                         deck_idx = {"50ul": 3, "300ul": 0, "1000ul": 1}[tip_type]
@@ -3839,6 +4897,7 @@ class RobotPcAgent:
                                 if self._plate_transfer_stop.is_set() or self._emergency_stop_flag.is_set():
                                     job_state["state"] = "stopped"
                                     job_state["message"] = "Stopped before first well."
+                                    _save_pt_cp("stopped")
                                     return
                                 cur_tip = getattr(zm, "tip_on_zeus", "") or ""
                                 if not cur_tip and not self._tip_currently_attached(zm):
@@ -3847,12 +4906,13 @@ class RobotPcAgent:
                                     self._safe_change_tip(zm, pt, tip_type, data_dir=data_dir)
                                 self.hw["currentTip"] = tip_type
 
-                            for idx_i, pair in enumerate(pairs):
+                            for idx_i, pair in enumerate(remaining_pairs):
                                 if self._plate_transfer_stop.is_set() or self._emergency_stop_flag.is_set():
                                     job_state["state"] = "stopped"
                                     job_state["message"] = (
                                         f"Stopped after {job_state['completedWells']} of {len(pairs)} wells."
                                     )
+                                    _save_pt_cp("stopped", _format_well_name(pair[0], src_cols))
                                     break
 
                                 src_w, dst_w = pair[0], pair[1]
@@ -3861,13 +4921,13 @@ class RobotPcAgent:
                                 job_state["currentWell"] = src_w
                                 job_state["currentPair"] = [src_w, dst_w]
                                 job_state["message"] = (
-                                    f"Transferring {src_code} → {dst_code} ({idx_i + 1} of {len(pairs)}) — "
+                                    f"Transferring {src_code} → {dst_code} ({job_state['completedWells'] + 1} of {len(pairs)}) — "
                                     f"plate{src_plate} → plate{dst_plate}"
                                 )
                                 self.hw["lastActivityMono"] = time.monotonic()
 
                                 if change_tip_each:
-                                    self._push_micro_step(f"Picking {tip_type.replace('ul', ' µL')} tip ({idx_i + 1}/{len(pairs)})")
+                                    self._push_micro_step(f"Picking {tip_type.replace('ul', ' µL')} tip ({job_state['completedWells'] + 1}/{len(pairs)})")
                                     if self._tip_currently_attached(zm):
                                         self._safe_change_tip(zm, pt, tip_type, data_dir=data_dir)
                                     else:
@@ -3879,6 +4939,7 @@ class RobotPcAgent:
                                     job_state["message"] = (
                                         f"Halted by Software Stop at {src_code} → {dst_code}."
                                     )
+                                    _save_pt_cp("stopped", src_code)
                                     break
 
                                 src_c, _sl, _sr2, _sc2, _sn2 = self._resolve_plate_container(
@@ -3925,6 +4986,7 @@ class RobotPcAgent:
                                 if self._emergency_stop_flag.is_set():
                                     job_state["state"] = "stopped"
                                     job_state["message"] = f"Halted by Software Stop at {src_code} → {dst_code}."
+                                    _save_pt_cp("stopped", src_code)
                                     break
 
                                 pt.transfer_liquid(transfer_event=ev, purpose="reaction", use_calibration=False)
@@ -3933,6 +4995,12 @@ class RobotPcAgent:
                                 job_state["completedList"].append(src_w)
                                 job_state["completedPairs"].append([src_w, dst_w])
                                 job_state["completedWells"] = len(job_state["completedPairs"])
+                                next_code = (
+                                    _format_well_name(remaining_pairs[idx_i + 1][0], src_cols)
+                                    if idx_i + 1 < len(remaining_pairs)
+                                    else ""
+                                )
+                                _save_pt_cp("running", next_code)
                                 self._push_micro_step(
                                     f"Dispensed plate{dst_plate} {dst_code} ({job_state['completedWells']}/{len(pairs)})",
                                     xy=dst_xy,
@@ -3947,6 +5015,7 @@ class RobotPcAgent:
                                     f"Completed all {len(pairs)} wells ({vol_ul:g} µL {solvent}, "
                                     f"plate{src_plate} {src_name} → plate{dst_plate} {dst_name})."
                                 )
+                                self._clear_checkpoint("plate_transfer")
 
                             if drop_tip_at_end and not self._emergency_stop_flag.is_set() and (getattr(zm, "tip_on_zeus", "") or ""):
                                 self._push_micro_step("Dropping tip in waste bin", force=True)
@@ -3967,6 +5036,7 @@ class RobotPcAgent:
                                 f"Stopped with error at well #{job_state.get('currentWell')}: {exc}"
                             )
                             self.hw["lastError"] = str(exc)
+                            _save_pt_cp("error", f"well #{job_state.get('currentWell')}")
                         finally:
                             job_state["active"] = False
                             job_state["finishedAt"] = datetime.now(timezone.utc).isoformat()
@@ -4093,6 +5163,31 @@ class RobotPcAgent:
                         "error": None,
                     }
                     self.hw["nativeDilution"] = nd_state
+                    nd_cp_config = {k: v for k, v in params.items() if not k.startswith("_") and k != "resume_from"}
+
+                    def _save_nd_cp(cp_state: str, rp_dict: Optional[Dict[str, Any]] = None, next_lbl: str = "") -> None:
+                        self._save_checkpoint_atomic(
+                            "native_dilution",
+                            {
+                                "title": f"Native {len(stages_cfg)}-Stage Dilution ({len(wells)} wells)",
+                                "state": cp_state,
+                                "completedSteps": int(nd_state.get("completedOps", 0)),
+                                "totalSteps": int(nd_state.get("totalOps", 1)),
+                                "resumePoint": rp_dict or nd_state.get("resumePoint"),
+                                "summary": f"{len(stages_cfg)} stage(s) • {len(wells)} well(s) • final {stages_progress[-1]['cumulativeFactor']:g}×",
+                                "nextStepLabel": next_lbl,
+                                "config": nd_cp_config,
+                            },
+                        )
+
+                    _save_nd_cp(
+                        "running",
+                        {
+                            "stageIndex": int(resume_from["stage_index"]) if resume_from else 0,
+                            "phase": str(resume_from["phase"]) if resume_from else "solvent",
+                            "wellOffset": int(resume_from["well_offset"]) if resume_from else 0,
+                        },
+                    )
 
                     def _nd_log(line: str) -> None:
                         tail = nd_state.get("logTail")
@@ -4362,6 +5457,16 @@ class RobotPcAgent:
                                             if p_idx == len(phases) - 1:
                                                 nd_state["wellStatuses"][w] = "done"
                                                 st_prog["completedWells"] = w_off + 1
+                                            next_rp = (
+                                                {"stageIndex": s_i, "phase": phase_name, "wellOffset": w_off + 1}
+                                                if (w_off + 1) < len(wells)
+                                                else (
+                                                    {"stageIndex": s_i, "phase": phases[p_idx + 1], "wellOffset": 0}
+                                                    if (p_idx + 1) < len(phases)
+                                                    else {"stageIndex": s_i + 1, "phase": "solvent", "wellOffset": 0}
+                                                )
+                                            )
+                                            _save_nd_cp("running", next_rp, f"Stage {s_i + 1} {phase_name} well #{w_off + 2}")
                                             self._push_micro_step(
                                                 f"Solvent → plate{dst_plate_for_phase} {dst_lbl} ({w_off + 1}/{len(wells)})",
                                                 xy=self._extract_xy_pair(dst_c),
@@ -4440,6 +5545,16 @@ class RobotPcAgent:
                                             if p_idx == len(phases) - 1:
                                                 nd_state["wellStatuses"][w] = "done"
                                                 st_prog["completedWells"] = w_off + 1
+                                            next_rp_t = (
+                                                {"stageIndex": s_i, "phase": phase_name, "wellOffset": w_off + 1}
+                                                if (w_off + 1) < len(wells)
+                                                else (
+                                                    {"stageIndex": s_i, "phase": phases[p_idx + 1], "wellOffset": 0}
+                                                    if (p_idx + 1) < len(phases)
+                                                    else {"stageIndex": s_i + 1, "phase": "solvent", "wellOffset": 0}
+                                                )
+                                            )
+                                            _save_nd_cp("running", next_rp_t, f"Stage {s_i + 1} {phase_name} well #{w_off + 2}")
                                             self._push_micro_step(
                                                 f"Diluted plate{dp} {dst_lbl} ({w_off + 1}/{len(wells)})",
                                                 xy=self._extract_xy_pair(dst_c),
@@ -4482,6 +5597,7 @@ class RobotPcAgent:
                                     f"Stopped cleanly at Stage {nd_state['currentStageIndex'] + 1} "
                                     f"({nd_state.get('completedOps', 0)}/{nd_state['totalOps']} ops done)."
                                 )
+                                _save_nd_cp("stopped", nd_state.get("resumePoint"))
                                 _nd_log(f"[Native Diluter] {nd_state['message']}")
                             else:
                                 if log_excel_path and completed_log_rows:
@@ -4494,6 +5610,7 @@ class RobotPcAgent:
                                 nd_state["currentWell"] = None
                                 nd_state["currentPhase"] = "done"
                                 nd_state["resumePoint"] = None
+                                self._clear_checkpoint("native_dilution")
                                 final_fac = stages_progress[-1]["cumulativeFactor"]
                                 nd_state["message"] = (
                                     f"Completed {len(stages_cfg)}-stage native dilution across {len(wells)} well(s) "
@@ -4527,6 +5644,7 @@ class RobotPcAgent:
                             nd_state["error"] = str(exc)
                             nd_state["message"] = f"Error at Stage {s_err + 1}, well #{w_err}: {exc}"
                             nd_state["stages"][s_err]["state"] = "error"
+                            _save_nd_cp("error", nd_state.get("resumePoint"), f"Stage {s_err + 1} well #{w_err}")
                             _nd_log(f"[Native Diluter] ERROR: {exc}")
                             self.hw["lastError"] = str(exc)
                         finally:
@@ -4542,6 +5660,536 @@ class RobotPcAgent:
                     msg = (
                         f"Started {len(stages_cfg)}-stage native dilution across {len(wells)} well(s) "
                         f"(final factor {stages_progress[-1]['cumulativeFactor']:g}×)."
+                    )
+                elif cmd == "native_reaction_start":
+                    xlsx_path = self._resolve_reaction_excel_path(params)
+                    sequence = str(params.get("sequence", "by_solvent"))
+                    prewet_tips = bool(params.get("prewet_tips", True))
+                    change_tip_each = bool(params.get("change_tip_every_dispense", False))
+                    drop_tip_at_end = bool(params.get("drop_tip_at_end", True))
+                    rerun_completed = bool(params.get("rerun_completed", False))
+                    create_backup_file = bool(params.get("create_backup_file", True))
+                    create_backup_sheets = bool(params.get("create_backup_sheets", True))
+                    temperature_c = float(params.get("temperature_c", 25.0))
+                    plate_barcodes = list(params.get("plate_barcodes") or [])
+                    plate_presets_map = dict(params.get("plate_presets") or {})
+                    substance_delays_min = dict(params.get("substance_delays_min") or {})
+                    selected_wells = params.get("selected_wells") if isinstance(params.get("selected_wells"), list) else None
+
+                    # Pre-validate custom plate presets before modifying or starting
+                    for slot_str, preset_id in plate_presets_map.items():
+                        if preset_id != "default_54":
+                            p_obj = self._get_preset_by_id(str(preset_id))
+                            if p_obj is None:
+                                raise RuntimeError(f"Plate preset '{preset_id}' for plate{slot_str} was not found on the Robot PC.")
+                            if int(p_obj.get("plateSlot", -1)) != int(slot_str):
+                                raise RuntimeError(
+                                    f"Preset '{p_obj['name']}' is calibrated for plate{p_obj['plateSlot']}, not plate{slot_str}."
+                                )
+
+                    # 1. Dual-layer safe backups BEFORE modifying workbook
+                    backup_info = self._ensure_excel_backups(
+                        xlsx_path,
+                        create_backup_file=create_backup_file,
+                        create_backup_sheets=create_backup_sheets,
+                    )
+                    # 2. Ensure standard Robowski tracking columns exist without clobbering existing progress
+                    self._prepare_reaction_workbook_columns(
+                        xlsx_path,
+                        plate_barcodes=plate_barcodes,
+                        temperature_c=temperature_c,
+                        plate_presets_map=plate_presets_map,
+                    )
+                    # 3. Parse ordered dispense queue & stock solutions
+                    parsed = self._parse_reaction_workbook(
+                        xlsx_path,
+                        sequence=sequence,
+                        change_tip_every_dispense=change_tip_each,
+                        rerun_completed=rerun_completed,
+                        selected_wells=selected_wells,
+                        plate_presets_map=plate_presets_map,
+                    )
+                    remaining_events: List[Dict[str, Any]] = parsed["_events"]
+                    stocks_by_name: Dict[str, Dict[str, Any]] = parsed["_stocksByName"]
+                    if not remaining_events:
+                        self._clear_checkpoint("reaction")
+                        raise RuntimeError(
+                            f"All reaction dispenses in '{xlsx_path.name}' are already completed. "
+                            "Enable 'Re-run completed' only if you intentionally want to dispense again."
+                        )
+
+                    # Validate every required substance exists in stock_solutions & deck bounds
+                    for ev in remaining_events:
+                        sub = ev["substance"]
+                        stk = stocks_by_name.get(sub)
+                        if stk is None:
+                            raise RuntimeError(
+                                f"Substance '{sub}' is missing from the 'stock_solutions' sheet in '{xlsx_path.name}'."
+                            )
+                        sp_i = int(stk["plateId"])
+                        sc_i = int(stk["containerId"])
+                        if not (0 <= sp_i < len(brb.plate_list)) or not (0 <= sc_i < len(brb.plate_list[sp_i].containers)):
+                            raise RuntimeError(
+                                f"Stock solution '{sub}' points to invalid deck slot plate{sp_i}[{sc_i}]."
+                            )
+
+                    self._native_reaction_stop.clear()
+                    self._native_reaction_pause.clear()
+                    self._native_reaction_skip_delay.clear()
+                    self._native_reaction_error_event.clear()
+                    self._native_reaction_error_action = None
+
+                    first_ev = remaining_events[0]
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    all_events_count = int(parsed["_allEventsCount"])
+                    already_done_count = int(parsed["alreadyCompletedEvents"])
+                    resumed_flag = bool(params.get("_resumed_from_checkpoint") or already_done_count > 0)
+
+                    nr_cp_config = {
+                        k: v
+                        for k, v in params.items()
+                        if not k.startswith("_") and k not in {"excel_base64"}
+                    }
+                    nr_cp_config["source_mode"] = "robot_path"
+                    nr_cp_config["excel_full_path"] = str(xlsx_path)
+
+                    init_log = [
+                        f"[Native Reaction] {'Resuming' if resumed_flag else 'Starting'} {xlsx_path.name} "
+                        f"({len(remaining_events)} remaining / {all_events_count} total dispenses, {sequence.replace('_', ' ')})"
+                    ]
+                    if backup_info.get("backupFilePath"):
+                        init_log.append(f"[Backup] Saved pre-run file copy → {backup_info['backupFilePath']}")
+                    if backup_info.get("hasReactionsBackup"):
+                        init_log.append("[Backup] Verified in-workbook backup sheets (reactions_backup, stock_solutions_backup)")
+
+                    nr_state: Dict[str, Any] = {
+                        "active": True,
+                        "state": "running",
+                        "excelPath": str(xlsx_path),
+                        "excelFileName": xlsx_path.name,
+                        "backupFilePath": backup_info.get("backupFilePath"),
+                        "hasReactionsBackup": bool(backup_info.get("hasReactionsBackup")),
+                        "hasStockBackup": bool(backup_info.get("hasStockBackup")),
+                        "sequence": sequence,
+                        "totalEvents": all_events_count,
+                        "alreadyCompletedEvents": already_done_count,
+                        "completedEvents": already_done_count,
+                        "skippedEvents": 0,
+                        "totalVials": int(parsed["totalVials"]),
+                        "completedVials": int(parsed["completedVials"]),
+                        "plates": list(parsed["plates"]),
+                        "substances": list(parsed["substances"]),
+                        "currentPlate": first_ev["plateId"],
+                        "currentWell": first_ev["containerId"],
+                        "currentWellLabel": first_ev["wellLabel"],
+                        "currentSubstance": first_ev["substance"],
+                        "currentVolumeUl": first_ev["volumeUl"],
+                        "currentTipType": first_ev["tipType"],
+                        "activeDelay": None,
+                        "failedEvent": None,
+                        "logTail": init_log,
+                        "startedAt": now_iso,
+                        "finishedAt": None,
+                        "message": (
+                            f"{'Resuming' if resumed_flag else 'Starting'} native reaction: "
+                            f"{len(remaining_events)} dispense(s) across {parsed['totalVials']} vial(s)..."
+                        ),
+                        "error": None,
+                    }
+                    self.hw["nativeReaction"] = nr_state
+
+                    def _nr_log(line: str) -> None:
+                        tail = nr_state.get("logTail")
+                        if isinstance(tail, list):
+                            tail.append(line)
+                            if len(tail) > 180:
+                                del tail[:-180]
+
+                    def _save_nr_cp(cp_state: str, next_lbl: str = "") -> None:
+                        self._save_checkpoint_atomic(
+                            "reaction",
+                            {
+                                "title": xlsx_path.name,
+                                "state": cp_state,
+                                "completedSteps": int(nr_state.get("completedEvents", 0)),
+                                "totalSteps": all_events_count,
+                                "skippedSteps": int(nr_state.get("skippedEvents", 0)),
+                                "excelPath": str(xlsx_path),
+                                "excelFileName": xlsx_path.name,
+                                "backupFilePath": backup_info.get("backupFilePath"),
+                                "summary": f"{len(parsed['substances'])} reagents • {parsed['totalVials']} vials • {sequence.replace('_', ' ')}",
+                                "nextStepLabel": next_lbl,
+                                "config": nr_cp_config,
+                            },
+                        )
+
+                    _save_nr_cp("running", f"{first_ev['substance']} → plate{first_ev['plateId']} {first_ev['wellLabel']}")
+
+                    def _native_reaction_worker() -> None:
+                        live_bottle_z: Dict[str, float] = {}
+                        live_vial_vol: Dict[Tuple[int, int], float] = {}
+                        for sub_k, stk_v in stocks_by_name.items():
+                            sp_k = int(stk_v["plateId"])
+                            sc_k = int(stk_v["containerId"])
+                            sz = stk_v.get("surfaceZ")
+                            if sz is not None and 880 <= float(sz) <= 2200:
+                                live_bottle_z[sub_k] = float(sz)
+                            else:
+                                # Estimate safely from volume & container geometry
+                                kind_k = "jar" if sp_k in {6, 7} else "bottle"
+                                live_bottle_z[sub_k] = float(self._calc_surface_z(kind_k, float(stk_v.get("volumeUl", 5000.0))))
+
+                        def _wait_if_paused_rxn() -> bool:
+                            while self._native_reaction_pause.is_set():
+                                if self._native_reaction_stop.is_set() or self._emergency_stop_flag.is_set():
+                                    return False
+                                nr_state["state"] = "paused"
+                                time.sleep(0.15)
+                            if self._native_reaction_stop.is_set() or self._emergency_stop_flag.is_set():
+                                return False
+                            nr_state["state"] = "running"
+                            return True
+
+                        def _ensure_rxn_tip(tip_type: str, force_new: bool = False) -> bool:
+                            """Returns True if a brand-new tip was picked/changed."""
+                            cur_tip = getattr(zm, "tip_on_zeus", "") or ""
+                            attached = self._tip_currently_attached(zm)
+                            if force_new:
+                                if attached:
+                                    self._safe_change_tip(zm, pt, tip_type, data_dir=data_dir)
+                                else:
+                                    self._safe_pick_tip(zm, pt, tip_type, data_dir=data_dir)
+                                self.hw["currentTip"] = tip_type
+                                return True
+                            if not attached:
+                                self._safe_pick_tip(zm, pt, tip_type, data_dir=data_dir)
+                                self.hw["currentTip"] = tip_type
+                                return True
+                            if cur_tip != tip_type:
+                                self._safe_change_tip(zm, pt, tip_type, data_dir=data_dir)
+                                self.hw["currentTip"] = tip_type
+                                return True
+                            return False
+
+                        current_plate_active: Optional[int] = None
+                        current_sub_active: Optional[str] = None
+                        halted = False
+                        ev_idx = 0
+                        try:
+                            while ev_idx < len(remaining_events):
+                                if not _wait_if_paused_rxn():
+                                    halted = True
+                                    break
+
+                                ev = remaining_events[ev_idx]
+                                plate_id = int(ev["plateId"])
+                                container_id = int(ev["containerId"])
+                                well_lbl = str(ev["wellLabel"])
+                                sub = str(ev["substance"])
+                                vol_ul = float(ev["volumeUl"])
+                                tip_type = str(ev["tipType"])
+                                row_idx = int(ev["rowIndex"])
+                                row_subs = list(ev["rowSubstances"])
+                                stk = stocks_by_name[sub]
+                                stk_plate = int(stk["plateId"])
+                                stk_cont = int(stk["containerId"])
+                                stk_row = int(stk["rowIndex"])
+                                raw_solv = str(stk.get("solvent") or "ethanol").strip()
+                                try:
+                                    solv = validate_solvent(raw_solv)
+                                except ValueError:
+                                    solv = "ethanol"
+
+                                nr_state["currentPlate"] = plate_id
+                                nr_state["currentWell"] = container_id
+                                nr_state["currentWellLabel"] = well_lbl
+                                nr_state["currentSubstance"] = sub
+                                nr_state["currentVolumeUl"] = vol_ul
+                                nr_state["currentTipType"] = tip_type
+                                nr_state["failedEvent"] = None
+                                nr_state["message"] = (
+                                    f"Dispensing {vol_ul:g} µL {sub} → plate{plate_id} {well_lbl} "
+                                    f"({nr_state['completedEvents'] + 1}/{all_events_count})"
+                                )
+                                self.hw["lastActivityMono"] = time.monotonic()
+
+                                try:
+                                    # Home XY when switching to a new reaction plate (matches planner.py run_events_chem)
+                                    if current_plate_active != plate_id:
+                                        if current_plate_active is not None and self._tip_currently_attached(zm):
+                                            self._push_micro_step("Dropping tip before switching plate", force=True)
+                                            pt.discard_tip()
+                                            self.hw["currentTip"] = ""
+                                            self.hw["currentPosition"] = "Trash bin"
+                                        self._push_micro_step(f"Homing XY before plate{plate_id}", force=True)
+                                        self._safe_home_xy(zm, gt)
+                                        current_plate_active = plate_id
+                                        current_sub_active = None
+                                        _nr_log(f"[Plate {plate_id}] Homed XY — starting plate{plate_id}.")
+
+                                    # Decide tip policy (substance switch or per-dispense fresh tip)
+                                    need_fresh = bool(change_tip_each or (current_sub_active is not None and current_sub_active != sub))
+                                    picked_new_tip = _ensure_rxn_tip(tip_type, force_new=need_fresh)
+                                    current_sub_active = sub
+
+                                    src_c = brb.plate_list[stk_plate].containers[stk_cont]
+                                    preset_for_plate = str(plate_presets_map.get(str(plate_id)) or "default_54")
+                                    dst_c, dst_lbl_res, _dr, _dc, _dn = self._resolve_plate_container(
+                                        brb, plate_id, container_id, preset_for_plate
+                                    )
+                                    src_area = float(getattr(src_c, "area", _BOTTLE_AREA_MM2) or _BOTTLE_AREA_MM2)
+                                    src_bottom = float(getattr(src_c, "bottomPosition", getattr(src_c, "bottom_z", _BOTTLE_BOTTOM_Z)) or _BOTTLE_BOTTOM_Z)
+
+                                    passes = self._split_volume_passes(vol_ul, 1000.0)
+                                    deck_idx = {"50ul": 3, "300ul": 0, "1000ul": 1}[tip_type]
+                                    lc_idx = self._resolve_liquid_class_index(solv, tip_type)
+                                    src_xy = self._extract_xy_pair(src_c)
+                                    dst_xy = self._extract_xy_pair(dst_c)
+
+                                    for p_k, pass_vol in enumerate(passes):
+                                        if self._emergency_stop_flag.is_set():
+                                            halted = True
+                                            break
+                                        cur_src_z = live_bottle_z.get(sub, 1900.0)
+                                        src_z_int = max(880, min(int(src_bottom) - 10, int(math.ceil(cur_src_z))))
+                                        cur_v_ul = live_vial_vol.get((plate_id, container_id), 0.0)
+                                        dst_z_int = max(880, self._calc_surface_z("vial", cur_v_ul + pass_vol) - 20)
+                                        src_c.liquid_surface_height = src_z_int
+                                        dst_c.liquid_surface_height = dst_z_int
+
+                                        self._push_micro_step(
+                                            f"{sub}: {pass_vol:g} µL → plate{plate_id} {dst_lbl_res}",
+                                            xy=src_xy,
+                                        )
+
+                                        xfer_ev = SimpleNamespace(
+                                            source_container=src_c,
+                                            destination_container=dst_c,
+                                            transfer_volume=pass_vol,
+                                            aspirationVolume=pass_vol,
+                                            tip_type=tip_type,
+                                            solvent=solv,
+                                            substance=sub,
+                                            liquidClassTableIndex=lc_idx,
+                                            asp_containerGeometryTableIndex=getattr(src_c, "containerGeometryTableIndex", 1),
+                                            asp_deckGeometryTableIndex=deck_idx,
+                                            asp_lld=0,
+                                            asp_mixVolume=0,
+                                            asp_mixFlowRate=0,
+                                            asp_mixCycles=0,
+                                            disp_containerGeometryTableIndex=getattr(dst_c, "containerGeometryTableIndex", 0),
+                                            disp_deckGeometryTableIndex=deck_idx,
+                                            disp_lld=0,
+                                            searchBottomMode=0,
+                                            disp_mixVolume=0,
+                                            disp_mixCycles=0,
+                                        )
+
+                                        if prewet_tips and picked_new_tip and p_k == 0 and hasattr(pt, "prewet_new_tip"):
+                                            pt.prewet_new_tip(zm=zm, pt=pt, pipetting_event=xfer_ev, use_calibration=False)
+                                            picked_new_tip = False
+
+                                        pt.transfer_liquid(transfer_event=xfer_ev, purpose="mixing", use_calibration=False)
+                                        zm.move_zeus_to_traverse_height()
+
+                                        # Update live bottle surface height (matches planner.py execute_event)
+                                        height_delta = (pass_vol / max(1.0, src_area)) * 10.0
+                                        live_bottle_z[sub] = min(src_bottom - 10.0, cur_src_z + height_delta)
+                                        live_vial_vol[(plate_id, container_id)] = cur_v_ul + pass_vol
+
+                                    if halted:
+                                        break
+
+                                    # Atomically persist completion to Excel workbook AND checkpoint
+                                    now_unix = int(round(time.time()))
+                                    self._record_reaction_dispense_to_xlsx(
+                                        xlsx_path,
+                                        row_idx=row_idx,
+                                        substance=sub,
+                                        step_status="completed",
+                                        unix_ts=now_unix,
+                                        stock_row_idx=stk_row,
+                                        new_surface_z=live_bottle_z.get(sub),
+                                        row_substances=row_subs,
+                                    )
+                                    self._disk_scan_cache_mono = 0.0
+                                    nr_state["completedEvents"] = int(nr_state.get("completedEvents", 0)) + 1
+                                    next_lbl = (
+                                        f"{remaining_events[ev_idx + 1]['substance']} → plate{remaining_events[ev_idx + 1]['plateId']} {remaining_events[ev_idx + 1]['wellLabel']}"
+                                        if (ev_idx + 1) < len(remaining_events)
+                                        else ""
+                                    )
+                                    _save_nr_cp("running", next_lbl)
+                                    self._push_micro_step(
+                                        f"Dispensed {vol_ul:g} µL {sub} → plate{plate_id} {dst_lbl_res} ({nr_state['completedEvents']}/{all_events_count})",
+                                        xy=dst_xy,
+                                        z=int(getattr(zm, "pos", None) or getattr(zm, "ZeusTraversePosition", 880)),
+                                    )
+                                    _nr_log(
+                                        f"  ✓ plate{plate_id} {dst_lbl_res}: {vol_ul:g} µL {sub} ({tip_type}, Z={live_bottle_z.get(sub, 0):.1f})"
+                                    )
+
+                                    # Substance transition: drop tip + optional delay timer (matches planner.py)
+                                    next_ev = remaining_events[ev_idx + 1] if (ev_idx + 1) < len(remaining_events) else None
+                                    sub_finished_here = (
+                                        sequence == "by_solvent"
+                                        and (next_ev is None or next_ev["substance"] != sub or next_ev["plateId"] != plate_id)
+                                    )
+                                    if sub_finished_here and next_ev is not None:
+                                        if self._tip_currently_attached(zm):
+                                            self._push_micro_step(f"Dropping {sub} tip", force=True)
+                                            pt.discard_tip()
+                                            self.hw["currentTip"] = ""
+                                            self.hw["currentPosition"] = "Trash bin"
+                                        delay_min = float(substance_delays_min.get(sub, 0.0) or 0.0)
+                                        if delay_min > 0.0:
+                                            total_sec = int(round(delay_min * 60.0))
+                                            self._native_reaction_skip_delay.clear()
+                                            _nr_log(f"[Delay] Waiting {delay_min:g} min after {sub}...")
+                                            end_mono = time.monotonic() + total_sec
+                                            while time.monotonic() < end_mono:
+                                                if self._native_reaction_stop.is_set() or self._emergency_stop_flag.is_set():
+                                                    halted = True
+                                                    break
+                                                if self._native_reaction_skip_delay.is_set():
+                                                    _nr_log(f"[Delay] Skipped remaining wait after {sub}.")
+                                                    break
+                                                rem_s = max(0, int(math.ceil(end_mono - time.monotonic())))
+                                                nr_state["activeDelay"] = {
+                                                    "substance": sub,
+                                                    "remainingSec": rem_s,
+                                                    "totalSec": total_sec,
+                                                }
+                                                nr_state["message"] = f"Waiting {rem_s}s after {sub} before next reagent..."
+                                                time.sleep(0.5)
+                                            nr_state["activeDelay"] = None
+                                            if halted:
+                                                break
+
+                                    ev_idx += 1
+
+                                except Exception as step_exc:
+                                    # Lift arm safely and enter interactive error-pause (Retry / Skip / Stop)
+                                    try:
+                                        if not self._emergency_stop_flag.is_set():
+                                            zm.move_zeus_to_traverse_height()
+                                    except Exception:
+                                        pass
+                                    err_str = _format_friendly_hardware_error("native_reaction_start", step_exc)
+                                    nr_state["state"] = "error_paused"
+                                    nr_state["error"] = err_str
+                                    nr_state["failedEvent"] = {
+                                        "eventId": ev["eventId"],
+                                        "plateId": plate_id,
+                                        "containerId": container_id,
+                                        "wellLabel": well_lbl,
+                                        "substance": sub,
+                                        "volumeUl": vol_ul,
+                                        "error": err_str,
+                                    }
+                                    nr_state["message"] = f"Paused on error at plate{plate_id} {well_lbl} ({sub}): {err_str}"
+                                    self.hw["lastError"] = err_str
+                                    _nr_log(f"[ERROR PAUSED] plate{plate_id} {well_lbl} ({sub}, {vol_ul:g} µL): {err_str}")
+                                    _save_nr_cp("error_paused", f"{sub} → plate{plate_id} {well_lbl}")
+                                    self._push_status_now()
+
+                                    if self._emergency_stop_flag.is_set() or self._native_reaction_stop.is_set():
+                                        halted = True
+                                        break
+
+                                    self._native_reaction_error_action = None
+                                    self._native_reaction_error_event.clear()
+                                    while not self._native_reaction_error_event.is_set():
+                                        if self._emergency_stop_flag.is_set() or self._native_reaction_stop.is_set():
+                                            self._native_reaction_error_action = "stop"
+                                            break
+                                        time.sleep(0.15)
+
+                                    action = self._native_reaction_error_action or "stop"
+                                    nr_state["failedEvent"] = None
+                                    if action == "retry":
+                                        nr_state["state"] = "running"
+                                        nr_state["error"] = None
+                                        _nr_log(f"[Retry] Retrying plate{plate_id} {well_lbl} ({sub}, {vol_ul:g} µL)...")
+                                        continue
+                                    if action == "skip":
+                                        nr_state["state"] = "running"
+                                        nr_state["error"] = None
+                                        self._record_reaction_dispense_to_xlsx(
+                                            xlsx_path,
+                                            row_idx=row_idx,
+                                            substance=sub,
+                                            step_status="skipped",
+                                            unix_ts=int(round(time.time())),
+                                            stock_row_idx=None,
+                                            new_surface_z=None,
+                                            row_substances=row_subs,
+                                        )
+                                        nr_state["skippedEvents"] = int(nr_state.get("skippedEvents", 0)) + 1
+                                        nr_state["completedEvents"] = int(nr_state.get("completedEvents", 0)) + 1
+                                        _nr_log(f"[Skipped] Marked plate{plate_id} {well_lbl} ({sub}) as skipped in Excel.")
+                                        _save_nr_cp("running")
+                                        ev_idx += 1
+                                        continue
+                                    halted = True
+                                    break
+
+                            if halted:
+                                nr_state["state"] = "stopped"
+                                nr_state["activeDelay"] = None
+                                nr_state["message"] = (
+                                    f"Stopped cleanly after {nr_state['completedEvents']}/{all_events_count} dispenses. "
+                                    "Excel and checkpoint saved — ready to resume."
+                                )
+                                _save_nr_cp("stopped")
+                                _nr_log(f"[Native Reaction] {nr_state['message']}")
+                            else:
+                                nr_state["state"] = "completed"
+                                nr_state["activeDelay"] = None
+                                nr_state["failedEvent"] = None
+                                nr_state["currentWell"] = None
+                                nr_state["currentWellLabel"] = None
+                                nr_state["message"] = (
+                                    f"Completed {xlsx_path.name}: {nr_state['completedEvents']}/{all_events_count} dispenses"
+                                    + (f" ({nr_state['skippedEvents']} skipped)" if nr_state["skippedEvents"] > 0 else "")
+                                    + "."
+                                )
+                                self._clear_checkpoint("reaction")
+                                _nr_log(f"[Native Reaction] {nr_state['message']}")
+
+                            if drop_tip_at_end and not self._emergency_stop_flag.is_set() and self._tip_currently_attached(zm):
+                                self._push_micro_step("Dropping tip in waste bin", force=True)
+                                pt.discard_tip()
+                                self.hw["currentTip"] = ""
+                                self.hw["currentPosition"] = "Trash bin"
+                        except Exception as exc:
+                            try:
+                                if not self._emergency_stop_flag.is_set():
+                                    zm.move_zeus_to_traverse_height()
+                            except Exception:
+                                pass
+                            err_str = _format_friendly_hardware_error("native_reaction_start", exc)
+                            nr_state["state"] = "error"
+                            nr_state["error"] = err_str
+                            nr_state["message"] = f"Native reaction error: {err_str}"
+                            self.hw["lastError"] = err_str
+                            _save_nr_cp("error")
+                            _nr_log(f"[Native Reaction] ERROR: {err_str}")
+                        finally:
+                            nr_state["active"] = False
+                            nr_state["activeDelay"] = None
+                            nr_state["finishedAt"] = datetime.now(timezone.utc).isoformat()
+                            self.hw["busy"] = False
+                            self.hw["lastActivityMono"] = time.monotonic()
+                            self._disk_scan_cache_mono = 0.0
+                            self._push_status_now()
+
+                    self._native_reaction_thread = threading.Thread(target=_native_reaction_worker, daemon=True)
+                    self._native_reaction_thread.start()
+                    result_data["nativeReaction"] = copy.deepcopy(nr_state)
+                    msg = (
+                        f"{'Resumed' if resumed_flag else 'Started'} Native Reaction Runner on {xlsx_path.name}: "
+                        f"{len(remaining_events)} dispense(s) across {parsed['totalVials']} vial(s)."
                     )
                 elif cmd == "move_xy_rel":
                     dx = float(params["dx"])
@@ -4706,8 +6354,9 @@ class RobotPcAgent:
             self.hw["lastError"] = None
             pt_active = isinstance(self.hw.get("plateTransfer"), dict) and bool(self.hw["plateTransfer"].get("active"))
             nd_active = self._is_native_dilution_active()
+            nr_active = self._is_native_reaction_active()
             sr_active = self._is_script_running()
-            if not pt_active and not nd_active and not sr_active:
+            if not pt_active and not nd_active and not nr_active and not sr_active:
                 self.hw["busy"] = False
             if self.hw.get("connected") or self.hw.get("nanodropConnected"):
                 self.hw["lastActivityMono"] = time.monotonic()
@@ -4725,8 +6374,9 @@ class RobotPcAgent:
             self.hw["lastError"] = friendly
             pt_active = isinstance(self.hw.get("plateTransfer"), dict) and bool(self.hw["plateTransfer"].get("active"))
             nd_active = self._is_native_dilution_active()
+            nr_active = self._is_native_reaction_active()
             sr_active = self._is_script_running()
-            if not pt_active and not nd_active and not sr_active:
+            if not pt_active and not nd_active and not nr_active and not sr_active:
                 self.hw["busy"] = False
             if self.hw.get("connected") or self.hw.get("nanodropConnected"):
                 self.hw["lastActivityMono"] = time.monotonic()
@@ -4742,8 +6392,9 @@ class RobotPcAgent:
         finally:
             pt_active = isinstance(self.hw.get("plateTransfer"), dict) and bool(self.hw["plateTransfer"].get("active"))
             nd_active = self._is_native_dilution_active()
+            nr_active = self._is_native_reaction_active()
             sr_active = self._is_script_running()
-            if not pt_active and not nd_active and not sr_active:
+            if not pt_active and not nd_active and not nr_active and not sr_active:
                 self.hw["busy"] = False
             if self.hw.get("connected") or self.hw.get("nanodropConnected"):
                 self.hw["lastActivityMono"] = time.monotonic()
@@ -4753,8 +6404,9 @@ class RobotPcAgent:
         cmd_alive = self._cmd_thread is not None and self._cmd_thread.is_alive()
         pt_active = isinstance(self.hw.get("plateTransfer"), dict) and bool(self.hw["plateTransfer"].get("active"))
         nd_active = self._is_native_dilution_active()
+        nr_active = self._is_native_reaction_active()
         sr_active = self._is_script_running()
-        return bool(cmd_alive or pt_active or nd_active or sr_active or self.hw.get("busy"))
+        return bool(cmd_alive or pt_active or nd_active or nr_active or sr_active or self.hw.get("busy"))
 
     def _verify_signed_relay_item(self, item: Dict[str, Any]) -> Tuple[bool, str]:
         return verify_relay_command(

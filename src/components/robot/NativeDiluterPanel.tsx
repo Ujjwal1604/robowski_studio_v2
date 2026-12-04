@@ -31,6 +31,7 @@ import type {
   RobotPlatePreset,
 } from '../../engine/predictor/backendClient';
 import { defaultDeckLayoutForHood } from '../../engine/robotDeckLayout';
+import { CheckpointRecoveryBanner } from './CheckpointRecoveryBanner';
 import { NumericInput } from './NumericInput';
 
 interface NativeDiluterPanelProps {
@@ -429,8 +430,24 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
     ? Math.min(100, Math.round((activeJob.completedOps / Math.max(1, activeJob.totalOps)) * 100))
     : 0;
 
+  const dilutionCheckpoint = useMemo(
+    () => (hw?.recoverableCheckpoints || []).find((cp) => cp.jobType === 'native_dilution') || null,
+    [hw?.recoverableCheckpoints]
+  );
+
   return (
     <div className="card" style={{ marginBottom: '16px', padding: '18px' }}>
+      <CheckpointRecoveryBanner
+        checkpoint={dilutionCheckpoint}
+        disabled={cmdBusy || launching || jobRunning}
+        isHomed={Boolean(hw?.connected && hw?.homed)}
+        onResume={async () => {
+          await onRunCommand('resume_checkpoint', { job_type: 'native_dilution' });
+        }}
+        onDiscard={async () => {
+          await onRunCommand('discard_checkpoint', { job_type: 'native_dilution' });
+        }}
+      />
       {/* Header Row */}
       <div
         style={{

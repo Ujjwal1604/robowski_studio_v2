@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-EXPECTED_ROBOT_AGENT_VERSION = "2.2.0"
+EXPECTED_ROBOT_AGENT_VERSION = "2.3.0"
 
 ALLOWED_COMMANDS = frozenset(
     {
@@ -53,6 +53,16 @@ ALLOWED_COMMANDS = frozenset(
         "native_dilute_pause",
         "native_dilute_resume",
         "native_dilute_stop",
+        "inspect_reaction_xlsx",
+        "native_reaction_start",
+        "native_reaction_pause",
+        "native_reaction_resume",
+        "native_reaction_stop",
+        "native_reaction_skip_failed",
+        "native_reaction_retry_failed",
+        "native_reaction_skip_delay",
+        "resume_checkpoint",
+        "discard_checkpoint",
         "save_plate_preset",
         "delete_plate_preset",
         "move_to_plate_well",
@@ -99,6 +109,14 @@ COMMANDS_ALLOWED_WITHOUT_HOMING = frozenset(
         "native_dilute_pause",
         "native_dilute_resume",
         "native_dilute_stop",
+        "inspect_reaction_xlsx",
+        "native_reaction_pause",
+        "native_reaction_resume",
+        "native_reaction_stop",
+        "native_reaction_skip_failed",
+        "native_reaction_retry_failed",
+        "native_reaction_skip_delay",
+        "discard_checkpoint",
         "nanodrop_connect",
         "nanodrop_disconnect",
         "nanodrop_lid_open",
@@ -1407,6 +1425,171 @@ def validate_robot_command_params(
             }
         )
 
+    if cmd in {"inspect_reaction_xlsx", "native_reaction_start"}:
+        excel_source = str(p.get("excel_source", "existing")).strip().lower()
+        if excel_source not in {"existing", "robot_path", "upload"}:
+            raise ValueError("excel_source must be existing, robot_path, or upload.")
+        clean["excel_source"] = excel_source
+
+        if excel_source == "existing":
+            rel = str(p.get("excel_rel_path", "")).strip()
+            if not rel or len(rel) > 300 or "\x00" in rel:
+                raise ValueError("Choose a valid Excel (.xlsx) file from the Robot PC.")
+            norm_parts = rel.replace("\\", "/").split("/")
+            if any(part == ".." for part in norm_parts) or not rel.lower().endswith(".xlsx"):
+                raise ValueError("Invalid Excel path — must be a safe .xlsx file inside the Robot PC run folder.")
+            clean["excel_rel_path"] = rel
+        elif excel_source == "robot_path":
+            full_p = str(p.get("excel_full_path", "")).strip().strip('"').strip("'")
+            if not full_p or len(full_p) > 400 or "\x00" in full_p:
+                raise ValueError("Enter a valid Excel (.xlsx) file path on the Robot PC.")
+            norm_parts = full_p.replace("\\", "/").split("/")
+            if any(part == ".." for part in norm_parts) or not full_p.lower().endswith(".xlsx"):
+                raise ValueError("Path must point directly to an .xlsx file (no '..' segments).")
+            if is_protected_system_path(full_p):
+                raise ValueError("Cannot open files inside system folders or network UNC paths.")
+            clean["excel_full_path"] = full_p
+        elif excel_source == "upload":
+            fname = str(p.get("excel_filename", "robowski_reaction_run.xlsx")).strip()
+            if not _SAFE_XLSX_FILENAME_RE.match(fname):
+                raise ValueError(
+                    "Invalid Excel filename. Use letters, numbers, underscores, hyphens, or dots ending in .xlsx."
+                )
+            b64 = str(p.get("excel_base64", "")).strip()
+            if not b64 or len(b64) > 8_500_000:
+                raise ValueError("Uploaded Excel file is missing or exceeds the 6 MB safety limit.")
+            try:
+                raw_bytes = base64.b64decode(b64, validate=True)
+            except Exception as exc:
+                raise ValueError("Uploaded Excel payload is not valid base64.") from exc
+            if len(raw_bytes) == 0 or len(raw_bytes) > _MAX_UPLOAD_XLSX_BYTES:
+                raise ValueError("Uploaded Excel file must be between 1 byte and 6 MB.")
+            if not raw_bytes.startswith(b"PK\x03\x04"):
+                raise ValueError("Uploaded file is not a valid OpenXML .xlsx workbook.")
+            clean["excel_filename"] = fname
+            clean["excel_base64"] = b64
+            save_dir = str(p.get("save_dir", "")).strip().strip('"').strip("'")
+            if save_dir:
+                if len(save_dir) > 350 or "\x00" in save_dir:
+                    raise ValueError("Invalid save folder path.")
+                if any(part == ".." for part in save_dir.replace("\\", "/").split("/")):
+                    raise ValueError("Save folder path cannot contain '..' segments.")
+                if is_protected_system_path(save_dir):
+                    raise ValueError("Cannot save recipes inside system folders or network UNC paths.")
+                clean["save_dir"] = save_dir
+
+        seq = str(p.get("sequence", "by_solvent")).strip().lower()
+        if seq not in {"by_solvent", "by_vial"}:
+            raise ValueError("sequence must be 'by_solvent' or 'by_vial'.")
+        clean["sequence"] = seq
+        clean["change_tip_every_dispense"] = bool(p.get("change_tip_every_dispense", False))
+        clean["rerun_completed"] = bool(p.get("rerun_completed", False))
+
+        raw_sel = p.get("selected_wells")
+        if raw_sel is not None:
+            if not isinstance(raw_sel, list) or len(raw_sel) > 384:
+                raise ValueError("selected_wells must be a list of up to 384 well indices.")
+            sel_clean: List[int] = []
+            seen_sel: set[int] = set()
+            for item in raw_sel:
+                try:
+                    wi = int(item)
+                except Exception as exc:
+                    raise ValueError("selected_wells entries must be integers.") from exc
+                if not (0 <= wi <= 383):
+                    raise ValueError("selected_wells values must be between 0 and 383.")
+                if wi not in seen_sel:
+                    seen_sel.add(wi)
+                    sel_clean.append(wi)
+            if sel_clean:
+                clean["selected_wells"] = sel_clean
+
+        if cmd == "native_reaction_start":
+            clean["prewet_tip"] = bool(p.get("prewet_tip", True))
+            try:
+                pwt = int(p.get("prewet_tip_times", 1))
+            except Exception as exc:
+                raise ValueError("prewet_tip_times must be an integer.") from exc
+            if not (1 <= pwt <= 3):
+                raise ValueError("prewet_tip_times must be between 1 and 3.")
+            clean["prewet_tip_times"] = pwt
+
+            try:
+                temp = float(p.get("reaction_temperature", 25.0))
+            except Exception as exc:
+                raise ValueError("reaction_temperature must be a number.") from exc
+            if not math.isfinite(temp) or not (-20.0 <= temp <= 150.0):
+                raise ValueError("reaction_temperature must be between -20 and 150 °C.")
+            clean["reaction_temperature"] = round(temp, 2)
+
+            try:
+                plate_pause = float(p.get("pause_after_plate_min", 0.0))
+            except Exception as exc:
+                raise ValueError("pause_after_plate_min must be a number.") from exc
+            if not math.isfinite(plate_pause) or not (0.0 <= plate_pause <= 180.0):
+                raise ValueError("pause_after_plate_min must be between 0 and 180 minutes.")
+            clean["pause_after_plate_min"] = round(plate_pause, 2)
+
+            # Barcodes (comma-separated string or list of ints/strings)
+            def _clean_barcodes(raw_b: Any, default_list: List[str]) -> List[str]:
+                if isinstance(raw_b, list):
+                    items = [str(x).strip()[:32] for x in raw_b if str(x).strip()]
+                elif isinstance(raw_b, str) and raw_b.strip():
+                    items = [tok.strip()[:32] for tok in raw_b.split(",") if tok.strip()]
+                else:
+                    items = list(default_list)
+                return items[:12] if items else list(default_list)
+
+            clean["plate_barcodes"] = _clean_barcodes(p.get("plate_barcodes"), ["1", "2", "3"])
+            clean["plate_barcodes_for_dilution"] = _clean_barcodes(
+                p.get("plate_barcodes_for_dilution"), ["0", "0", "0"]
+            )
+
+            # Optional per-plate calibrated preset IDs ("0"|"1"|"2" -> preset_id)
+            raw_presets = p.get("plate_presets")
+            presets_clean: Dict[str, str] = {}
+            if isinstance(raw_presets, dict):
+                for pk, pv in raw_presets.items():
+                    pks = str(pk).strip()
+                    if pks not in {"0", "1", "2"}:
+                        continue
+                    pvs = str(pv or "default_54").strip()[:64]
+                    if pvs and re.match(r"^[a-zA-Z0-9_-]{1,64}$", pvs):
+                        presets_clean[pks] = pvs
+            if presets_clean:
+                clean["plate_presets"] = presets_clean
+
+            # Optional per-substance delays in minutes
+            raw_delays = p.get("substance_delays_min")
+            delays_clean: Dict[str, float] = {}
+            if isinstance(raw_delays, dict):
+                if len(raw_delays) > 40:
+                    raise ValueError("Too many substance delay entries (max 40).")
+                for dk, dv in raw_delays.items():
+                    dks = str(dk).strip()[:80]
+                    if not dks:
+                        continue
+                    try:
+                        dvf = float(dv)
+                    except Exception as exc:
+                        raise ValueError(f"Delay for '{dks}' must be a number.") from exc
+                    if not math.isfinite(dvf) or not (0.0 <= dvf <= 180.0):
+                        raise ValueError(f"Delay for '{dks}' must be between 0 and 180 minutes.")
+                    if dvf > 0.0:
+                        delays_clean[dks] = round(dvf, 2)
+            if delays_clean:
+                clean["substance_delays_min"] = delays_clean
+
+            clean["drop_tip_at_end"] = bool(p.get("drop_tip_at_end", True))
+            clean["create_backup_file"] = bool(p.get("create_backup_file", True))
+            clean["create_backup_sheets"] = bool(p.get("create_backup_sheets", True))
+
+    if cmd in {"resume_checkpoint", "discard_checkpoint"}:
+        jtype = str(p.get("job_type", "")).strip().lower()
+        if jtype not in {"reaction", "native_dilution", "plate_transfer"}:
+            raise ValueError("job_type must be reaction, native_dilution, or plate_transfer.")
+        clean["job_type"] = jtype
+
     return clean
 
 
@@ -1547,6 +1730,16 @@ _COMMAND_DISPLAY_NAMES: Dict[str, str] = {
     "single_transfer": "Quick Transfer",
     "plate_transfer_start": "Plate Transfer",
     "native_dilute_start": "Native Diluter",
+    "inspect_reaction_xlsx": "Inspect Reaction Workbook",
+    "native_reaction_start": "Native Reaction Runner",
+    "native_reaction_pause": "Pause Reaction",
+    "native_reaction_resume": "Resume Reaction",
+    "native_reaction_stop": "Stop Reaction",
+    "native_reaction_skip_failed": "Skip Failed Dispense",
+    "native_reaction_retry_failed": "Retry Failed Dispense",
+    "native_reaction_skip_delay": "Skip Reagent Delay",
+    "resume_checkpoint": "Resume Interrupted Run",
+    "discard_checkpoint": "Discard Run Checkpoint",
     "run_robowski_script": "Run Robowski Script",
     "nanodrop_connect": "Connect NanoDrop",
     "nanodrop_disconnect": "Release NanoDrop",

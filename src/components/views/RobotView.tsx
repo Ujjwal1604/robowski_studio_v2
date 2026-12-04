@@ -63,6 +63,7 @@ import { BenchsidePhoneRemote } from '../robot/BenchsidePhoneRemote';
 import { ClickableDeckMap } from '../robot/ClickableDeckMap';
 import { NanoDropPanel } from '../robot/NanoDropPanel';
 import { NativeDiluterPanel } from '../robot/NativeDiluterPanel';
+import { NativeReactionPanel } from '../robot/NativeReactionPanel';
 import { NumericInput } from '../robot/NumericInput';
 import { PreRunChecklist } from '../robot/PreRunChecklist';
 import { QuickTransferCard } from '../robot/QuickTransferCard';
@@ -127,6 +128,16 @@ function formatCommandLabel(cmd: string): string {
     plate_transfer_stop: 'Stopping plate transfer',
     native_dilute_start: 'Starting native dilution',
     native_dilute_stop: 'Stopping native dilution',
+    inspect_reaction_xlsx: 'Running pre-flight workbook check',
+    native_reaction_start: 'Starting native reaction',
+    native_reaction_pause: 'Pausing native reaction',
+    native_reaction_resume: 'Resuming native reaction',
+    native_reaction_stop: 'Stopping native reaction',
+    native_reaction_skip_failed: 'Skipping failed dispense',
+    native_reaction_retry_failed: 'Retrying failed dispense',
+    native_reaction_skip_delay: 'Skipping reagent delay',
+    resume_checkpoint: 'Resuming interrupted run',
+    discard_checkpoint: 'Discarding saved checkpoint',
     run_robowski_script: 'Starting Robowski script',
     stop_robowski_script: 'Stopping Robowski script',
     save_plate_preset: 'Saving plate preset',
@@ -835,6 +846,13 @@ export const RobotView: React.FC = () => {
           'native_dilute_pause',
           'native_dilute_resume',
           'native_dilute_stop',
+          'native_reaction_pause',
+          'native_reaction_resume',
+          'native_reaction_stop',
+          'native_reaction_skip_failed',
+          'native_reaction_retry_failed',
+          'native_reaction_skip_delay',
+          'discard_checkpoint',
           'kill_alarm',
           'disconnect_hardware',
           'reload_tip_rack',
@@ -1380,8 +1398,66 @@ export const RobotView: React.FC = () => {
   const isLowZ = liveZ !== null && liveZ > 950;
   const activePlateTransfer = hw?.plateTransfer?.active ? hw.plateTransfer : null;
   const activeDilution = hw?.nativeDilution?.active ? hw.nativeDilution : null;
+  const activeReaction = hw?.nativeReaction?.active ? hw.nativeReaction : null;
 
-  const dockProgressPct: number | null = activePlateTransfer
+  const handleDryRunNativeReactionInSim = useCallback(
+    (opts: { sequence: 'by_solvent' | 'by_vial'; prewetTips: boolean; changeTipEveryDispense: boolean }) => {
+      if (!run || run.rows.length === 0) {
+        toast('Load or generate a Studio recipe before running a dry-run in Simulator.');
+        return;
+      }
+      if (!simMode) {
+        setSimMode(true);
+      }
+      const sim = simRef.current;
+      if (!sim.getHardwareSnapshot().connected || !sim.getHardwareSnapshot().homed) {
+        sim.executeCommand('init_hardware', {});
+      }
+      const planned = buildPlannedReactionSteps(run, state.measuredSurfaceZ);
+      const steps =
+        opts.sequence === 'by_vial'
+          ? [...planned].sort((a, b) => a.dstPlate - b.dstPlate || a.dstSlot - b.dstSlot)
+          : planned;
+      const started = sim.initNativeReactionRun(steps, {
+        fileName: `${(state.name || 'studio_reaction').trim() || 'studio_reaction'}.xlsx`,
+        sequence: opts.sequence,
+        totalVials: run.rows.length,
+      });
+      syncSimState();
+      if (!started.ok) {
+        toast(started.error || 'Could not start simulated native reaction.');
+        return;
+      }
+      toast(`[SIM] Started Native Reaction dry-run (${steps.length} dispenses).`);
+      const rxnHooks = makeSimMotionHooks(() => sim.isNativeReactionStopRequested());
+      void (async () => {
+        for (let idx = 0; idx < steps.length; idx += 1) {
+          while (sim.isNativeReactionPaused() && !sim.isNativeReactionStopRequested() && simModeRef.current) {
+            await new Promise((resolve) => window.setTimeout(resolve, 150));
+          }
+          const { continueJob, error } = await sim.executeNativeReactionStepAsync(steps[idx], idx, steps.length, rxnHooks);
+          syncSimState();
+          if (!continueJob) {
+            sim.finishNativeReaction(
+              error ? 'error' : 'stopped',
+              error ? `[SIM] Stopped on error: ${error}` : `[SIM] Stopped after ${idx}/${steps.length} dispenses.`
+            );
+            syncSimState();
+            return;
+          }
+        }
+        sim.finishNativeReaction('completed', `[SIM] Completed all ${steps.length} simulated reaction dispenses.`);
+        syncSimState();
+      })();
+    },
+    [run, simMode, state.measuredSurfaceZ, state.name, syncSimState, makeSimMotionHooks, toast]
+  );
+
+  const dockProgressPct: number | null = activeReaction
+    ? activeReaction.totalEvents > 0
+      ? Math.min(100, Math.round((activeReaction.completedEvents / activeReaction.totalEvents) * 100))
+      : 0
+    : activePlateTransfer
     ? activePlateTransfer.totalWells > 0
       ? Math.min(100, Math.round((activePlateTransfer.completedWells / activePlateTransfer.totalWells) * 100))
       : 0
@@ -1397,6 +1473,8 @@ export const RobotView: React.FC = () => {
     ? `${activeCmdLabel || 'Executing robot command'}…`
     : effectiveStatus?.activeCommand?.state === 'running'
     ? `${formatCommandLabel(effectiveStatus.activeCommand.command)}…`
+    : activeReaction
+    ? `Native reaction: ${activeReaction.completedEvents}/${activeReaction.totalEvents} dispenses · ${activeReaction.message}`
     : activePlateTransfer
     ? `Plate transfer: ${activePlateTransfer.completedWells}/${activePlateTransfer.totalWells} wells · ${activePlateTransfer.message}`
     : activeDilution
@@ -2107,6 +2185,92 @@ export const RobotView: React.FC = () => {
           </div>
         )}
 
+        {/* Live running Native Reaction notice bar */}
+        {activeReaction && (
+          <div
+            style={{
+              marginTop: '7px',
+              paddingTop: '7px',
+              borderTop: '1px solid var(--line2)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '8px',
+              flexWrap: 'wrap',
+              fontSize: '12px',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap' }}>
+              <FlaskConical size={13} style={{ color: 'var(--acc)' }} />
+              <strong>Native Reaction</strong>
+              <span
+                style={{
+                  color:
+                    activeReaction.state === 'error_paused'
+                      ? 'var(--bad)'
+                      : activeReaction.state === 'paused'
+                      ? 'var(--warn)'
+                      : 'var(--ok)',
+                  fontWeight: 600,
+                }}
+              >
+                {activeReaction.state === 'error_paused'
+                  ? 'Paused on Error'
+                  : activeReaction.state === 'paused'
+                  ? 'Paused'
+                  : 'Running'}
+              </span>
+              <span style={{ color: 'var(--fg2)', fontVariantNumeric: 'tabular-nums' }}>
+                · {activeReaction.completedEvents}/{activeReaction.totalEvents} · {activeReaction.message}
+              </span>
+            </div>
+            <div style={{ display: 'inline-flex', gap: '6px' }}>
+              {robotSubTab !== 'reaction' && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => setRobotSubTab('reaction')}
+                >
+                  View Reaction
+                </button>
+              )}
+              {activeReaction.state === 'paused' ? (
+                <button
+                  type="button"
+                  className="btn sm primary"
+                  onClick={() => runCommand('native_reaction_resume', {})}
+                >
+                  Resume
+                </button>
+              ) : activeReaction.state === 'running' ? (
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => runCommand('native_reaction_pause', {})}
+                >
+                  Pause
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => runCommand('native_reaction_stop', {})}
+                style={{
+                  background: 'var(--bad)',
+                  color: '#fff',
+                  borderColor: 'var(--bad)',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                }}
+              >
+                <Square size={11} />
+                <span>Stop After Dispense</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Live running Native Dilution notice bar */}
         {activeDilution && (
           <div
@@ -2386,24 +2550,63 @@ export const RobotView: React.FC = () => {
             }}
           />
 
-          <div style={{ marginBottom: '20px' }}>
-            <ScriptRunnerPanel
-              mode="reaction"
+          <div style={{ marginBottom: '16px' }}>
+            <NativeReactionPanel
               state={state}
               run={run}
+              measuredSurfaceZ={state.measuredSurfaceZ}
               hw={hw}
+              tipRacks={tipRacks}
               availableRuns={liveStatus?.availableRuns || []}
               activeRunRelPath={activeRun?.relativePath}
-              diluterInput={diluterInput}
-              onChangeDiluterInput={setDiluterInput}
-              cmdBusy={cmdBusy}
               simMode={simMode}
-              onRunCommand={async (command, params) => {
-                await runCommand(command, params);
-              }}
+              isConnected={isConnected}
+              cmdBusy={cmdBusy}
+              onRunCommand={runCommand}
+              onDryRunInSimulator={handleDryRunNativeReactionInSim}
               onToast={toast}
             />
           </div>
+
+          <details
+            style={{
+              marginBottom: '20px',
+              border: '1px solid var(--line)',
+              borderRadius: '10px',
+              background: 'var(--panel)',
+              padding: '10px 14px',
+            }}
+          >
+            <summary
+              style={{
+                cursor: 'pointer',
+                fontSize: '12.5px',
+                fontWeight: 600,
+                color: 'var(--ink-2)',
+                userSelect: 'none',
+              }}
+            >
+              Legacy main.py / main_auto_liquid_height.py script runner (optional fallback)
+            </summary>
+            <div style={{ marginTop: '12px' }}>
+              <ScriptRunnerPanel
+                mode="reaction"
+                state={state}
+                run={run}
+                hw={hw}
+                availableRuns={liveStatus?.availableRuns || []}
+                activeRunRelPath={activeRun?.relativePath}
+                diluterInput={diluterInput}
+                onChangeDiluterInput={setDiluterInput}
+                cmdBusy={cmdBusy}
+                simMode={simMode}
+                onRunCommand={async (command, params) => {
+                  await runCommand(command, params);
+                }}
+                onToast={toast}
+              />
+            </div>
+          </details>
 
           {/* LIVE EXPERIMENT PROGRESS & TIP RACKS */}
           <div className="grid eq" style={{ marginBottom: '20px' }}>

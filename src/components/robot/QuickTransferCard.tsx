@@ -60,6 +60,10 @@ interface QuickTransferCardProps {
   selectedPlate: number;
   selectedSlot: number;
   onRunCommand: (command: string, params?: Record<string, any>) => Promise<any>;
+  /** Restricts the card to Transfers (single/plate) or Plate Setup when embedded inside Tab 4's segmented switcher */
+  sectionMode?: 'all' | 'transfers' | 'calibrate';
+  /** Callback when a user clicks a "Calibrate plate..." link while sectionMode === 'transfers' */
+  onRequestCalibrateTab?: () => void;
 }
 
 export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
@@ -72,6 +76,8 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
   selectedPlate,
   selectedSlot,
   onRunCommand,
+  sectionMode = 'all',
+  onRequestCalibrateTab,
 }) => {
   const activeDeck = useMemo(
     () => (deckLayout && deckLayout.length > 0 ? deckLayout : defaultDeckLayoutForHood('right')),
@@ -95,8 +101,18 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
   const ptActive = Boolean(ptJob?.active);
   const presets = hw?.platePresets || [];
 
-  const [mode, setMode] = useState<'single' | 'plate' | 'calibrate'>('single');
+  const [mode, setMode] = useState<'single' | 'plate' | 'calibrate'>(
+    sectionMode === 'calibrate' ? 'calibrate' : 'single'
+  );
   const [calibrateSlotHint, setCalibrateSlotHint] = useState<0 | 1 | 2>(1);
+
+  useEffect(() => {
+    if (sectionMode === 'calibrate' && mode !== 'calibrate') {
+      setMode('calibrate');
+    } else if (sectionMode === 'transfers' && mode === 'calibrate') {
+      setMode('single');
+    }
+  }, [sectionMode, mode]);
 
   // Auto-open Plate-to-Plate tab if a plate job is actively running
   useEffect(() => {
@@ -769,7 +785,11 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
 
   const openCalibrateForSlot = (slot: 0 | 1 | 2) => {
     setCalibrateSlotHint(slot);
-    setMode('calibrate');
+    if (sectionMode === 'transfers' && onRequestCalibrateTab) {
+      onRequestCalibrateTab();
+    } else {
+      setMode('calibrate');
+    }
   };
 
   const ptRemainingUnfinished = ptJob
@@ -832,29 +852,33 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
           </div>
         </div>
 
-        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
-          <button
-            type="button"
-            className={`btn sm${mode === 'single' ? ' pri' : ''}`}
-            onClick={() => setMode('single')}
-          >
-            Single Transfer
-          </button>
-          <button
-            type="button"
-            className={`btn sm${mode === 'plate' ? ' pri' : ''}`}
-            onClick={() => setMode('plate')}
-          >
-            Plate-to-Plate{ptActive ? ' (Running)' : ''}
-          </button>
-          <button
-            type="button"
-            className={`btn sm${mode === 'calibrate' ? ' pri' : ''}`}
-            onClick={() => setMode('calibrate')}
-          >
-            Plate Setup{presets.length > 0 ? ` (${presets.length})` : ''}
-          </button>
-        </div>
+        {sectionMode !== 'calibrate' && (
+          <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
+            <button
+              type="button"
+              className={`btn sm${mode === 'single' ? ' pri' : ''}`}
+              onClick={() => setMode('single')}
+            >
+              Single Transfer
+            </button>
+            <button
+              type="button"
+              className={`btn sm${mode === 'plate' ? ' pri' : ''}`}
+              onClick={() => setMode('plate')}
+            >
+              Plate-to-Plate{ptActive ? ' (Running)' : ''}
+            </button>
+            {sectionMode === 'all' && (
+              <button
+                type="button"
+                className={`btn sm${mode === 'calibrate' ? ' pri' : ''}`}
+                onClick={() => setMode('calibrate')}
+              >
+                Plate Setup{presets.length > 0 ? ` (${presets.length})` : ''}
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* ==================== MODE A: SINGLE TRANSFER ==================== */}

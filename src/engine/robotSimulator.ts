@@ -10,6 +10,7 @@ import { surfaceHeightExact } from './deckTiming';
 import { defaultDeckLayoutForHood } from './robotDeckLayout';
 import type { RunResult } from '../types';
 import type {
+  RobotCalibratedDeckCoords,
   RobotCommandResult,
   RobotHardwareState,
   RobotLiveStatus,
@@ -20,7 +21,30 @@ import type {
   RobotTipRackSummary,
 } from './predictor/backendClient';
 
-export type SimSpeed = 1 | 5 | 20 | 0; // 0 = instant
+export type SimSpeed = 0.25 | 0.5 | 1 | 5 | 20 | 0; // 0 = instant
+
+export interface SimMotionHooks {
+  /** Current speed multiplier (0 = instant, 0.25 / 0.5 / 1 / 5 / 20) */
+  getSpeed: () => SimSpeed;
+  /** Return true if the user stopped/aborted replay or exited Simulation Mode */
+  isAborted?: () => boolean;
+  /** Called at ~30 fps during gantry & Z motion so the deck SVG and live telemetry redraw smoothly */
+  onFrame: () => void;
+}
+
+function easeInOutCubic(t: number): number {
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
+function nextAnimFrame(): Promise<number> {
+  return new Promise((resolve) => {
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(resolve);
+    } else {
+      setTimeout(() => resolve(Date.now()), 16);
+    }
+  });
+}
 
 export type SimAccidentSeverity = 'crash' | 'hazard' | 'warning';
 
@@ -111,6 +135,9 @@ export interface SimSnapshot {
   emergencyStopped: boolean;
   lastAccidentXY: [number, number] | null;
   stepCount: number;
+  calibratedSyncActive: boolean;
+  calibratedSyncRobot?: string | null;
+  calibratedSyncSource?: 'live' | 'cached' | null;
 }
 
 export const SIM_ALLOWED_SOLVENTS = new Set([
@@ -140,6 +167,7 @@ const COMMANDS_ALLOWED_WITHOUT_HOMING = new Set([
   'init_hardware',
   'disconnect_hardware',
   'home_xy',
+  'recover_and_home',
   'move_z_traverse',
   'kill_alarm',
   'emergency_stop',
@@ -243,10 +271,18 @@ export function getPresetWellXY(preset: RobotPlatePreset, wellIdx: number): [num
 export function getDeckSlotXY(
   plateId: number,
   slotId: number,
-  preset?: RobotPlatePreset | null
+  preset?: RobotPlatePreset | null,
+  calibrated?: RobotCalibratedDeckCoords | null
 ): [number, number] {
   if (plateId <= 2 && preset && preset.plateSlot === plateId) {
     return getPresetWellXY(preset, slotId);
+  }
+  const calSlots = calibrated?.plates?.[String(plateId)]?.slots;
+  if (Array.isArray(calSlots) && slotId >= 0 && slotId < calSlots.length) {
+    const pair = calSlots[slotId];
+    if (Array.isArray(pair) && pair.length >= 2 && Number.isFinite(pair[0]) && Number.isFinite(pair[1])) {
+      return [Number(pair[0].toFixed(2)), Number(pair[1].toFixed(2))];
+    }
   }
   const box = SIM_DECK_LAYOUT[`plate${plateId}`] || SIM_DECK_LAYOUT.plate0;
   if (plateId <= 2) {
@@ -355,6 +391,7 @@ export class RobotSimulator {
   private log: SimLogEntry[] = [];
   private lastAccidentXY: [number, number] | null = null;
   private stepCount = 0;
+  private calibratedCoords: RobotCalibratedDeckCoords | null = null;
 
   constructor(run: RunResult | null = null, hood: 'left' | 'right' = 'left') {
     this.reset(run, hood);
@@ -444,6 +481,51 @@ export class RobotSimulator {
       }
     }
     this.platePresets = Array.from(byId.values());
+  }
+
+  public syncCalibratedDeckCoords(coords?: RobotCalibratedDeckCoords | null): void {
+    if (!coords || !coords.plates || Object.keys(coords.plates).length === 0) return;
+    this.calibratedCoords = coords;
+  }
+
+  private resolveSlotXY(plateId: number, slotId: number, preset?: RobotPlatePreset | null): [number, number] {
+    return getDeckSlotXY(plateId, slotId, preset, this.calibratedCoords);
+  }
+
+  private resolveTrashXY(): [number, number] {
+    const prof = robotProfileForHood(this.hood);
+    const cal = this.calibratedCoords?.trash;
+    if (Array.isArray(cal) && cal.length >= 2 && Number.isFinite(cal[0]) && Number.isFinite(cal[1])) {
+      return [cal[0], cal[1]];
+    }
+    return [prof.trashXy[0], prof.trashXy[1]];
+  }
+
+  private resolveIdleXY(): [number, number] {
+    const prof = robotProfileForHood(this.hood);
+    const cal = this.calibratedCoords?.idle;
+    if (Array.isArray(cal) && cal.length >= 2 && Number.isFinite(cal[0]) && Number.isFinite(cal[1])) {
+      return [cal[0], cal[1]];
+    }
+    return [prof.idleXy[0], prof.idleXy[1]];
+  }
+
+  private resolveBalanceXY(): [number, number] {
+    const cal = this.calibratedCoords?.balance;
+    if (Array.isArray(cal) && cal.length >= 2 && Number.isFinite(cal[0]) && Number.isFinite(cal[1])) {
+      return [cal[0], cal[1]];
+    }
+    const b = SIM_DECK_LAYOUT.balance;
+    return [b.x + b.w / 2, b.y + b.h / 2];
+  }
+
+  private resolveNanodropXY(): [number, number] {
+    const cal = this.calibratedCoords?.nanodrop;
+    if (Array.isArray(cal) && cal.length >= 2 && Number.isFinite(cal[0]) && Number.isFinite(cal[1])) {
+      return [cal[0], cal[1]];
+    }
+    const n = SIM_DECK_LAYOUT.nanodrop;
+    return [n.x + n.w / 2, n.y + n.h / 2];
   }
 
   private seedContainersFromRun(run: RunResult | null): void {
@@ -731,6 +813,9 @@ export class RobotSimulator {
       emergencyStopped: this.emergencyStopped,
       lastAccidentXY: this.lastAccidentXY ? ([...this.lastAccidentXY] as [number, number]) : null,
       stepCount: this.stepCount,
+      calibratedSyncActive: Boolean(this.calibratedCoords && Object.keys(this.calibratedCoords.plates || {}).length > 0),
+      calibratedSyncRobot: this.calibratedCoords?.robotName ?? null,
+      calibratedSyncSource: this.calibratedCoords?.source ?? null,
     };
   }
 
@@ -801,6 +886,277 @@ export class RobotSimulator {
     }
     this.currentXY = [Number(xy[0].toFixed(2)), Number(xy[1].toFixed(2))];
     this.addTrail(this.currentXY, this.currentZ, 'move');
+    return true;
+  }
+
+  private async animateZTo(targetZ: number, hooks?: SimMotionHooks): Promise<boolean> {
+    const destZ = Math.round(targetZ);
+    const startZ = Math.round(this.currentZ);
+    const delta = destZ - startZ;
+    const speed = hooks ? hooks.getSpeed() : 0;
+    if (!hooks || speed === 0 || Math.abs(delta) < 2) {
+      this.currentZ = destZ;
+      hooks?.onFrame();
+      return !this.emergencyStopped && !(hooks?.isAborted?.());
+    }
+    // Realistic Zeus Z-axis speed (~900 Z-units/s = ~90 mm/s at 1x)
+    const baseMs = Math.max(110, (Math.abs(delta) / 900) * 1000);
+    const durationMs = Math.min(4500, baseMs / speed);
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    let lastEmit = 0;
+
+    while (true) {
+      if (this.emergencyStopped || hooks.isAborted?.()) {
+        hooks.onFrame();
+        return false;
+      }
+      if (hooks.getSpeed() === 0) {
+        this.currentZ = destZ;
+        hooks.onFrame();
+        return true;
+      }
+      const now = await nextAnimFrame();
+      const elapsed = Math.max(0, now - t0);
+      const frac = Math.min(1, elapsed / durationMs);
+      this.currentZ = Math.round(startZ + delta * easeInOutCubic(frac));
+      if (frac >= 1 || now - lastEmit >= 30) {
+        lastEmit = now;
+        hooks.onFrame();
+      }
+      if (frac >= 1) break;
+    }
+    this.currentZ = destZ;
+    hooks.onFrame();
+    return !this.emergencyStopped && !(hooks.isAborted?.());
+  }
+
+  private async animateXYTo(
+    xy: [number, number],
+    command: string,
+    hooks?: SimMotionHooks,
+    allowUnsafeZ = false
+  ): Promise<boolean> {
+    const prof = robotProfileForHood(this.hood);
+    if (!allowUnsafeZ && this.currentZ > prof.traverseZ + 70) {
+      this.recordAccident(
+        'crash',
+        'xy_crash',
+        command,
+        'Sideways XY collision prevented',
+        `Arm attempted to move horizontally while Z=${this.currentZ} (below safe traverse height ${prof.traverseZ}). Lift the arm first to avoid snapping the tip against vials or bottles.`,
+        { xy }
+      );
+      hooks?.onFrame();
+      return false;
+    }
+    if (
+      xy[0] < SIM_DECK_BOUNDS.minX ||
+      xy[0] > SIM_DECK_BOUNDS.maxX ||
+      xy[1] < SIM_DECK_BOUNDS.minY ||
+      xy[1] > SIM_DECK_BOUNDS.maxY
+    ) {
+      this.recordAccident(
+        'crash',
+        'out_of_bounds',
+        command,
+        'Deck boundary collision',
+        `Target (${xy[0].toFixed(1)}, ${xy[1].toFixed(1)} mm) is outside safe gantry travel bounds.`,
+        { xy }
+      );
+      hooks?.onFrame();
+      return false;
+    }
+
+    const startX = this.currentXY[0];
+    const startY = this.currentXY[1];
+    const destX = Number(xy[0].toFixed(2));
+    const destY = Number(xy[1].toFixed(2));
+    const distMm = Math.hypot(destX - startX, destY - startY);
+    const speed = hooks ? hooks.getSpeed() : 0;
+
+    if (!hooks || speed === 0 || distMm < 0.05) {
+      this.currentXY = [destX, destY];
+      this.addTrail(this.currentXY, this.currentZ, 'move');
+      hooks?.onFrame();
+      return !this.emergencyStopped && !(hooks?.isAborted?.());
+    }
+
+    // Realistic GRBL XY gantry travel (~145 mm/s at 1x real-time, smooth S-curve accel/decel)
+    const baseMs = Math.max(120, (distMm / 145) * 1000);
+    const durationMs = Math.min(6000, baseMs / speed);
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    let lastEmit = 0;
+
+    while (true) {
+      if (this.emergencyStopped || hooks.isAborted?.()) {
+        this.addTrail(this.currentXY, this.currentZ, 'move');
+        hooks.onFrame();
+        return false;
+      }
+      if (hooks.getSpeed() === 0) {
+        this.currentXY = [destX, destY];
+        this.addTrail(this.currentXY, this.currentZ, 'move');
+        hooks.onFrame();
+        return true;
+      }
+      const now = await nextAnimFrame();
+      const elapsed = Math.max(0, now - t0);
+      const frac = Math.min(1, elapsed / durationMs);
+      const eased = easeInOutCubic(frac);
+      this.currentXY = [
+        Number((startX + (destX - startX) * eased).toFixed(2)),
+        Number((startY + (destY - startY) * eased).toFixed(2)),
+      ];
+      if (frac >= 1 || now - lastEmit >= 30) {
+        lastEmit = now;
+        hooks.onFrame();
+      }
+      if (frac >= 1) break;
+    }
+
+    this.currentXY = [destX, destY];
+    this.addTrail(this.currentXY, this.currentZ, 'move');
+    hooks.onFrame();
+    return !this.emergencyStopped && !(hooks.isAborted?.());
+  }
+
+  private async animateLiquidStep(
+    baseDurationAt1xMs: number,
+    hooks: SimMotionHooks | undefined,
+    onProgress: (frac: number) => void
+  ): Promise<boolean> {
+    const speed = hooks ? hooks.getSpeed() : 0;
+    if (!hooks || speed === 0) {
+      onProgress(1);
+      hooks?.onFrame();
+      return !this.emergencyStopped && !(hooks?.isAborted?.());
+    }
+    const durationMs = Math.min(3500, Math.max(40, baseDurationAt1xMs / speed));
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    let lastEmit = 0;
+
+    while (true) {
+      if (this.emergencyStopped || hooks.isAborted?.()) {
+        hooks.onFrame();
+        return false;
+      }
+      if (hooks.getSpeed() === 0) {
+        onProgress(1);
+        hooks.onFrame();
+        return true;
+      }
+      const now = await nextAnimFrame();
+      const elapsed = Math.max(0, now - t0);
+      const frac = Math.min(1, elapsed / durationMs);
+      onProgress(frac);
+      if (frac >= 1 || now - lastEmit >= 30) {
+        lastEmit = now;
+        hooks.onFrame();
+      }
+      if (frac >= 1) break;
+    }
+    onProgress(1);
+    hooks.onFrame();
+    return !this.emergencyStopped && !(hooks.isAborted?.());
+  }
+
+  private async pickTipInternalAsync(
+    tipType: '50ul' | '300ul' | '1000ul',
+    command: string,
+    hooks?: SimMotionHooks
+  ): Promise<{ ok: boolean; error?: string }> {
+    const prof = robotProfileForHood(this.hood);
+    if (this.currentTip) {
+      const msg = `A ${this.currentTip} tip is already mounted on Zeus — drop it first before picking a new tip.`;
+      this.recordAccident('crash', 'double_tip', command, 'Double tip-pick collision', msg);
+      hooks?.onFrame();
+      return { ok: false, error: msg };
+    }
+    if (this.tipRacks[tipType] <= 0) {
+      const msg = `The ${tipType.replace('ul', ' µL')} tip rack is empty (0 / ${TIP_RACK_CAPACITY} left). Reload the rack before continuing.`;
+      this.recordAccident('hazard', 'rack_empty', command, 'Tip rack empty', msg);
+      hooks?.onFrame();
+      return { ok: false, error: msg };
+    }
+    const rackBox = SIM_DECK_LAYOUT[`rack_${tipType}`];
+    this.activeLiquidPhase = 'tip_action';
+    this.currentPosition = `Moving to ${tipType.replace('ul', ' µL')} tip rack`;
+    if (!(await this.animateZTo(prof.traverseZ, hooks))) {
+      this.activeLiquidPhase = 'idle';
+      return { ok: false, error: 'Stopped by user.' };
+    }
+    if (rackBox) {
+      const usedIdx = TIP_RACK_CAPACITY - this.tipRacks[tipType];
+      const r = Math.floor(usedIdx / 12);
+      const c = usedIdx % 12;
+      const rx = rackBox.x + 10 + (c / 11) * (rackBox.w - 20);
+      const ry = rackBox.y + rackBox.h - 10 - (r / 7) * (rackBox.h - 20);
+      if (!(await this.animateXYTo([rx, ry], command, hooks))) {
+        this.activeLiquidPhase = 'idle';
+        return { ok: false, error: 'Stopped or blocked while moving to tip rack.' };
+      }
+    }
+    this.currentPosition = `Picking ${tipType.replace('ul', ' µL')} tip`;
+    // Plunge Z into rack to press-fit tip, then lift back to traverse height
+    if (!(await this.animateZTo(1660, hooks))) {
+      this.activeLiquidPhase = 'idle';
+      return { ok: false, error: 'Stopped by user.' };
+    }
+    this.tipRacks[tipType] -= 1;
+    this.currentTip = tipType;
+    this.tipContaminant = null;
+    this.tipLiquidUl = 0;
+    this.activeVesselKey = null;
+    this.currentPosition = `${tipType.replace('ul', ' µL')} tip rack`;
+    hooks?.onFrame();
+    if (!(await this.animateZTo(prof.traverseZ, hooks))) {
+      this.activeLiquidPhase = 'idle';
+      return { ok: false, error: 'Stopped by user.' };
+    }
+    if (this.tipRacks[tipType] <= 10 && this.tipRacks[tipType] > 0) {
+      this.recordAccident(
+        'warning',
+        'rack_empty',
+        command,
+        `${tipType.replace('ul', ' µL')} tip rack running low`,
+        `Only ${this.tipRacks[tipType]} tips left in the ${tipType.replace('ul', ' µL')} rack.`
+      );
+    }
+    this.activeLiquidPhase = 'idle';
+    hooks?.onFrame();
+    return { ok: true };
+  }
+
+  private async discardTipInternalAsync(command: string, hooks?: SimMotionHooks): Promise<boolean> {
+    const prof = robotProfileForHood(this.hood);
+    this.activeLiquidPhase = 'tip_action';
+    this.currentPosition = 'Moving to Trash bin';
+    if (!(await this.animateZTo(prof.traverseZ, hooks))) {
+      this.activeLiquidPhase = 'idle';
+      return false;
+    }
+    const trashXY = this.resolveTrashXY();
+    if (!(await this.animateXYTo(trashXY, command, hooks))) {
+      this.activeLiquidPhase = 'idle';
+      return false;
+    }
+    this.currentPosition = 'Ejecting tip into Trash';
+    if (!(await this.animateZTo(1440, hooks))) {
+      this.activeLiquidPhase = 'idle';
+      return false;
+    }
+    this.currentTip = '';
+    this.tipContaminant = null;
+    this.tipLiquidUl = 0;
+    this.activeVesselKey = null;
+    this.currentPosition = 'Trash bin';
+    hooks?.onFrame();
+    if (!(await this.animateZTo(prof.traverseZ, hooks))) {
+      this.activeLiquidPhase = 'idle';
+      return false;
+    }
+    this.activeLiquidPhase = 'idle';
+    hooks?.onFrame();
     return true;
   }
 
@@ -889,7 +1245,7 @@ export class RobotSimulator {
     const prof = robotProfileForHood(this.hood);
     this.currentZ = prof.traverseZ;
     this.activeLiquidPhase = 'tip_action';
-    this.moveXYTo([prof.trashXy[0], prof.trashXy[1]], command);
+    this.moveXYTo(this.resolveTrashXY(), command);
     this.currentTip = '';
     this.tipContaminant = null;
     this.tipLiquidUl = 0;
@@ -947,8 +1303,8 @@ export class RobotSimulator {
 
     const srcC = this.ensureContainer(params.src_plate, params.src_slot, srcPreset);
     const dstC = this.ensureContainer(params.dst_plate, params.dst_slot, dstPreset);
-    const srcXY = getDeckSlotXY(params.src_plate, params.src_slot, srcPreset);
-    const dstXY = getDeckSlotXY(params.dst_plate, params.dst_slot, dstPreset);
+    const srcXY = this.resolveSlotXY(params.src_plate, params.src_slot, srcPreset);
+    const dstXY = this.resolveSlotXY(params.dst_plate, params.dst_slot, dstPreset);
 
     const pickTip = params.pick_tip !== false;
     if (pickTip) {
@@ -1111,6 +1467,281 @@ export class RobotSimulator {
     this.stepCount += 1;
     const msg = `[SIM] Transferred ${volUl} µL of ${solvent} (${srcC.label} → ${dstC.label}) with ${tipType.replace('ul', ' µL')} tip.`;
     this.pushLog('ok', commandName, msg.replace('[SIM] ', ''));
+    return { ok: true, message: msg };
+  }
+
+  /**
+   * Real-time physically animated single transfer:
+   * Tip pick -> XY travel to source -> Z plunge -> smooth aspirate -> Z lift ->
+   * XY travel to destination -> Z plunge -> smooth dispense -> Z lift -> optional trash drop.
+   */
+  public async executeSingleTransferStepAsync(
+    params: Parameters<RobotSimulator['executeSingleTransferStep']>[0],
+    commandName = 'single_transfer',
+    hooks?: SimMotionHooks
+  ): Promise<{ ok: boolean; message: string; error?: string }> {
+    if (!hooks || hooks.getSpeed() === 0) {
+      const res = this.executeSingleTransferStep(params, commandName);
+      hooks?.onFrame();
+      return res;
+    }
+
+    const prof = robotProfileForHood(this.hood);
+    const solvent = String(params.solvent || '').trim();
+    if (!SIM_ALLOWED_SOLVENTS.has(solvent)) {
+      const msg = `Unsupported solvent '${solvent || '(empty)'}'. Choose a supported liquid class.`;
+      this.recordAccident('warning', 'validation', commandName, 'Unsupported solvent rejected', msg);
+      hooks.onFrame();
+      return { ok: false, message: msg, error: msg };
+    }
+
+    const tv = this.resolveAndCheckTipAndVolume(params.volume_ul, params.tip_type || 'auto', commandName);
+    if (tv.ok === false) {
+      hooks.onFrame();
+      return { ok: false, message: tv.error, error: tv.error };
+    }
+    const { volUl } = tv;
+    let tipType = tv.resolvedTip;
+
+    const srcPreset = this.getPresetById(params.src_preset_id);
+    const dstPreset = this.getPresetById(params.dst_preset_id);
+
+    if (params.src_plate <= 2 && params.src_preset_id && params.src_preset_id !== 'default_54' && !srcPreset) {
+      return { ok: false, message: `Source plate preset '${params.src_preset_id}' not found.`, error: 'Preset not found' };
+    }
+    if (params.dst_plate <= 2 && params.dst_preset_id && params.dst_preset_id !== 'default_54' && !dstPreset) {
+      return { ok: false, message: `Destination plate preset '${params.dst_preset_id}' not found.`, error: 'Preset not found' };
+    }
+
+    const srcC = this.ensureContainer(params.src_plate, params.src_slot, srcPreset);
+    const dstC = this.ensureContainer(params.dst_plate, params.dst_slot, dstPreset);
+    const srcXY = this.resolveSlotXY(params.src_plate, params.src_slot, srcPreset);
+    const dstXY = this.resolveSlotXY(params.dst_plate, params.dst_slot, dstPreset);
+
+    // 1. Tip handling (physically glides to trash / tip rack)
+    const pickTip = params.pick_tip !== false;
+    if (pickTip) {
+      if (this.currentTip && this.currentTip !== tipType) {
+        if (!(await this.discardTipInternalAsync(commandName, hooks))) {
+          return { ok: false, message: 'Stopped during tip eject.', error: 'Stopped' };
+        }
+      }
+      if (!this.currentTip) {
+        const picked = await this.pickTipInternalAsync(tipType, commandName, hooks);
+        if (!picked.ok) return { ok: false, message: picked.error!, error: picked.error };
+      }
+    } else if (!this.currentTip) {
+      const msg = 'No pipette tip attached. Enable "Pick fresh tip" or pick a tip first.';
+      this.recordAccident('hazard', 'tip_mismatch', commandName, 'Transfer attempted without a tip', msg);
+      hooks.onFrame();
+      return { ok: false, message: msg, error: msg };
+    } else {
+      tipType = this.currentTip;
+      const attachedCap = SIM_TIP_CAPACITY[tipType];
+      if (volUl > attachedCap) {
+        const msg = `Attached ${attachedCap} µL tip cannot aspirate ${volUl} µL.`;
+        this.recordAccident('hazard', 'tip_mismatch', commandName, 'Attached tip too small', msg);
+        hooks.onFrame();
+        return { ok: false, message: msg, error: msg };
+      }
+    }
+
+    const srcDense = srcPreset && srcPreset.rows * srcPreset.cols >= 96;
+    const dstDense = dstPreset && dstPreset.rows * dstPreset.cols >= 96;
+    if (tipType === '1000ul' && (srcDense || dstDense)) {
+      this.recordAccident(
+        'warning',
+        'tip_mismatch',
+        commandName,
+        'Wide 1000 µL tip in narrow 96-well plate',
+        `Dipping a 1000 µL tip into a dense plate (${srcDense ? srcPreset!.name : dstPreset!.name}) risks touching the well wall — prefer 50 µL or 300 µL tips.`,
+        { plateId: dstDense ? params.dst_plate : params.src_plate, slotId: dstDense ? params.dst_slot : params.src_slot, xy: dstDense ? dstXY : srcXY }
+      );
+    }
+
+    const srcTag = `${srcC.key}:${srcC.label}`;
+    if (this.tipContaminant && this.tipContaminant !== srcTag) {
+      this.recordAccident(
+        'warning',
+        'cross_contamination',
+        commandName,
+        'Cross-contamination risk',
+        `Reusing the same ${tipType} tip (previously in ${this.tipContaminant.split(':').slice(2).join(':') || this.tipContaminant}) inside ${srcC.label} without changing tips.`,
+        { plateId: params.src_plate, slotId: params.src_slot, xy: srcXY }
+      );
+    }
+
+    // 2. Lift Z to traverse -> Glide XY to source container
+    this.activeLiquidPhase = 'moving';
+    this.currentPosition = `Moving to ${srcC.label}`;
+    if (!(await this.animateZTo(prof.traverseZ, hooks))) {
+      this.activeLiquidPhase = 'idle';
+      return { ok: false, message: 'Stopped during Z lift.', error: 'Stopped' };
+    }
+    if (!(await this.animateXYTo(srcXY, commandName, hooks))) {
+      this.activeLiquidPhase = 'idle';
+      return { ok: false, message: 'Source move stopped or blocked.', error: 'Stopped' };
+    }
+    this.activeVesselKey = srcC.key;
+    this.currentPosition = `${srcC.label} (lowering Z)`;
+    hooks.onFrame();
+
+    const srcZ = Math.round(params.src_z);
+    if (srcZ > srcC.bottomZ) {
+      await this.animateZTo(srcC.bottomZ, hooks);
+      this.recordAccident(
+        'crash',
+        'z_crash',
+        commandName,
+        'Source tip bottom-crash',
+        `Aspiration Z=${srcZ} goes past the bottom of ${srcC.label} (floor Z=${srcC.bottomZ}).`,
+        { plateId: params.src_plate, slotId: params.src_slot, xy: srcXY }
+      );
+      this.activeLiquidPhase = 'idle';
+      hooks.onFrame();
+      return { ok: false, message: `Tip bottom-crash prevented at ${srcC.label} (Z=${srcZ} > floor ${srcC.bottomZ}).`, error: 'Z bottom crash' };
+    }
+
+    const actualSrcSurfaceZ = Math.round(surfaceHeightExact(srcC.kind, srcC.volumeUl));
+    if (srcC.volumeUl < volUl) {
+      this.recordAccident(
+        'hazard',
+        'dry_aspiration',
+        commandName,
+        'Dry aspiration — source empty',
+        `${srcC.label} only has ${Math.round(srcC.volumeUl)} µL left, which is less than the requested ${volUl} µL.`,
+        { plateId: params.src_plate, slotId: params.src_slot, xy: srcXY }
+      );
+    } else if (srcC.volumeUl - volUl < srcC.deadVolumeUl) {
+      this.recordAccident(
+        'hazard',
+        'dry_aspiration',
+        commandName,
+        'Below dead volume — air bubble risk',
+        `Drawing ${volUl} µL from ${srcC.label} leaves ${Math.round(srcC.volumeUl - volUl)} µL, below its ${srcC.deadVolumeUl} µL dead volume.`,
+        { plateId: params.src_plate, slotId: params.src_slot, xy: srcXY }
+      );
+    } else if (srcZ < actualSrcSurfaceZ - 35) {
+      this.recordAccident(
+        'hazard',
+        'dry_aspiration',
+        commandName,
+        'Dry aspiration — target Z above liquid meniscus',
+        `Target src_z=${srcZ} stops above the actual liquid surface (Z=${actualSrcSurfaceZ} for ${Math.round(srcC.volumeUl)} µL in ${srcC.label}). Tip would draw air.`,
+        { plateId: params.src_plate, slotId: params.src_slot, xy: srcXY }
+      );
+    }
+
+    // 3. Plunge Z into source liquid -> smoothly aspirate -> lift Z back to traverse
+    const plungeSrcZ = Math.min(srcC.bottomZ, srcZ + 20);
+    if (!(await this.animateZTo(plungeSrcZ, hooks))) {
+      this.activeLiquidPhase = 'idle';
+      return { ok: false, message: 'Stopped during source plunge.', error: 'Stopped' };
+    }
+    this.activeLiquidPhase = 'aspirating';
+    this.currentPosition = `${srcC.label} (aspirating ${volUl} µL)`;
+    const startSrcVol = srcC.volumeUl;
+    const drawnUl = Math.min(volUl, startSrcVol);
+    this.tipContaminant = srcTag;
+    const aspOk = await this.animateLiquidStep(580, hooks, (frac) => {
+      srcC.volumeUl = Math.max(0, Number((startSrcVol - drawnUl * frac).toFixed(2)));
+      this.tipLiquidUl = Number((drawnUl * frac).toFixed(2));
+    });
+    if (!aspOk) {
+      this.activeLiquidPhase = 'idle';
+      return { ok: false, message: 'Stopped during aspiration.', error: 'Stopped' };
+    }
+    this.addTrail(srcXY, this.currentZ, 'aspirate');
+
+    this.activeLiquidPhase = 'moving';
+    this.currentPosition = `Lifting from ${srcC.label}`;
+    if (!(await this.animateZTo(prof.traverseZ, hooks))) {
+      this.activeLiquidPhase = 'idle';
+      return { ok: false, message: 'Stopped during Z lift.', error: 'Stopped' };
+    }
+
+    // 4. Glide XY across deck to destination well
+    this.currentPosition = `Moving to ${dstC.label}`;
+    if (!(await this.animateXYTo(dstXY, commandName, hooks))) {
+      this.activeLiquidPhase = 'idle';
+      return { ok: false, message: 'Destination move stopped or blocked.', error: 'Stopped' };
+    }
+    this.activeVesselKey = dstC.key;
+    this.currentPosition = `${dstC.label} (lowering Z)`;
+    hooks.onFrame();
+
+    const dstZ = Math.round(params.dst_z);
+    if (dstZ > dstC.bottomZ) {
+      await this.animateZTo(dstC.bottomZ, hooks);
+      this.recordAccident(
+        'crash',
+        'z_crash',
+        commandName,
+        'Destination tip bottom-crash',
+        `Dispense Z=${dstZ} goes past the bottom of ${dstC.label} (floor Z=${dstC.bottomZ}).`,
+        { plateId: params.dst_plate, slotId: params.dst_slot, xy: dstXY }
+      );
+      this.activeLiquidPhase = 'idle';
+      hooks.onFrame();
+      return { ok: false, message: `Tip bottom-crash prevented at ${dstC.label} (Z=${dstZ} > floor ${dstC.bottomZ}).`, error: 'Z bottom crash' };
+    }
+
+    const startDstVol = dstC.volumeUl;
+    const projectedDstUl = startDstVol + drawnUl;
+    if (projectedDstUl > dstC.capacityUl) {
+      this.recordAccident(
+        'hazard',
+        'overflow',
+        commandName,
+        'Container overflow',
+        `Dispensing ${volUl} µL into ${dstC.label} reaches ${Math.round(projectedDstUl)} µL, exceeding its ${dstC.capacityUl} µL safe fill limit.`,
+        { plateId: params.dst_plate, slotId: params.dst_slot, xy: dstXY }
+      );
+    }
+
+    // 5. Plunge Z into destination -> smoothly dispense -> lift Z back to traverse
+    const plungeDstZ = Math.min(dstC.bottomZ, dstZ);
+    if (!(await this.animateZTo(plungeDstZ, hooks))) {
+      this.activeLiquidPhase = 'idle';
+      return { ok: false, message: 'Stopped during destination plunge.', error: 'Stopped' };
+    }
+    this.activeLiquidPhase = 'dispensing';
+    this.currentPosition = `${dstC.label} (dispensing ${volUl} µL)`;
+    const dispOk = await this.animateLiquidStep(580, hooks, (frac) => {
+      dstC.volumeUl = Number((startDstVol + drawnUl * frac).toFixed(2));
+      this.tipLiquidUl = Number((drawnUl * (1 - frac)).toFixed(2));
+    });
+    if (!dispOk) {
+      this.activeLiquidPhase = 'idle';
+      return { ok: false, message: 'Stopped during dispense.', error: 'Stopped' };
+    }
+    if (srcC.label && !dstC.contaminants.includes(srcC.label)) {
+      dstC.contaminants.push(srcC.label);
+    }
+    this.tipLiquidUl = 0;
+    this.addTrail(dstXY, this.currentZ, 'dispense');
+
+    this.activeLiquidPhase = 'moving';
+    this.currentPosition = `Lifting from ${dstC.label}`;
+    if (!(await this.animateZTo(prof.traverseZ, hooks))) {
+      this.activeLiquidPhase = 'idle';
+      return { ok: false, message: 'Stopped during Z lift.', error: 'Stopped' };
+    }
+    this.activeLiquidPhase = 'idle';
+
+    // 6. Optional tip eject at trash bin
+    if (params.drop_tip !== false) {
+      if (!(await this.discardTipInternalAsync(commandName, hooks))) {
+        return { ok: false, message: 'Stopped during tip eject.', error: 'Stopped' };
+      }
+    } else {
+      this.currentPosition = dstC.label;
+    }
+
+    this.stepCount += 1;
+    const msg = `[SIM] Transferred ${volUl} µL of ${solvent} (${srcC.label} → ${dstC.label}) with ${tipType.replace('ul', ' µL')} tip.`;
+    this.pushLog('ok', commandName, msg.replace('[SIM] ', ''));
+    hooks.onFrame();
     return { ok: true, message: msg };
   }
 
@@ -1310,8 +1941,11 @@ export class RobotSimulator {
       }
     }
 
-    if (command === 'home_xy') {
+    if (command === 'home_xy' || command === 'recover_and_home') {
       this.connected = true;
+      if (command === 'recover_and_home') {
+        this.emergencyStopped = false;
+      }
       this.currentZ = prof.traverseZ;
       if (this.currentTip) {
         const msg = `Refused to home while a ${this.currentTip} tip is still attached! Click Drop Tip first.`;
@@ -1323,8 +1957,21 @@ export class RobotSimulator {
       this.activeVesselKey = null;
       this.currentPosition = 'Home (0, 0)';
       this.addTrail([0, 0], this.currentZ, 'move');
-      this.pushLog('ok', command, 'Homed virtual gantry to (0, 0).');
-      return this.cmdRes(true, true, command, '[SIM] Homed X/Y to (0, 0).');
+      this.pushLog(
+        'ok',
+        command,
+        command === 'recover_and_home'
+          ? 'Cleared alarms, verified no tip is attached, and re-homed virtual gantry to (0, 0).'
+          : 'Homed virtual gantry to (0, 0).'
+      );
+      return this.cmdRes(
+        true,
+        true,
+        command,
+        command === 'recover_and_home'
+          ? '[SIM] Cleared alarms and re-homed X/Y to (0, 0).'
+          : '[SIM] Homed X/Y to (0, 0).'
+      );
     }
 
     if (command === 'move_z_traverse') {
@@ -1334,13 +1981,14 @@ export class RobotSimulator {
     }
 
     if (command === 'move_idle') {
+      const idleXY = this.resolveIdleXY();
       this.currentZ = prof.traverseZ;
-      if (!this.moveXYTo([prof.idleXy[0], prof.idleXy[1]], command)) {
+      if (!this.moveXYTo(idleXY, command)) {
         return this.cmdRes(false, false, command, '[SIM] Could not park arm.');
       }
       this.activeVesselKey = null;
       this.currentPosition = 'Parked (Idle)';
-      this.pushLog('ok', command, `Parked virtual arm at (${prof.idleXy[0]}, ${prof.idleXy[1]}).`);
+      this.pushLog('ok', command, `Parked virtual arm at (${idleXY[0]}, ${idleXY[1]}).`);
       return this.cmdRes(true, true, command, '[SIM] Arm parked at idle position.');
     }
 
@@ -1380,13 +2028,13 @@ export class RobotSimulator {
       return this.cmdRes(true, true, command, `[SIM] ${msg}`, { data: { tipPresent: Boolean(this.currentTip) } });
     }
 
-    if (command === 'move_to_container') {
+    if (command === 'move_to_container' || command === 'move_to_plate') {
       const plateId = Math.max(0, Math.min(7, Number(params.plate_id) || 0));
       const maxC = plateId <= 2 ? 53 : plateId <= 5 ? 7 : 1;
       const slotId = Math.max(0, Math.min(maxC, Number(params.container_id) || 0));
       this.currentZ = prof.traverseZ;
       const preset = plateId <= 2 ? this.getActivePresetForPlate(plateId) : null;
-      const xy = getDeckSlotXY(plateId, slotId, preset);
+      const xy = this.resolveSlotXY(plateId, slotId, preset);
       if (!this.moveXYTo(xy, command)) {
         return this.cmdRes(false, false, command, '[SIM] Move blocked.');
       }
@@ -1426,7 +2074,7 @@ export class RobotSimulator {
         wellLbl = formatSimWellName(wi, cols);
       } else {
         preset = this.getPresetById(params.preset_id);
-        xy = getDeckSlotXY(plateId, wi, preset);
+        xy = this.resolveSlotXY(plateId, wi, preset);
         wellLbl = formatSimWellName(wi, preset?.cols || 9);
       }
       if (!this.moveXYTo(xy, command)) {
@@ -1441,7 +2089,7 @@ export class RobotSimulator {
 
     if (command === 'move_to_trash') {
       this.currentZ = prof.traverseZ;
-      this.moveXYTo([prof.trashXy[0], prof.trashXy[1]], command);
+      this.moveXYTo(this.resolveTrashXY(), command);
       this.activeVesselKey = null;
       this.currentPosition = 'Trash bin';
       this.pushLog('ok', command, 'Moved arm over trash bin.');
@@ -1449,9 +2097,8 @@ export class RobotSimulator {
     }
 
     if (command === 'move_to_balance') {
-      const b = SIM_DECK_LAYOUT.balance;
       this.currentZ = prof.traverseZ;
-      this.moveXYTo([b.x + b.w / 2, b.y + b.h / 2], command);
+      this.moveXYTo(this.resolveBalanceXY(), command);
       this.activeVesselKey = null;
       this.currentPosition = 'Balance';
       this.pushLog('ok', command, 'Moved arm over analytical balance.');
@@ -1459,9 +2106,8 @@ export class RobotSimulator {
     }
 
     if (command === 'move_to_nanodrop') {
-      const n = SIM_DECK_LAYOUT.nanodrop;
       this.currentZ = prof.traverseZ;
-      this.moveXYTo([n.x + n.w / 2, n.y + n.h / 2], command);
+      this.moveXYTo(this.resolveNanodropXY(), command);
       this.activeVesselKey = null;
       this.currentPosition = 'NanoDrop pedestal';
       this.pushLog('ok', command, 'Moved arm over NanoDrop pedestal.');
@@ -1558,6 +2204,334 @@ export class RobotSimulator {
     }
 
     return this.cmdRes(false, false, command, `[SIM] Unsupported command '${command}'.`);
+  }
+
+  /**
+   * Real-time animated version of executeCommand: glides the virtual gantry smoothly
+   * across XY and plunges/lifts Zeus Z at physical speeds scaled by hooks.getSpeed().
+   */
+  public async executeCommandAsync(
+    command: string,
+    rawParams: Record<string, any> = {},
+    hooks?: SimMotionHooks
+  ): Promise<RobotCommandResult> {
+    if (!hooks || hooks.getSpeed() === 0) {
+      const res = this.executeCommand(command, rawParams);
+      hooks?.onFrame();
+      return res;
+    }
+
+    const prof = robotProfileForHood(this.hood);
+    const params = rawParams || {};
+
+    // Non-motion / immediate control commands run synchronously
+    const instantCommands = new Set([
+      'emergency_stop',
+      'plate_transfer_stop',
+      'native_dilute_pause',
+      'native_dilute_resume',
+      'native_dilute_stop',
+      'kill_alarm',
+      'disconnect_hardware',
+      'reload_tip_rack',
+      'mark_tips_used',
+      'save_plate_preset',
+      'delete_plate_preset',
+      'check_tip_status',
+      'read_xy_position',
+      'read_instrument_status',
+      'check_liquid_level',
+      'balance_tare',
+      'balance_read',
+      'balance_door_open',
+      'balance_door_close',
+    ]);
+    if (instantCommands.has(command) || command.startsWith('nanodrop_')) {
+      const res = this.executeCommand(command, params);
+      hooks.onFrame();
+      return res;
+    }
+
+    this.lastCommand = command;
+    this.lastCommandAt = new Date().toISOString();
+    this.lastError = null;
+
+    if (this.emergencyStopped && command !== 'init_hardware' && command !== 'recover_and_home') {
+      const msg = 'Virtual robot is halted by Software Stop. Click Recover & Re-Home or Clear Alarm before moving again.';
+      return this.cmdRes(false, false, command, `[SIM] ${msg}`, { error: msg });
+    }
+
+    if (command === 'init_hardware' || command === 'home_xy' || command === 'recover_and_home') {
+      this.connected = true;
+      if (command === 'init_hardware' || command === 'recover_and_home') this.emergencyStopped = false;
+      if (this.currentTip) {
+        if (command === 'init_hardware' || command === 'recover_and_home') this.homed = false;
+        const msg = `Refused to home while a ${this.currentTip} tip is attached! Click Drop Tip first.`;
+        this.recordAccident('crash', 'home_with_tip', command, 'Homing blocked with tip attached', msg);
+        hooks.onFrame();
+        return this.cmdRes(false, false, command, `[SIM] ${msg}`, { error: msg });
+      }
+      this.busy = true;
+      this.activeLiquidPhase = 'moving';
+      this.currentPosition = command === 'recover_and_home' ? 'Recovering & Homing X/Y…' : 'Homing X/Y to (0, 0)…';
+      hooks.onFrame();
+      try {
+        if (!(await this.animateZTo(prof.traverseZ, hooks))) {
+          return this.cmdRes(false, false, command, '[SIM] Homing stopped.');
+        }
+        if (!(await this.animateXYTo([0, 0], command, hooks, true))) {
+          return this.cmdRes(false, false, command, '[SIM] Homing stopped.');
+        }
+        this.homed = true;
+        this.activeVesselKey = null;
+        this.currentPosition = 'Home (0, 0)';
+        this.pushLog(
+          'ok',
+          command,
+          command === 'recover_and_home'
+            ? 'Cleared alarms, verified no tip is attached, and re-homed virtual gantry to (0, 0).'
+            : 'Homed virtual gantry to (0, 0) at traverse height.'
+        );
+        return this.cmdRes(
+          true,
+          true,
+          command,
+          command === 'init_hardware'
+            ? '[SIM] Virtual robot connected and homed at (0, 0).'
+            : command === 'recover_and_home'
+            ? '[SIM] Cleared alarms and re-homed X/Y to (0, 0).'
+            : '[SIM] Homed X/Y to (0, 0).'
+        );
+      } finally {
+        this.busy = false;
+        this.activeLiquidPhase = 'idle';
+        hooks.onFrame();
+      }
+    }
+
+    if (!COMMANDS_ALLOWED_WITHOUT_HOMING.has(command) && (!this.connected || !this.homed)) {
+      const msg = !this.connected
+        ? 'Virtual robot is disconnected. Confirm no tip is attached, then click Connect & Home first.'
+        : 'Virtual robot is connected but not homed yet. Confirm no tip is attached, then click Home X/Y or Connect & Home first.';
+      this.recordAccident('warning', 'unhomed_move', command, 'Move blocked before Connect & Home', msg);
+      hooks.onFrame();
+      return this.cmdRes(false, false, command, `[SIM] ${msg}`, { error: msg });
+    }
+
+    this.busy = true;
+    hooks.onFrame();
+    try {
+      if (command === 'move_z_traverse') {
+        this.activeLiquidPhase = 'moving';
+        this.currentPosition = `Raising Z to ${prof.traverseZ}…`;
+        if (!(await this.animateZTo(prof.traverseZ, hooks))) {
+          return this.cmdRes(false, false, command, '[SIM] Z lift stopped.');
+        }
+        this.pushLog('ok', command, `Raised Z to safe traverse height (${prof.traverseZ}).`);
+        return this.cmdRes(true, true, command, `[SIM] Arm raised to safe height (Z=${prof.traverseZ}).`);
+      }
+
+      if (command === 'move_z' || command === 'move_z_rel') {
+        const targetZ =
+          command === 'move_z'
+            ? Math.round(Number(params.z) || 880)
+            : Math.round(this.currentZ + (Number(params.dz) || 0));
+        if (targetZ < 500 || targetZ > 2200) {
+          const msg = `Z=${targetZ} is outside safe 500–2200 range.`;
+          this.recordAccident('crash', 'z_crash', command, 'Z-limit exceeded', msg);
+          return this.cmdRes(false, false, command, `[SIM] ${msg}`, { error: msg });
+        }
+        const vessel = this.activeVesselKey ? this.containers.get(this.activeVesselKey) : null;
+        if (vessel && targetZ > vessel.bottomZ) {
+          await this.animateZTo(vessel.bottomZ, hooks);
+          const msg = `Tip bottom-crash! Z=${targetZ} exceeds ${vessel.label} floor (Z=${vessel.bottomZ}). Stopped at floor.`;
+          this.recordAccident('crash', 'z_crash', command, 'Tip crashed into container bottom', msg, {
+            plateId: vessel.plateId,
+            slotId: vessel.slotId,
+          });
+          return this.cmdRes(false, false, command, `[SIM] ${msg}`, { error: msg });
+        }
+        this.activeLiquidPhase = 'moving';
+        if (!(await this.animateZTo(targetZ, hooks))) {
+          return this.cmdRes(false, false, command, '[SIM] Z move stopped.');
+        }
+        this.pushLog('ok', command, `Moved Z to ${this.currentZ}${vessel ? ` inside ${vessel.label}` : ''}.`);
+        return this.cmdRes(true, true, command, `[SIM] Moved Z to ${this.currentZ}.`);
+      }
+
+      if (command === 'move_idle') {
+        const idleXY = this.resolveIdleXY();
+        this.activeLiquidPhase = 'moving';
+        this.currentPosition = 'Parking arm at idle…';
+        if (!(await this.animateZTo(prof.traverseZ, hooks))) return this.cmdRes(false, false, command, '[SIM] Move stopped.');
+        if (!(await this.animateXYTo(idleXY, command, hooks))) {
+          return this.cmdRes(false, false, command, '[SIM] Could not park arm.');
+        }
+        this.activeVesselKey = null;
+        this.currentPosition = 'Parked (Idle)';
+        this.pushLog('ok', command, `Parked virtual arm at (${idleXY[0]}, ${idleXY[1]}).`);
+        return this.cmdRes(true, true, command, '[SIM] Arm parked at idle position.');
+      }
+
+      if (command === 'pick_tip') {
+        const tt = String(params.tip_type || '300ul') as '50ul' | '300ul' | '1000ul';
+        const r = await this.pickTipInternalAsync(tt, command, hooks);
+        if (!r.ok) return this.cmdRes(false, false, command, `[SIM] ${r.error}`, { error: r.error });
+        this.pushLog('ok', command, `Picked up a fresh ${tt.replace('ul', ' µL')} tip (${this.tipRacks[tt]} remaining).`);
+        return this.cmdRes(true, true, command, `[SIM] Picked ${tt.replace('ul', ' µL')} tip.`);
+      }
+
+      if (command === 'discard_tip') {
+        const hadTip = Boolean(this.currentTip);
+        if (!(await this.discardTipInternalAsync(command, hooks))) {
+          return this.cmdRes(false, false, command, '[SIM] Tip drop stopped.');
+        }
+        this.pushLog('ok', command, hadTip ? 'Dropped pipette tip into waste bin.' : 'Moved over trash bin (no tip was mounted).');
+        return this.cmdRes(true, true, command, '[SIM] Tip dropped into waste bin.');
+      }
+
+      if (command === 'change_tip') {
+        const tt = String(params.tip_type || '300ul') as '50ul' | '300ul' | '1000ul';
+        if (this.currentTip) {
+          if (!(await this.discardTipInternalAsync(command, hooks))) {
+            return this.cmdRes(false, false, command, '[SIM] Tip change stopped.');
+          }
+        }
+        const r = await this.pickTipInternalAsync(tt, command, hooks);
+        if (!r.ok) return this.cmdRes(false, false, command, `[SIM] ${r.error}`, { error: r.error });
+        this.pushLog('ok', command, `Changed to a fresh ${tt.replace('ul', ' µL')} tip.`);
+        return this.cmdRes(true, true, command, `[SIM] Changed to ${tt.replace('ul', ' µL')} tip.`);
+      }
+
+      if (command === 'move_to_container' || command === 'move_to_plate') {
+        const plateId = Math.max(0, Math.min(7, Number(params.plate_id) || 0));
+        const maxC = plateId <= 2 ? 53 : plateId <= 5 ? 7 : 1;
+        const slotId = Math.max(0, Math.min(maxC, Number(params.container_id) || 0));
+        const preset = plateId <= 2 ? this.getActivePresetForPlate(plateId) : null;
+        const xy = this.resolveSlotXY(plateId, slotId, preset);
+        const c = this.ensureContainer(plateId, slotId, preset);
+        this.activeLiquidPhase = 'moving';
+        this.currentPosition = `Moving to ${c.label}…`;
+        if (!(await this.animateZTo(prof.traverseZ, hooks))) return this.cmdRes(false, false, command, '[SIM] Move stopped.');
+        if (!(await this.animateXYTo(xy, command, hooks))) return this.cmdRes(false, false, command, '[SIM] Move blocked.');
+        this.activeVesselKey = c.key;
+        this.currentPosition = `${c.label}`;
+        this.pushLog('ok', command, `Moved arm over ${c.label} at (${xy[0]}, ${xy[1]} mm), Z=${this.currentZ}.`);
+        return this.cmdRes(true, true, command, `[SIM] Moved over ${c.label}.`);
+      }
+
+      if (command === 'move_to_plate_well') {
+        const rawPl = Number(params.plate_id) || 0;
+        const plateId = (rawPl === 1 ? 1 : rawPl === 2 ? 2 : 0) as 0 | 1 | 2;
+        const wi = Math.max(0, Math.min(383, Number(params.well_index) || 0));
+        let xy: [number, number];
+        let wellLbl: string;
+        let preset: RobotPlatePreset | null = null;
+        if (params.corner_a1 && params.corner_top_right && params.corner_bottom_left) {
+          const rows = Number(params.rows) || 8;
+          const cols = Number(params.cols) || 12;
+          preset = {
+            id: 'preview',
+            name: 'Preview',
+            plateSlot: plateId,
+            rows,
+            cols,
+            cornerA1: params.corner_a1,
+            cornerTopRight: params.corner_top_right,
+            cornerBottomLeft: params.corner_bottom_left,
+            defaultZ: Number(params.default_z) || 1900,
+            colPitchMm: 9,
+            rowPitchMm: 9,
+            angleDeg: 0,
+          };
+          xy = getPresetWellXY(preset, wi);
+          wellLbl = formatSimWellName(wi, cols);
+        } else {
+          preset = this.getPresetById(params.preset_id);
+          xy = this.resolveSlotXY(plateId, wi, preset);
+          wellLbl = formatSimWellName(wi, preset?.cols || 9);
+        }
+        this.activeLiquidPhase = 'moving';
+        this.currentPosition = `Moving to plate${plateId} ${wellLbl}…`;
+        if (!(await this.animateZTo(prof.traverseZ, hooks))) return this.cmdRes(false, false, command, '[SIM] Move stopped.');
+        if (!(await this.animateXYTo(xy, command, hooks))) return this.cmdRes(false, false, command, '[SIM] Move blocked.');
+        const c = this.ensureContainer(plateId, wi, preset);
+        this.activeVesselKey = c.key;
+        this.currentPosition = `plate${plateId} ${wellLbl}`;
+        this.pushLog('ok', command, `Moved to plate${plateId} well ${wellLbl} (${xy[0]}, ${xy[1]} mm).`);
+        return this.cmdRes(true, true, command, `[SIM] Moved safely over plate${plateId} well ${wellLbl} (X=${xy[0]}, Y=${xy[1]} mm).`);
+      }
+
+      if (command === 'move_to_trash') {
+        this.activeLiquidPhase = 'moving';
+        this.currentPosition = 'Moving to Trash bin…';
+        if (!(await this.animateZTo(prof.traverseZ, hooks))) return this.cmdRes(false, false, command, '[SIM] Move stopped.');
+        if (!(await this.animateXYTo(this.resolveTrashXY(), command, hooks))) {
+          return this.cmdRes(false, false, command, '[SIM] Move blocked.');
+        }
+        this.activeVesselKey = null;
+        this.currentPosition = 'Trash bin';
+        this.pushLog('ok', command, 'Moved arm over trash bin.');
+        return this.cmdRes(true, true, command, '[SIM] Moved over trash bin.');
+      }
+
+      if (command === 'move_to_balance') {
+        this.activeLiquidPhase = 'moving';
+        this.currentPosition = 'Moving to Balance…';
+        if (!(await this.animateZTo(prof.traverseZ, hooks))) return this.cmdRes(false, false, command, '[SIM] Move stopped.');
+        if (!(await this.animateXYTo(this.resolveBalanceXY(), command, hooks))) {
+          return this.cmdRes(false, false, command, '[SIM] Move blocked.');
+        }
+        this.activeVesselKey = null;
+        this.currentPosition = 'Balance';
+        this.pushLog('ok', command, 'Moved arm over analytical balance.');
+        return this.cmdRes(true, true, command, '[SIM] Moved over balance.');
+      }
+
+      if (command === 'move_to_nanodrop') {
+        this.activeLiquidPhase = 'moving';
+        this.currentPosition = 'Moving to NanoDrop…';
+        if (!(await this.animateZTo(prof.traverseZ, hooks))) return this.cmdRes(false, false, command, '[SIM] Move stopped.');
+        if (!(await this.animateXYTo(this.resolveNanodropXY(), command, hooks))) {
+          return this.cmdRes(false, false, command, '[SIM] Move blocked.');
+        }
+        this.activeVesselKey = null;
+        this.currentPosition = 'NanoDrop pedestal';
+        this.pushLog('ok', command, 'Moved arm over NanoDrop pedestal.');
+        return this.cmdRes(true, true, command, '[SIM] Moved over NanoDrop pedestal.');
+      }
+
+      if (command === 'move_xy_rel') {
+        const dx = Math.max(-100, Math.min(100, Number(params.dx) || 0));
+        const dy = Math.max(-100, Math.min(100, Number(params.dy) || 0));
+        const allowLowZ = Boolean(params.allow_low_z) && Math.abs(dx) <= 10 && Math.abs(dy) <= 10;
+        const nextXY: [number, number] = [this.currentXY[0] + dx, this.currentXY[1] + dy];
+        this.activeLiquidPhase = 'moving';
+        if (!(await this.animateXYTo(nextXY, command, hooks, allowLowZ))) {
+          return this.cmdRes(
+            false,
+            false,
+            command,
+            '[SIM] XY jog blocked — raise Z to safe height (880) or use ≤ 10 mm Plate Calibration jog buttons.',
+            { error: 'XY jog blocked' }
+          );
+        }
+        this.currentPosition = `Jog (${this.currentXY[0].toFixed(1)}, ${this.currentXY[1].toFixed(1)} mm)`;
+        this.pushLog('ok', command, `Jogged XY by (${dx >= 0 ? '+' : ''}${dx}, ${dy >= 0 ? '+' : ''}${dy}) mm → (${this.currentXY[0]}, ${this.currentXY[1]}).`);
+        return this.cmdRes(true, true, command, `[SIM] Jogged to (${this.currentXY[0]}, ${this.currentXY[1]} mm).`);
+      }
+
+      if (command === 'single_transfer') {
+        const res = await this.executeSingleTransferStepAsync(params as any, 'single_transfer', hooks);
+        return this.cmdRes(res.ok, res.ok, command, res.message, { error: res.error });
+      }
+
+      return this.executeCommand(command, params);
+    } finally {
+      this.busy = false;
+      this.activeLiquidPhase = 'idle';
+      hooks.onFrame();
+    }
   }
 
   public initPlateTransferJob(params: Record<string, any>): {
@@ -1707,6 +2681,68 @@ export class RobotSimulator {
       this.plateTransfer.failedPair = [sw, dw];
       this.plateTransfer.error = res.error || res.message;
       this.finishPlateTransfer('error', `[SIM] Halted at well #${sw}: ${res.error || res.message}`);
+      return { continueJob: false };
+    }
+  }
+
+  public async advancePlateTransferPairAsync(
+    pair: [number, number],
+    idx: number,
+    total: number,
+    config: any,
+    hooks?: SimMotionHooks
+  ): Promise<{ continueJob: boolean }> {
+    if (!this.plateTransfer) return { continueJob: false };
+    if (this.isPlateTransferStopRequested() || this.emergencyStopped) {
+      this.finishPlateTransfer('stopped', `Stopped cleanly after ${this.plateTransfer.completedWells}/${total} wells.`);
+      hooks?.onFrame();
+      return { continueJob: false };
+    }
+    const [sw, dw] = pair;
+    this.plateTransfer.currentWell = sw;
+    this.plateTransfer.currentPair = [sw, dw];
+    this.plateTransfer.message = `[SIM] Transferring well ${idx + 1}/${total} (P${config.srcPlate}:#${sw} → P${config.dstPlate}:#${dw})…`;
+    hooks?.onFrame();
+
+    const res = await this.executeSingleTransferStepAsync(
+      {
+        src_plate: config.srcPlate,
+        src_slot: sw,
+        src_preset_id: config.srcPresetId,
+        dst_plate: config.dstPlate,
+        dst_slot: dw,
+        dst_preset_id: config.dstPresetId,
+        volume_ul: config.volumeUl,
+        solvent: config.solvent,
+        tip_type: config.tipType,
+        src_z: config.srcZ,
+        dst_z: config.dstZ,
+        pick_tip: config.changeTipEachVial || idx === 0,
+        prewet: config.prewet,
+        mix_after: config.mixAfter,
+        drop_tip: config.changeTipEachVial || (idx === total - 1 && config.dropTipAtEnd),
+      },
+      'plate_transfer_start',
+      hooks
+    );
+
+    if (this.emergencyStopped || hooks?.isAborted?.()) {
+      this.finishPlateTransfer('stopped', `Stopped cleanly after ${this.plateTransfer.completedWells}/${total} wells.`);
+      hooks?.onFrame();
+      return { continueJob: false };
+    }
+    if (res.ok) {
+      this.plateTransfer.completedWells += 1;
+      this.plateTransfer.completedList.push(sw);
+      this.plateTransfer.completedPairs = [...(this.plateTransfer.completedPairs || []), [sw, dw]];
+      hooks?.onFrame();
+      return { continueJob: true };
+    } else {
+      this.plateTransfer.failedWell = sw;
+      this.plateTransfer.failedPair = [sw, dw];
+      this.plateTransfer.error = res.error || res.message;
+      this.finishPlateTransfer('error', `[SIM] Halted at well #${sw}: ${res.error || res.message}`);
+      hooks?.onFrame();
       return { continueJob: false };
     }
   }
@@ -2018,6 +3054,122 @@ export class RobotSimulator {
         );
       }
     }
+    return { continueJob: true };
+  }
+
+  public async advanceNativeDilutionStepAsync(
+    op: NonNullable<ReturnType<RobotSimulator['initNativeDilutionJob']>['ops']>[number],
+    hooks?: SimMotionHooks
+  ): Promise<{ continueJob: boolean }> {
+    if (!this.nativeDilution) return { continueJob: false };
+    if (this.isNativeDilutionStopRequested() || this.emergencyStopped) {
+      this.nativeDilution.resumePoint = {
+        stageIndex: op.stageIndex,
+        phase: op.phase,
+        wellOffset: op.wellOffset,
+      };
+      this.finishNativeDilution('stopped', `[SIM] Stopped cleanly at Stage ${op.stageIndex + 1}, well #${op.well}.`);
+      hooks?.onFrame();
+      return { continueJob: false };
+    }
+
+    const st = this.nativeDilution.stages[op.stageIndex];
+    if (this.nativeDilution.currentStageIndex !== op.stageIndex) {
+      const prev = this.nativeDilution.stages[this.nativeDilution.currentStageIndex];
+      if (prev && prev.state === 'running') {
+        prev.state = 'completed';
+        prev.phase = 'done';
+      }
+      this.nativeDilution.currentStageIndex = op.stageIndex;
+      const freshMap: Record<number, 'pending' | 'solvent' | 'transfer' | 'done' | 'failed'> = {};
+      for (const w of this.nativeDilution.wells) freshMap[w] = 'pending';
+      this.nativeDilution.wellStatuses = freshMap;
+    }
+
+    st.state = 'running';
+    st.phase = op.phase;
+    this.nativeDilution.currentPhase = op.phase;
+    this.nativeDilution.currentWell = op.well;
+    if (this.nativeDilution.wellStatuses) {
+      this.nativeDilution.wellStatuses[op.well] = op.phase === 'transfer' ? 'transfer' : 'solvent';
+    }
+    this.nativeDilution.message = `[SIM] Stage ${op.stageIndex + 1}/${this.nativeDilution.totalStages} (${op.phase}): ${op.volumeUl} µL ${op.solvent} → plate${op.dstPlate} #${op.dstSlot}`;
+    hooks?.onFrame();
+
+    const passes = splitIntoTipPasses(op.volumeUl);
+    for (let k = 0; k < passes.length; k += 1) {
+      const pv = passes[k];
+      const tipType = requiredTipForVolume(pv);
+      const srcC = this.containers.get(`${op.srcPlate}:${op.srcSlot}`);
+      const dstC = this.containers.get(`${op.dstPlate}:${op.dstSlot}`);
+      const srcZ = srcC ? surfaceHeightExact(srcC.kind, srcC.volumeUl) : 1850;
+      const dstZ = dstC ? surfaceHeightExact(dstC.kind, dstC.volumeUl + pv) : 2050;
+      const needPick = op.freshTip ? k === 0 : (op.isFirstInPhase && k === 0) || this.currentTip !== tipType;
+      const res = await this.executeSingleTransferStepAsync(
+        {
+          src_plate: op.srcPlate,
+          src_slot: op.srcSlot,
+          src_preset_id: op.srcPresetId,
+          dst_plate: op.dstPlate,
+          dst_slot: op.dstSlot,
+          dst_preset_id: op.dstPresetId,
+          volume_ul: pv,
+          solvent: op.solvent,
+          tip_type: tipType,
+          src_z: srcZ,
+          dst_z: dstZ,
+          pick_tip: needPick,
+          prewet: op.prewet && k === 0 && (op.freshTip || op.isFirstInPhase),
+          mix_after: op.mixAfter && k === passes.length - 1,
+          drop_tip: (op.freshTip && k === passes.length - 1) || (op.dropTipAfter && k === passes.length - 1),
+        },
+        'native_dilute_start',
+        hooks
+      );
+      if (this.emergencyStopped || hooks?.isAborted?.()) {
+        this.nativeDilution.resumePoint = {
+          stageIndex: op.stageIndex,
+          phase: op.phase,
+          wellOffset: op.wellOffset,
+        };
+        this.finishNativeDilution('stopped', `[SIM] Stopped cleanly at Stage ${op.stageIndex + 1}, well #${op.well}.`);
+        hooks?.onFrame();
+        return { continueJob: false };
+      }
+      if (!res.ok) {
+        this.nativeDilution.failedStageIndex = op.stageIndex;
+        this.nativeDilution.failedWell = op.well;
+        this.nativeDilution.error = res.error || res.message;
+        this.nativeDilution.resumePoint = {
+          stageIndex: op.stageIndex,
+          phase: op.phase,
+          wellOffset: op.wellOffset,
+        };
+        if (this.nativeDilution.wellStatuses) {
+          this.nativeDilution.wellStatuses[op.well] = 'failed';
+        }
+        st.state = 'error';
+        this.finishNativeDilution('error', `[SIM] Halted at Stage ${op.stageIndex + 1}, well #${op.well}: ${res.error || res.message}`);
+        hooks?.onFrame();
+        return { continueJob: false };
+      }
+    }
+
+    this.nativeDilution.completedOps += 1;
+    if (op.isLastPhaseOfStage) {
+      if (this.nativeDilution.wellStatuses) {
+        this.nativeDilution.wellStatuses[op.well] = 'done';
+      }
+      st.completedWells = Math.min(st.totalWells, st.completedWells + 1);
+      if (st.completedWells >= st.totalWells) {
+        st.state = 'completed';
+        st.phase = 'done';
+        this.nativeDilution.logTail.push(
+          `[SIM Stage ${op.stageIndex + 1}] Completed ${st.totalWells} wells (${st.stageFactor}×, cum ${st.cumulativeFactor}×).`
+        );
+      }
+    }
+    hooks?.onFrame();
     return { continueJob: true };
   }
 

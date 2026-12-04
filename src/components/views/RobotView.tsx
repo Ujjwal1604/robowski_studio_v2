@@ -11,8 +11,10 @@ import {
   BellOff,
   Check,
   CheckCircle2,
+  ChevronDown,
   ClipboardCopy,
   Clock,
+  Compass,
   Droplets,
   FlaskConical,
   Home,
@@ -22,6 +24,7 @@ import {
   Move,
   PauseCircle,
   RefreshCw,
+  RotateCcw,
   Ruler,
   Scale,
   Server,
@@ -31,10 +34,12 @@ import {
   Square,
   Terminal,
   Trash2,
+  Unlock,
   Volume2,
   VolumeX,
   Waves,
   Wrench,
+  X,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import {
@@ -44,6 +49,7 @@ import {
   type DiluterPlanInput,
 } from '../../engine';
 import {
+  EXPECTED_ROBOT_AGENT_VERSION,
   cancelQueuedRobotCommand,
   fetchRobotLiveStatus,
   sendRobotCommand,
@@ -65,6 +71,8 @@ import { ScriptRunnerPanel } from '../robot/ScriptRunnerPanel';
 import {
   RobotSimulator,
   buildPlannedReactionSteps,
+  formatSimWellName,
+  type SimMotionHooks,
   type SimSnapshot,
   type SimSpeed,
 } from '../../engine/robotSimulator';
@@ -97,6 +105,7 @@ function formatCommandLabel(cmd: string): string {
     init_hardware: 'Connecting hardware',
     disconnect_hardware: 'Releasing USB ports',
     home_xy: 'Homing XY gantry',
+    recover_and_home: 'Recovering & re-homing gantry',
     move_idle: 'Parking arm at idle',
     move_to_plate: 'Moving to plate slot',
     move_to_plate_well: 'Moving to plate well',
@@ -127,7 +136,49 @@ function formatCommandLabel(cmd: string): string {
   return map[cmd] || cmd.replace(/_/g, ' ');
 }
 
+function formatEtaShort(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  if (seconds < 60) return '< 1 min left';
+  const mins = Math.round(seconds / 60);
+  if (mins < 60) return `~${mins} min left`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `~${hrs}h ${remMins}m left` : `~${hrs}h left`;
+}
+
+function compareSemver(a: string, b: string): number {
+  const pa = a.split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = b.split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da !== db) return da < db ? -1 : 1;
+  }
+  return 0;
+}
+
 const ALERTS_STORAGE_KEY = 'robowski.robotAlerts.v1';
+const PIN_SESSION_KEY = 'robowski_control_pin_session';
+const RECENT_WATCH_PATHS_KEY = 'robowski.recentWatchPaths.v1';
+
+function loadSessionPin(): string {
+  try {
+    return window.sessionStorage.getItem(PIN_SESSION_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function loadRecentWatchPaths(): string[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_WATCH_PATHS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 6) : [];
+  } catch {
+    return [];
+  }
+}
 
 interface AlertPrefs {
   enabled: boolean;
@@ -206,9 +257,17 @@ export const RobotView: React.FC = () => {
   const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [selectedRunPath, setSelectedRunPath] = useState<string>('');
+  const selectedRunPathRef = useRef<string>('');
+  const watchPathBusyRef = useRef<boolean>(false);
+  const statusReqSeqRef = useRef<number>(0);
+  useEffect(() => {
+    selectedRunPathRef.current = selectedRunPath;
+  }, [selectedRunPath]);
   const [watchPathOpen, setWatchPathOpen] = useState<boolean>(false);
   const [watchPathInput, setWatchPathInput] = useState<string>('');
   const [watchPathBusy, setWatchPathBusy] = useState<boolean>(false);
+  const [recentWatchPaths, setRecentWatchPaths] = useState<string[]>(loadRecentWatchPaths);
+  const [selectedVialIdx, setSelectedVialIdx] = useState<number | null>(null);
 
   // Desktop & audio alert preferences
   const [alertPrefs, setAlertPrefs] = useState<AlertPrefs>(loadAlertPrefs);
@@ -221,7 +280,18 @@ export const RobotView: React.FC = () => {
   }>({ seeded: false, state: null, percentComplete: 0, runFile: '', lowRacks: {} });
 
   // Hardware command controls state
-  const [controlPin, setControlPin] = useState<string>('');
+  const [controlPin, setControlPin] = useState<string>(loadSessionPin);
+  const pinInputRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    try {
+      if (controlPin.trim()) {
+        window.sessionStorage.setItem(PIN_SESSION_KEY, controlPin);
+      } else {
+        window.sessionStorage.removeItem(PIN_SESSION_KEY);
+      }
+    } catch {}
+  }, [controlPin]);
+
   const [cmdBusy, setCmdBusy] = useState<boolean>(false);
   const [activeCmdLabel, setActiveCmdLabel] = useState<string>('');
   const [cmdStartedAtMs, setCmdStartedAtMs] = useState<number | null>(null);
@@ -230,14 +300,60 @@ export const RobotView: React.FC = () => {
   const [lastCmdResult, setLastCmdResult] = useState<RobotCommandResult | null>(null);
   const [targetPlate, setTargetPlate] = useState<number>(3);
   const [targetSlot, setTargetSlot] = useState<number>(0);
-  const [jogStepMm, setJogStepMm] = useState<5 | 20>(5);
+  const [jogStepMm, setJogStepMm] = useState<0.5 | 1 | 2 | 5 | 10 | 20>(5);
+  const [flipJogAxes, setFlipJogAxes] = useState<boolean>(false);
   const [zStepUnits, setZStepUnits] = useState<10 | 50 | 100>(50); // 1 mm, 5 mm, 10 mm
   const [targetZInput, setTargetZInput] = useState<number>(1700);
   const [skipTipType, setSkipTipType] = useState<'50ul' | '300ul' | '1000ul'>('300ul');
   const [skipTipCount, setSkipTipCount] = useState<number>(1);
 
+  // Tab 4 Segmented Tool Switcher, Cross-Tab Tip Popover, and Two-Tap Confirmations
+  const [manualToolTab, setManualToolTab] = useState<'jog' | 'transfer' | 'calibrate' | 'wizard'>('jog');
+  const [tipPopoverOpen, setTipPopoverOpen] = useState<boolean>(false);
+  const tipPopoverRef = useRef<HTMLDivElement | null>(null);
+  const [pendingConfirmKey, setPendingConfirmKey] = useState<string | null>(null);
+  const confirmTimerRef = useRef<number | null>(null);
+
+  const armConfirm = useCallback((key: string) => {
+    if (confirmTimerRef.current) window.clearTimeout(confirmTimerRef.current);
+    setPendingConfirmKey(key);
+    confirmTimerRef.current = window.setTimeout(() => {
+      setPendingConfirmKey((cur) => (cur === key ? null : cur));
+    }, 6000);
+  }, []);
+
+  const clearConfirm = useCallback(() => {
+    if (confirmTimerRef.current) window.clearTimeout(confirmTimerRef.current);
+    setPendingConfirmKey(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (confirmTimerRef.current) window.clearTimeout(confirmTimerRef.current);
+    };
+  }, []);
+
+  // Close Tip Rack Popover on outside click or Escape
+  useEffect(() => {
+    if (!tipPopoverOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (tipPopoverRef.current && !tipPopoverRef.current.contains(e.target as Node)) {
+        setTipPopoverOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTipPopoverOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [tipPopoverOpen]);
+
   // Guided Manual Liquid-Height Wizard + Keyboard Nudge Mode + Phone Remote
-  const [wizardOpen, setWizardOpen] = useState<boolean>(false);
+  const [wizardOpen, setWizardOpen] = useState<boolean>(true);
   const [wizardIdx, setWizardIdx] = useState<number>(0);
   const [wizardManualZ, setWizardManualZ] = useState<string>('');
   const [keyboardMode, setKeyboardMode] = useState<boolean>(false);
@@ -245,8 +361,12 @@ export const RobotView: React.FC = () => {
 
   // 1-to-1 Interactive Robot Simulation Mode (works offline with zero hardware contact)
   const [simMode, setSimMode] = useState<boolean>(false);
-  const [simSpeed, setSimSpeed] = useState<SimSpeed>(5);
-  const simSpeedRef = useRef<SimSpeed>(5);
+  const simModeRef = useRef<boolean>(false);
+  useEffect(() => {
+    simModeRef.current = simMode;
+  }, [simMode]);
+  const [simSpeed, setSimSpeed] = useState<SimSpeed>(1);
+  const simSpeedRef = useRef<SimSpeed>(1);
   useEffect(() => {
     simSpeedRef.current = simSpeed;
   }, [simSpeed]);
@@ -265,29 +385,41 @@ export const RobotView: React.FC = () => {
     }
   }, []);
 
-  // Copy any saved custom plate presets from live robot status into the simulator when available
-  useEffect(() => {
-    if (liveStatus?.hardware?.platePresets && simRef.current) {
-      simRef.current.syncPresetsFromExternal(liveStatus.hardware.platePresets);
-      if (simMode) syncSimState();
-    }
-  }, [liveStatus?.hardware?.platePresets, simMode, syncSimState]);
+  const makeSimMotionHooks = useCallback(
+    (abortCheck?: () => boolean): SimMotionHooks => ({
+      getSpeed: () => simSpeedRef.current,
+      isAborted: () => !simModeRef.current || Boolean(abortCheck?.()),
+      onFrame: syncSimState,
+    }),
+    [syncSimState]
+  );
 
-  const simDelay = useCallback(async () => {
-    const s = simSpeedRef.current;
-    const ms = s === 0 ? 0 : s === 20 ? 35 : s === 5 ? 130 : 420;
-    if (ms > 0) {
-      await new Promise((resolve) => window.setTimeout(resolve, ms));
+  // Copy saved custom plate presets & R1 calibrated physical deck coords from live robot status into the simulator
+  useEffect(() => {
+    if (!simRef.current) return;
+    let changed = false;
+    if (liveStatus?.hardware?.platePresets) {
+      simRef.current.syncPresetsFromExternal(liveStatus.hardware.platePresets);
+      changed = true;
     }
-  }, []);
+    if (liveStatus?.hardware?.calibratedDeckCoords) {
+      simRef.current.syncCalibratedDeckCoords(liveStatus.hardware.calibratedDeckCoords);
+      changed = true;
+    }
+    if (changed && simMode) syncSimState();
+  }, [liveStatus?.hardware?.platePresets, liveStatus?.hardware?.calibratedDeckCoords, simMode, syncSimState]);
 
   const handleToggleSimMode = useCallback(() => {
     const next = !simMode;
+    simModeRef.current = next;
     setSimMode(next);
     if (next && simRef.current) {
       simRef.current.reset(run, state.hood, true);
       if (liveStatus?.hardware?.platePresets) {
         simRef.current.syncPresetsFromExternal(liveStatus.hardware.platePresets);
+      }
+      if (liveStatus?.hardware?.calibratedDeckCoords) {
+        simRef.current.syncCalibratedDeckCoords(liveStatus.hardware.calibratedDeckCoords);
       }
       setSimSnapshot(simRef.current.getSnapshot());
       setReplayProgress(null);
@@ -301,7 +433,7 @@ export const RobotView: React.FC = () => {
       setReplayProgress(null);
       toast('Exited Simulation Mode.');
     }
-  }, [simMode, run, state.hood, liveStatus?.hardware?.platePresets, toast]);
+  }, [simMode, run, state.hood, liveStatus?.hardware?.platePresets, liveStatus?.hardware?.calibratedDeckCoords, toast]);
 
   const handleResetSimDeck = useCallback(() => {
     replayAbortRef.current = true;
@@ -309,10 +441,13 @@ export const RobotView: React.FC = () => {
     setReplayProgress(null);
     if (simRef.current) {
       simRef.current.reset(run, state.hood, true);
+      if (liveStatus?.hardware?.calibratedDeckCoords) {
+        simRef.current.syncCalibratedDeckCoords(liveStatus.hardware.calibratedDeckCoords);
+      }
       setSimSnapshot(simRef.current.getSnapshot());
       toast('Virtual deck reset from your current plan.');
     }
-  }, [run, state.hood, toast]);
+  }, [run, state.hood, liveStatus?.hardware?.calibratedDeckCoords, toast]);
 
   const handleClearSimLog = useCallback(() => {
     if (simRef.current) {
@@ -334,22 +469,23 @@ export const RobotView: React.FC = () => {
     replayAbortRef.current = false;
     setReplayingPlan(true);
     const sim = simRef.current;
+    const hooks = makeSimMotionHooks(() => replayAbortRef.current || sim.isPlateTransferStopRequested());
 
     // Auto-connect & home if disconnected and no tip is stuck
     const curHw = sim.getHardwareSnapshot();
     if (!curHw.connected || !curHw.homed) {
-      const homeRes = sim.executeCommand('init_hardware', {});
+      setReplayProgress({ done: 0, total: steps.length, label: 'Homing virtual gantry to (0, 0)…' });
+      const homeRes = await sim.executeCommandAsync('init_hardware', {}, hooks);
       syncSimState();
       if (!homeRes.ok) {
         setReplayingPlan(false);
         toast(homeRes.humanMessage);
         return;
       }
-      await simDelay();
     }
 
     for (let i = 0; i < steps.length; i += 1) {
-      if (replayAbortRef.current || sim.isPlateTransferStopRequested()) {
+      if (replayAbortRef.current || sim.isPlateTransferStopRequested() || !simModeRef.current) {
         setReplayProgress({ done: i, total: steps.length, label: `Replay stopped at step ${i}/${steps.length}.` });
         setReplayingPlan(false);
         syncSimState();
@@ -357,7 +493,7 @@ export const RobotView: React.FC = () => {
       }
       const st = steps[i];
       setReplayProgress({ done: i + 1, total: steps.length, label: st.label });
-      const res = sim.executeSingleTransferStep(
+      const res = await sim.executeSingleTransferStepAsync(
         {
           src_plate: st.srcPlate,
           src_slot: st.srcSlot,
@@ -371,9 +507,16 @@ export const RobotView: React.FC = () => {
           pick_tip: st.pickTip,
           drop_tip: st.dropTip,
         },
-        'plan_replay'
+        'plan_replay',
+        hooks
       );
       syncSimState();
+      if (replayAbortRef.current || sim.isPlateTransferStopRequested() || !simModeRef.current) {
+        setReplayProgress({ done: i, total: steps.length, label: `Replay stopped at step ${i}/${steps.length}.` });
+        setReplayingPlan(false);
+        syncSimState();
+        return;
+      }
       if (!res.ok) {
         setReplayProgress({
           done: i + 1,
@@ -384,7 +527,6 @@ export const RobotView: React.FC = () => {
         toast(`Simulation halted at step ${i + 1} — check the Accident Log.`);
         return;
       }
-      await simDelay();
     }
 
     setReplayProgress({
@@ -395,7 +537,7 @@ export const RobotView: React.FC = () => {
     setReplayingPlan(false);
     syncSimState();
     toast(`Simulated all ${steps.length} planned transfers — check the Accident Log for any hazards.`);
-  }, [run, state.measuredSurfaceZ, simDelay, syncSimState, toast]);
+  }, [run, state.measuredSurfaceZ, makeSimMotionHooks, syncSimState, toast]);
 
   const handleStopPlanReplay = useCallback(() => {
     replayAbortRef.current = true;
@@ -423,65 +565,109 @@ export const RobotView: React.FC = () => {
   }));
 
   const refreshStatus = useCallback(
-    async (silent = false) => {
+    async (silent = false, overrideRunPath?: string) => {
       if (!isConnected || !backendUrl) {
         setLiveStatus(null);
         return;
       }
+      const targetRunPath = overrideRunPath !== undefined ? overrideRunPath : selectedRunPathRef.current;
+      const reqSeq = ++statusReqSeqRef.current;
       if (!silent) setLoadingStatus(true);
-      const data = await fetchRobotLiveStatus(selectedRunPath || '__auto__', backendUrl);
-      if (data) {
+      const data = await fetchRobotLiveStatus(targetRunPath || '__auto__', backendUrl);
+      if (reqSeq === statusReqSeqRef.current && data) {
         setLiveStatus(data);
       }
-      if (!silent) setLoadingStatus(false);
+      if (!silent && reqSeq === statusReqSeqRef.current) setLoadingStatus(false);
     },
-    [isConnected, backendUrl, selectedRunPath]
+    [isConnected, backendUrl]
   );
 
-  const handleAddWatchPath = useCallback(async () => {
-    const cleaned = watchPathInput.trim().replace(/^["']|["']$/g, '');
-    if (!cleaned || !isConnected || !backendUrl || watchPathBusy) return;
-    setWatchPathBusy(true);
-    try {
-      const res = await updateRobotWatchFolder(cleaned, 'add', backendUrl, controlPin || undefined);
-      toast(res.humanMessage);
-      if (res.ok) {
-        setWatchPathInput('');
-        if (cleaned.toLowerCase().endsWith('.xlsx')) {
-          setSelectedRunPath(cleaned);
-        } else {
-          setSelectedRunPath('');
+  const rememberWatchPath = useCallback((rawPath: string) => {
+    const clean = rawPath.trim();
+    if (!clean) return;
+    setRecentWatchPaths((prev) => {
+      const next = [clean, ...prev.filter((p) => p.toLowerCase() !== clean.toLowerCase())].slice(0, 6);
+      try {
+        window.localStorage.setItem(RECENT_WATCH_PATHS_KEY, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  }, []);
+
+  const forgetRecentWatchPath = useCallback((rawPath: string) => {
+    setRecentWatchPaths((prev) => {
+      const next = prev.filter((p) => p.toLowerCase() !== rawPath.toLowerCase());
+      try {
+        window.localStorage.setItem(RECENT_WATCH_PATHS_KEY, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  }, []);
+
+  const handleAddWatchPath = useCallback(
+    async (explicitPath?: string) => {
+      const cleaned = (explicitPath ?? watchPathInput).trim().replace(/^["']|["']$/g, '');
+      if (!cleaned || !isConnected || !backendUrl || watchPathBusyRef.current) return;
+      watchPathBusyRef.current = true;
+      setWatchPathBusy(true);
+      // Invalidate any earlier in-flight status poll so it cannot revert the newly chosen path
+      statusReqSeqRef.current += 1;
+      try {
+        const res = await updateRobotWatchFolder(cleaned, 'add', backendUrl, controlPin || undefined);
+        toast(res.humanMessage);
+        if (res.ok) {
+          rememberWatchPath(cleaned);
+          setWatchPathInput('');
+          const nextPath = cleaned.toLowerCase().endsWith('.xlsx') ? cleaned : '';
+          selectedRunPathRef.current = nextPath;
+          setSelectedRunPath(nextPath);
+          statusReqSeqRef.current += 1;
+          // Wait briefly for the Robot PC helper to complete its instant wakeup rescan, then fetch with the NEW path
+          await new Promise((r) => setTimeout(r, 900));
+          await refreshStatus(false, nextPath);
         }
-        // Wait briefly for the Robot PC helper to complete its instant wakeup rescan
-        await new Promise((r) => setTimeout(r, 900));
-        await refreshStatus(false);
+      } finally {
+        watchPathBusyRef.current = false;
+        setWatchPathBusy(false);
       }
-    } finally {
-      setWatchPathBusy(false);
-    }
-  }, [watchPathInput, isConnected, backendUrl, watchPathBusy, controlPin, toast, refreshStatus]);
+    },
+    [watchPathInput, isConnected, backendUrl, controlPin, toast, refreshStatus, rememberWatchPath]
+  );
 
   const handleRemoveWatchFolder = useCallback(
     async (folderPath: string) => {
-      if (!isConnected || !backendUrl || watchPathBusy) return;
+      if (!isConnected || !backendUrl || watchPathBusyRef.current) return;
+      watchPathBusyRef.current = true;
       setWatchPathBusy(true);
+      statusReqSeqRef.current += 1;
       try {
         const res = await updateRobotWatchFolder(folderPath, 'remove', backendUrl, controlPin || undefined);
         toast(res.humanMessage);
         if (res.ok) {
-          await new Promise((r) => setTimeout(r, 600));
-          await refreshStatus(false);
+          const normRemoved = folderPath.trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+          const normCur = selectedRunPathRef.current.trim().replace(/\//g, '\\').toLowerCase();
+          let nextPath = selectedRunPathRef.current;
+          if (normCur && (normCur === normRemoved || normCur.startsWith(`${normRemoved}\\`))) {
+            nextPath = '';
+            selectedRunPathRef.current = '';
+            setSelectedRunPath('');
+          }
+          statusReqSeqRef.current += 1;
+          await new Promise((r) => setTimeout(r, 700));
+          await refreshStatus(false, nextPath);
         }
       } finally {
+        watchPathBusyRef.current = false;
         setWatchPathBusy(false);
       }
     },
-    [isConnected, backendUrl, watchPathBusy, controlPin, toast, refreshStatus]
+    [isConnected, backendUrl, controlPin, toast, refreshStatus]
   );
 
   useEffect(() => {
-    refreshStatus(false);
-  }, [refreshStatus]);
+    if (watchPathBusyRef.current) return;
+    refreshStatus(false, selectedRunPath);
+  }, [refreshStatus, selectedRunPath]);
 
   const backendSimRunning = Boolean(
     liveStatus?.simAgentManaged || (liveStatus?.agentOnline && liveStatus?.hardware?.simulated)
@@ -516,6 +702,7 @@ export const RobotView: React.FC = () => {
   useEffect(() => {
     if (!isConnected || !autoRefresh) return;
     const id = window.setInterval(() => {
+      if (watchPathBusyRef.current) return;
       refreshStatus(true);
     }, fastPolling ? 1000 : 3000);
     return () => window.clearInterval(id);
@@ -568,12 +755,18 @@ export const RobotView: React.FC = () => {
           setLastCmdResult(startRes);
           toast(startRes.humanMessage);
 
-          // Animated async loop across well pairs
+          // Real-time physically animated gantry loop across well pairs
+          const plateHooks = makeSimMotionHooks(() => sim.isPlateTransferStopRequested());
           void (async () => {
             const pairs = started.pairs!;
             for (let idx = 0; idx < pairs.length; idx += 1) {
-              await simDelay();
-              const { continueJob } = sim.advancePlateTransferPair(pairs[idx], idx, pairs.length, started.config);
+              const { continueJob } = await sim.advancePlateTransferPairAsync(
+                pairs[idx],
+                idx,
+                pairs.length,
+                started.config,
+                plateHooks
+              );
               syncSimState();
               if (!continueJob) return;
             }
@@ -615,14 +808,14 @@ export const RobotView: React.FC = () => {
           setLastCmdResult(startRes);
           toast(startRes.humanMessage);
 
+          const diluteHooks = makeSimMotionHooks(() => sim.isNativeDilutionStopRequested());
           void (async () => {
             const ops = started.ops!;
             for (let idx = 0; idx < ops.length; idx += 1) {
-              while (sim.isNativeDilutionPaused()) {
+              while (sim.isNativeDilutionPaused() && !sim.isNativeDilutionStopRequested() && simModeRef.current) {
                 await new Promise((resolve) => window.setTimeout(resolve, 150));
               }
-              await simDelay();
-              const { continueJob } = sim.advanceNativeDilutionStep(ops[idx]);
+              const { continueJob } = await sim.advanceNativeDilutionStepAsync(ops[idx], diluteHooks);
               syncSimState();
               if (!continueJob) return;
             }
@@ -636,11 +829,49 @@ export const RobotView: React.FC = () => {
           return startRes;
         }
 
-        const res = sim.executeCommand(command, params);
-        setLastCmdResult(res);
-        syncSimState();
-        toast(res.humanMessage);
-        return res;
+        const simInstantCmds = new Set([
+          'emergency_stop',
+          'plate_transfer_stop',
+          'native_dilute_pause',
+          'native_dilute_resume',
+          'native_dilute_stop',
+          'kill_alarm',
+          'disconnect_hardware',
+          'reload_tip_rack',
+          'mark_tips_used',
+          'save_plate_preset',
+          'delete_plate_preset',
+          'check_tip_status',
+          'read_xy_position',
+          'read_instrument_status',
+          'check_liquid_level',
+          'balance_tare',
+          'balance_read',
+          'balance_door_open',
+          'balance_door_close',
+        ]);
+        if (simInstantCmds.has(command) || command.startsWith('nanodrop_')) {
+          const res = sim.executeCommand(command, params);
+          setLastCmdResult(res);
+          syncSimState();
+          toast(res.humanMessage);
+          return res;
+        }
+
+        setCmdBusy(true);
+        setActiveCmdLabel(formatCommandLabel(command));
+        setCmdStartedAtMs(Date.now());
+        try {
+          const res = await sim.executeCommandAsync(command, params, makeSimMotionHooks());
+          setLastCmdResult(res);
+          syncSimState();
+          toast(res.humanMessage);
+          return res;
+        } finally {
+          setCmdBusy(false);
+          setActiveCmdLabel('');
+          setCmdStartedAtMs(null);
+        }
       }
 
       setCmdBusy(true);
@@ -699,7 +930,7 @@ export const RobotView: React.FC = () => {
       }
       return res;
     },
-    [simMode, simDelay, syncSimState, backendUrl, controlPin, refreshStatus, toast]
+    [simMode, makeSimMotionHooks, syncSimState, backendUrl, controlPin, refreshStatus, toast]
   );
 
   // Pre-emptive 1-tap Software Stop: never blocked by cmdBusy so it can interrupt an active move immediately.
@@ -1178,6 +1409,90 @@ export const RobotView: React.FC = () => {
     ? lastCmdResult.humanMessage
     : headline;
 
+  // Rolling browser-side ETA tracker (falls back to R5 runStartedIso when present)
+  const etaTrackerRef = useRef<{ runKey: string; samples: Array<{ t: number; done: number }> }>({
+    runKey: '',
+    samples: [],
+  });
+  const activeRunKey = activeRun ? `${activeRun.relativePath || activeRun.fileName}|${activeRun.totalVials}` : '';
+  useEffect(() => {
+    if (etaTrackerRef.current.runKey !== activeRunKey) {
+      etaTrackerRef.current = { runKey: activeRunKey, samples: [] };
+      setSelectedVialIdx(null);
+    }
+    if (!activeRun || activeRun.totalVials <= 0) return;
+    if (activeRun.completedVials >= activeRun.totalVials) return;
+    const samples = etaTrackerRef.current.samples;
+    const last = samples[samples.length - 1];
+    if (!last || last.done !== activeRun.completedVials) {
+      samples.push({ t: Date.now(), done: activeRun.completedVials });
+      if (samples.length > 20) samples.shift();
+    }
+  }, [activeRunKey, activeRun?.completedVials, activeRun?.totalVials]);
+
+  const runEtaInfo = useMemo(() => {
+    if (!activeRun || activeRun.totalVials <= 0 || activeRun.completedVials >= activeRun.totalVials) {
+      return null;
+    }
+    const remaining = activeRun.totalVials - activeRun.completedVials;
+    let vialsPerSec = 0;
+
+    // 1. Prefer observed rolling progress in this browser session
+    const samples = etaTrackerRef.current.samples;
+    if (samples.length >= 2) {
+      const first = samples[0];
+      const last = samples[samples.length - 1];
+      const deltaVials = last.done - first.done;
+      const deltaSec = (last.t - first.t) / 1000;
+      if (deltaVials >= 1 && deltaSec >= 10) {
+        vialsPerSec = deltaVials / deltaSec;
+      }
+    }
+
+    // 2. Fallback to R5 runStartedIso from workbook/log when available
+    if (vialsPerSec <= 0 && activeRun.runStartedIso && activeRun.completedVials >= 1) {
+      const startedMs = new Date(activeRun.runStartedIso).getTime();
+      if (Number.isFinite(startedMs)) {
+        const elapsedSec = (Date.now() - startedMs) / 1000;
+        if (elapsedSec >= 15 && elapsedSec <= 86400) {
+          vialsPerSec = activeRun.completedVials / elapsedSec;
+        }
+      }
+    }
+
+    if (vialsPerSec <= 0) return null;
+    const etaText = formatEtaShort(remaining / vialsPerSec);
+    if (!etaText) return null;
+    const pacePerMin = vialsPerSec * 60;
+    const paceText =
+      pacePerMin >= 1
+        ? `${pacePerMin.toFixed(1)} vials/min`
+        : `${Math.round(60 / pacePerMin)} s/vial`;
+    return { etaText, paceText };
+  }, [activeRun?.completedVials, activeRun?.totalVials, activeRun?.runStartedIso, activeRunKey]);
+
+  // R3: Helper script version indicator
+  const agentVer = liveStatus?.agentVersion || null;
+  const expectedVer = liveStatus?.expectedAgentVersion || EXPECTED_ROBOT_AGENT_VERSION;
+  const showHelperMeta = !simMode && liveStatus?.relaySource === 'robot_pc_agent' && liveStatus.agentOnline;
+  const helperNeedsUpdate = Boolean(
+    showHelperMeta && (!agentVer || compareSemver(agentVer, expectedVer) < 0)
+  );
+
+  // A2: Unified hardware readiness gating flags
+  const needsPin = !simMode && Boolean(hw?.pinProtected) && !controlPin.trim();
+  const needsConnect = Boolean(hw?.controlEnabled) && !hw?.connected;
+  const needsHome = Boolean(hw?.connected && hw?.homed === false);
+  const motionGated = cmdBusy || needsPin || needsConnect || needsHome;
+  const lowTipRacks = tipRacks.filter((r) => r.remaining <= 15);
+
+  const focusPinInput = useCallback(() => {
+    if (pinInputRef.current) {
+      pinInputRef.current.focus();
+      pinInputRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, []);
+
   return (
     <div className="wrap robot-page">
       {/* 1. PROMINENT ALWAYS-VISIBLE STICKY LIVE ROBOT STATUS DOCK */}
@@ -1263,6 +1578,37 @@ export const RobotView: React.FC = () => {
                   : ''}
               </span>
 
+              {showHelperMeta && helperNeedsUpdate && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    toast(
+                      `Optional helper update v${expectedVer}: copy python_backend/robot_pc_agent.py to the Robot PC and restart it for 1:1 deck sync, faster motion updates, and vial recipes.`
+                    )
+                  }
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    padding: 0,
+                    cursor: 'pointer',
+                    fontSize: '11.5px',
+                    fontWeight: 600,
+                    color: 'var(--warn)',
+                    textDecoration: 'underline',
+                    textUnderlineOffset: '2px',
+                  }}
+                  title={`Current helper: ${agentVer || 'legacy'}. Latest: v${expectedVer}. Older helpers still work normally.`}
+                >
+                  · Update helper (v{expectedVer})
+                </button>
+              )}
+
+              {showHelperMeta && !helperNeedsUpdate && agentVer && (
+                <span className="robot-live-secondary-hide mono" style={{ fontSize: '11px', color: 'var(--mut)' }}>
+                  · v{agentVer}
+                </span>
+              )}
+
               {liveStatus?.lastUpdatedIso && !simMode && (
                 <span className="robot-live-secondary-hide" style={{ fontSize: '11.5px', color: 'var(--mut)' }}>
                   · updated {formatTimeAgo(liveStatus.secondsAgo)}
@@ -1285,7 +1631,7 @@ export const RobotView: React.FC = () => {
             </div>
           </div>
 
-          {/* Right: Always-reachable PIN + Refresh + Software Stop */}
+          {/* Right: Always-reachable PIN (persisted per session) + Refresh + Software Stop */}
           <div
             className="robot-banner-actions"
             style={{ display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap' }}
@@ -1293,30 +1639,69 @@ export const RobotView: React.FC = () => {
             {isConnected && !simMode && (
               <div
                 style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-                title="Control PIN required to run scripts or move the robot"
+                title="Control PIN is remembered for this browser tab session. Click Lock to clear it."
               >
-                <Lock
-                  size={13}
-                  style={{ color: controlPin.trim() ? 'var(--ok)' : 'var(--mut)', flexShrink: 0 }}
-                />
+                {controlPin.trim() ? (
+                  <Unlock size={13} style={{ color: 'var(--ok)', flexShrink: 0 }} />
+                ) : (
+                  <Lock
+                    size={13}
+                    style={{ color: hw?.pinProtected ? 'var(--warn)' : 'var(--mut)', flexShrink: 0 }}
+                  />
+                )}
                 <input
+                  ref={pinInputRef}
                   type="password"
                   value={controlPin}
                   onChange={(e) => setControlPin(e.target.value)}
-                  placeholder="Control PIN"
+                  placeholder={hw?.pinProtected ? 'PIN needed' : 'Control PIN'}
                   autoComplete="off"
                   aria-label="Robot Control PIN"
                   style={{
-                    width: '116px',
+                    width: '108px',
                     height: '32px',
                     padding: '0 8px',
                     borderRadius: '6px',
-                    border: `1px solid ${controlPin.trim() ? 'color-mix(in srgb, var(--ok) 45%, var(--line))' : 'var(--line)'}`,
+                    border: `1px solid ${
+                      controlPin.trim()
+                        ? 'color-mix(in srgb, var(--ok) 55%, var(--line))'
+                        : hw?.pinProtected
+                        ? 'color-mix(in srgb, var(--warn) 65%, var(--line))'
+                        : 'var(--line)'
+                    }`,
                     background: 'var(--panel)',
                     color: 'var(--fg)',
                     fontSize: '12px',
                   }}
                 />
+                {controlPin.trim() ? (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => {
+                      setControlPin('');
+                      toast('Control PIN cleared for this session.');
+                    }}
+                    title="Clear Control PIN from this browser session"
+                    style={{
+                      height: '32px',
+                      padding: '0 7px',
+                      fontSize: '11.5px',
+                      color: 'var(--ok)',
+                      borderColor: 'color-mix(in srgb, var(--ok) 45%, var(--line))',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    Unlocked · Lock
+                  </button>
+                ) : hw?.pinProtected ? (
+                  <span
+                    className="robot-live-secondary-hide"
+                    style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--warn)', whiteSpace: 'nowrap' }}
+                  >
+                    PIN needed
+                  </span>
+                ) : null}
               </div>
             )}
 
@@ -1368,11 +1753,11 @@ export const RobotView: React.FC = () => {
           </div>
         </div>
 
-        {/* Always-visible live coordinates & hardware telemetry row */}
+        {/* Always-visible live coordinates, hardware telemetry & cross-tab Tip Rack Popover */}
         <div className="robot-live-telemetry">
           <span className="robot-live-metric">
             <span className="robot-live-metric-label">XY</span>
-            <strong className="mono" style={{ color: 'var(--fg)' }}>
+            <strong className="mono" style={{ color: 'var(--fg)', fontVariantNumeric: 'tabular-nums' }}>
               {liveXY
                 ? `${liveXY[0].toFixed(1)}, ${liveXY[1].toFixed(1)} mm`
                 : hw?.connected
@@ -1387,7 +1772,7 @@ export const RobotView: React.FC = () => {
             <span className="robot-live-metric-label">Z</span>
             <strong
               className="mono"
-              style={{ color: isLowZ ? 'var(--warn)' : 'var(--fg)' }}
+              style={{ color: isLowZ ? 'var(--warn)' : 'var(--fg)', fontVariantNumeric: 'tabular-nums' }}
               title={isLowZ ? 'Pipette Z is currently lowered below traverse height (880)' : 'Zeus Z height (880 = safe top)'}
             >
               {liveZ !== null ? `${liveZ} (${(liveZ / 10).toFixed(1)} mm)${isLowZ ? ' LOW' : ''}` : '—'}
@@ -1399,20 +1784,267 @@ export const RobotView: React.FC = () => {
             <strong style={{ color: 'var(--fg)' }}>{hw?.currentPosition || 'Parked / idle'}</strong>
           </span>
           <span aria-hidden="true" style={{ color: 'var(--line)' }}>·</span>
-          <span className="robot-live-metric">
-            <span className="robot-live-metric-label">Tip</span>
-            <strong className="mono" style={{ color: hw?.currentTip ? 'var(--acc)' : 'var(--fg)' }}>
-              {hw?.currentTip ? hw.currentTip.replace('ul', ' µL') : 'None'}
-            </strong>
-          </span>
+
+          {/* Cross-Tab Tip Rack Readout & Anchored Refill Popover */}
+          <div className="robot-tip-popover-wrap" ref={tipPopoverRef}>
+            <button
+              type="button"
+              className="robot-tip-trigger"
+              aria-expanded={tipPopoverOpen}
+              aria-haspopup="dialog"
+              onClick={() => setTipPopoverOpen((v) => !v)}
+              title="Click to inspect or refill tip racks from any tab"
+            >
+              <span className="robot-live-metric-label">Tips</span>
+              {hw?.currentTip && (
+                <strong className="mono" style={{ color: 'var(--acc)' }}>
+                  {hw.currentTip.replace('ul', 'µL')} on ·
+                </strong>
+              )}
+              <span
+                className="mono"
+                style={{
+                  color: 'var(--fg)',
+                  fontWeight: 600,
+                  fontVariantNumeric: 'tabular-nums',
+                }}
+              >
+                {tipRacks.map((r, i) => (
+                  <React.Fragment key={r.tipType}>
+                    {i > 0 ? ' · ' : ''}
+                    <span style={{ color: r.remaining <= 15 ? 'var(--bad)' : undefined }}>
+                      {r.tipType.replace('ul', '')}:{r.remaining}
+                    </span>
+                  </React.Fragment>
+                ))}
+              </span>
+              {lowTipRacks.length > 0 && (
+                <strong style={{ color: 'var(--bad)', fontSize: '11px', fontWeight: 800 }}>LOW</strong>
+              )}
+              <ChevronDown
+                size={12}
+                style={{
+                  color: 'var(--mut)',
+                  transform: tipPopoverOpen ? 'rotate(180deg)' : undefined,
+                  transition: 'transform 0.15s ease',
+                }}
+              />
+            </button>
+
+            {tipPopoverOpen && (
+              <div className="robot-tip-popover" role="dialog" aria-label="Quick Tip Rack Refill">
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    marginBottom: '10px',
+                    gap: '8px',
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: '13px', fontWeight: 700, color: 'var(--fg)' }}>
+                      Tip Racks on Deck
+                    </div>
+                    <div style={{ fontSize: '11.5px', color: 'var(--mut)' }}>
+                      Mounted tip:{' '}
+                      <strong className="mono" style={{ color: hw?.currentTip ? 'var(--acc)' : 'var(--fg)' }}>
+                        {hw?.currentTip ? hw.currentTip.replace('ul', ' µL') : 'None'}
+                      </strong>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => setTipPopoverOpen(false)}
+                    aria-label="Close tip rack panel"
+                    style={{ padding: '4px 6px' }}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  {tipRacks.map((rack) => {
+                    const pct = rack.total > 0 ? Math.round((100 * rack.remaining) / rack.total) : 0;
+                    const barColor =
+                      rack.remaining <= 10
+                        ? 'var(--bad)'
+                        : rack.remaining <= 25
+                        ? 'var(--warn)'
+                        : 'var(--ok)';
+                    const confirmKey = `reload_pop_${rack.tipType}`;
+                    const confirming = pendingConfirmKey === confirmKey;
+                    return (
+                      <div
+                        key={rack.tipType}
+                        style={{
+                          padding: '8px 10px',
+                          borderRadius: '7px',
+                          background: 'var(--soft)',
+                          border: '1px solid var(--line)',
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: '8px',
+                            marginBottom: '5px',
+                          }}
+                        >
+                          <div style={{ fontSize: '12.5px' }}>
+                            <strong>{rack.tipType.replace('ul', ' µL')}</strong>
+                            <span
+                              className="mono"
+                              style={{
+                                marginLeft: '7px',
+                                color: rack.remaining <= 15 ? 'var(--bad)' : 'var(--fg2)',
+                                fontWeight: rack.remaining <= 15 ? 700 : 500,
+                                fontVariantNumeric: 'tabular-nums',
+                              }}
+                            >
+                              {rack.remaining}/{rack.total}
+                              {rack.remaining <= 15 ? ' LOW' : ''}
+                            </span>
+                          </div>
+                          {confirming ? (
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11.5px' }}>
+                              <span style={{ color: 'var(--warn)', fontWeight: 600 }}>Refill?</span>
+                              <button
+                                type="button"
+                                className="btn sm pri"
+                                disabled={cmdBusy || needsPin}
+                                onClick={() => {
+                                  clearConfirm();
+                                  runCommand('reload_tip_rack', { tip_type: rack.tipType });
+                                }}
+                                style={{ padding: '2px 7px', fontSize: '11px' }}
+                              >
+                                Yes
+                              </button>
+                              <button
+                                type="button"
+                                className="btn sm"
+                                onClick={clearConfirm}
+                                style={{ padding: '2px 6px', fontSize: '11px' }}
+                              >
+                                Cancel
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn sm"
+                              disabled={cmdBusy || needsPin}
+                              onClick={() => armConfirm(confirmKey)}
+                              style={{ padding: '3px 8px', fontSize: '11.5px', whiteSpace: 'nowrap' }}
+                            >
+                              Mark Full (96)
+                            </button>
+                          )}
+                        </div>
+                        <div
+                          style={{
+                            height: '6px',
+                            borderRadius: '999px',
+                            background: 'var(--panel)',
+                            overflow: 'hidden',
+                            border: '1px solid var(--line2)',
+                          }}
+                        >
+                          <div
+                            style={{
+                              width: `${pct}%`,
+                              height: '100%',
+                              background: barColor,
+                              transition: 'width 0.25s ease',
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Partial rack skip controls */}
+                <div
+                  style={{
+                    marginTop: '10px',
+                    paddingTop: '10px',
+                    borderTop: '1px solid var(--line2)',
+                  }}
+                >
+                  <div style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--fg2)', marginBottom: '6px' }}>
+                    Skip missing tips on partial rack
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+                    <select
+                      aria-label="Popover tip rack type"
+                      value={skipTipType}
+                      onChange={(e) => setSkipTipType(e.target.value as '50ul' | '300ul' | '1000ul')}
+                      style={{
+                        height: '28px',
+                        padding: '0 6px',
+                        borderRadius: '6px',
+                        border: '1px solid var(--line)',
+                        background: 'var(--bg)',
+                        color: 'var(--fg)',
+                        fontSize: '12px',
+                      }}
+                    >
+                      <option value="50ul">50 µL</option>
+                      <option value="300ul">300 µL</option>
+                      <option value="1000ul">1000 µL</option>
+                    </select>
+                    <NumericInput
+                      min={1}
+                      max={96}
+                      value={skipTipCount}
+                      onChange={(v) => setSkipTipCount(v)}
+                      className="mono"
+                      style={{
+                        width: '60px',
+                        height: '28px',
+                        padding: '0 6px',
+                        borderRadius: '6px',
+                        border: '1px solid var(--line)',
+                        background: 'var(--bg)',
+                        color: 'var(--fg)',
+                        fontSize: '12px',
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={cmdBusy || needsPin}
+                      onClick={() =>
+                        runCommand('mark_tips_used', { tip_type: skipTipType, count: skipTipCount })
+                      }
+                      style={{ height: '28px', fontSize: '11.5px', whiteSpace: 'nowrap' }}
+                    >
+                      Skip {skipTipCount}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
           {activeRun && (
             <>
               <span aria-hidden="true" style={{ color: 'var(--line)' }}>·</span>
               <span className="robot-live-metric">
                 <span className="robot-live-metric-label">Vials</span>
-                <strong className="mono" style={{ color: 'var(--fg)' }}>
+                <strong className="mono" style={{ color: 'var(--fg)', fontVariantNumeric: 'tabular-nums' }}>
                   {activeRun.completedVials}/{activeRun.totalVials} ({activeRun.percentComplete}%)
                 </strong>
+                {runEtaInfo && (
+                  <span className="mono" style={{ color: 'var(--acc)', fontWeight: 600 }}>
+                    · {runEtaInfo.etaText}
+                  </span>
+                )}
               </span>
             </>
           )}
@@ -1530,18 +2162,7 @@ export const RobotView: React.FC = () => {
 
         {/* Bottom edge live progress / moving bar */}
         {(isHardwareMoving || dockProgressPct !== null) && (
-          <div
-            aria-hidden="true"
-            style={{
-              position: 'absolute',
-              left: 0,
-              right: 0,
-              bottom: 0,
-              height: '3px',
-              background: 'color-mix(in srgb, var(--line) 55%, transparent)',
-              overflow: 'hidden',
-            }}
-          >
+          <div className="robot-live-progress-clip" aria-hidden="true">
             {dockProgressPct !== null && !cmdBusy ? (
               <div
                 style={{
@@ -1759,6 +2380,7 @@ export const RobotView: React.FC = () => {
             onReleaseUsb={() => runCommand('disconnect_hardware')}
             onDropTip={() => runCommand('discard_tip')}
             onOpenHeightWizard={() => {
+              setManualToolTab('wizard');
               setWizardOpen(true);
               setRobotSubTab('manual');
             }}
@@ -1807,7 +2429,11 @@ export const RobotView: React.FC = () => {
                   id="robot-run-picker"
                   aria-label="Watching experiment file"
                   value={selectedRunPath}
-                  onChange={(e) => setSelectedRunPath(e.target.value)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    selectedRunPathRef.current = nextVal;
+                    setSelectedRunPath(nextVal);
+                  }}
                   className="mono"
                   style={{
                     maxWidth: '280px',
@@ -1822,9 +2448,12 @@ export const RobotView: React.FC = () => {
                 >
                   <option value="">Auto — follow live run (latest)</option>
                   {selectedRunPath &&
-                    !liveStatus.availableRuns.some(
-                      (r) => (r.fullPath || r.relativePath) === selectedRunPath || r.relativePath === selectedRunPath
-                    ) && (
+                    !liveStatus.availableRuns.some((r) => {
+                      const normSel = selectedRunPath.trim().replace(/\//g, '\\').toLowerCase();
+                      const normFull = (r.fullPath || '').trim().replace(/\//g, '\\').toLowerCase();
+                      const normRel = (r.relativePath || '').trim().replace(/\//g, '\\').toLowerCase();
+                      return normSel === normFull || normSel === normRel;
+                    }) && (
                       <option value={selectedRunPath}>{selectedRunPath}</option>
                     )}
                   {liveStatus.availableRuns.map((r) => {
@@ -1894,14 +2523,70 @@ export const RobotView: React.FC = () => {
                 />
                 <button
                   type="button"
-                  className="btn sm primary"
+                  className="btn sm pri"
                   disabled={watchPathBusy || !watchPathInput.trim()}
-                  onClick={handleAddWatchPath}
+                  onClick={() => handleAddWatchPath()}
                   style={{ whiteSpace: 'nowrap', height: '30px' }}
                 >
                   {watchPathBusy ? 'Updating…' : 'Watch path'}
                 </button>
               </div>
+              {recentWatchPaths.length > 0 && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
+                  <span style={{ fontSize: '11px', color: 'var(--mut)', fontWeight: 600 }}>Recent paths:</span>
+                  {recentWatchPaths.map((rp) => {
+                    const shortLabel = rp.length > 44 ? `…${rp.slice(-42)}` : rp;
+                    return (
+                      <span
+                        key={rp}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '4px',
+                          borderRadius: '5px',
+                          border: '1px solid var(--line)',
+                          background: 'var(--panel)',
+                          padding: '2px 6px',
+                        }}
+                      >
+                        <button
+                          type="button"
+                          className="mono"
+                          disabled={watchPathBusy}
+                          onClick={() => handleAddWatchPath(rp)}
+                          title={`Re-watch ${rp}`}
+                          style={{
+                            background: 'none',
+                            border: 'none',
+                            padding: 0,
+                            cursor: 'pointer',
+                            color: 'var(--fg)',
+                            fontSize: '11px',
+                          }}
+                        >
+                          {shortLabel}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => forgetRecentWatchPath(rp)}
+                          aria-label={`Forget ${rp}`}
+                          style={{
+                            background: 'none',
+                            border: 'none',
+                            color: 'var(--mut)',
+                            cursor: 'pointer',
+                            padding: 0,
+                            lineHeight: 1,
+                            fontSize: '13px',
+                          }}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
               {liveStatus?.watchedFolders && liveStatus.watchedFolders.length > 0 && (
                 <div style={{ fontSize: '11px', color: 'var(--muted)' }}>
                   Scanning on Robot PC:{' '}
@@ -2010,8 +2695,21 @@ export const RobotView: React.FC = () => {
                       </span>
                     ) : null}
                   </span>
-                  <span className="mono" style={{ fontWeight: 700 }}>
-                    {activeRun.percentComplete}%
+                  <span
+                    className="mono"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
+                  >
+                    {runEtaInfo && (
+                      <span style={{ color: 'var(--acc)', fontWeight: 600, fontSize: '12px' }}>
+                        {runEtaInfo.etaText} · {runEtaInfo.paceText}
+                      </span>
+                    )}
+                    <strong style={{ fontWeight: 700 }}>{activeRun.percentComplete}%</strong>
                   </span>
                 </div>
                 <div
@@ -2051,74 +2749,209 @@ export const RobotView: React.FC = () => {
                 )}
               </div>
 
-              {/* Live vial map */}
-              {activeRun.wellStates.length > 0 && (
-                <div style={{ marginBottom: '14px' }}>
-                  <div
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      fontSize: '11.5px',
-                      color: 'var(--mut)',
-                      marginBottom: '6px',
-                    }}
-                  >
-                    <span>Plate vials ({activeRun.wellStates.length} shown)</span>
-                    <span>Green = done · Amber = filling · Grey = waiting</span>
-                  </div>
-                  <div
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns:
-                        activeRun.wellStates.length === 96 || activeRun.wellStates.length === 48
-                          ? 'repeat(12, minmax(0, 1fr))'
-                          : 'repeat(9, minmax(0, 1fr))',
-                      gap: '4px',
-                    }}
-                  >
-                    {activeRun.wellStates.map((ws, idx) => {
-                      const bg =
-                        ws === 'completed'
-                          ? 'var(--ok)'
-                          : ws === 'in_progress'
-                          ? 'var(--warn)'
-                          : 'var(--soft)';
-                      const fg =
-                        ws === 'completed' || ws === 'in_progress' ? '#ffffff' : 'var(--mut)';
-                      const detailLabel =
-                        activeRun.wellDetails && activeRun.wellDetails[idx]
-                          ? activeRun.wellDetails[idx]
-                          : ws === 'completed'
-                          ? 'Finished'
-                          : ws === 'in_progress'
-                          ? 'Currently being pipetted'
-                          : 'Waiting';
-                      return (
-                        <div
-                          key={idx}
-                          title={`Vial ${idx}: ${detailLabel}`}
-                          className="mono"
-                          style={{
-                            height: '22px',
-                            borderRadius: '4px',
-                            background: bg,
-                            color: fg,
-                            border: '1px solid var(--line2)',
-                            fontSize: '10px',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            fontWeight: 600,
-                          }}
-                        >
-                          {idx}
+              {/* Live clickable vial map + inline Vial Inspector Strip */}
+              {activeRun.wellStates.length > 0 && (() => {
+                const vialCols =
+                  activeRun.wellStates.length === 96 || activeRun.wellStates.length === 48 ? 12 : 9;
+                const inspectedIdx =
+                  selectedVialIdx !== null && selectedVialIdx < activeRun.wellStates.length
+                    ? selectedVialIdx
+                    : null;
+                const inspectedState = inspectedIdx !== null ? activeRun.wellStates[inspectedIdx] : null;
+                const inspectedDetail =
+                  inspectedIdx !== null
+                    ? activeRun.wellDetails?.[inspectedIdx] ||
+                      (inspectedState === 'completed'
+                        ? 'Finished'
+                        : inspectedState === 'in_progress'
+                        ? 'Currently being pipetted'
+                        : 'Waiting')
+                    : '';
+                const inspectedRecipe =
+                  inspectedIdx !== null && activeRun.wellRecipes
+                    ? activeRun.wellRecipes[inspectedIdx] || []
+                    : [];
+                const inspectedPlateId =
+                  inspectedIdx !== null
+                    ? vialCols === 12
+                      ? 0
+                      : Math.min(2, Math.floor(inspectedIdx / 54))
+                    : 0;
+                const inspectedSlotId =
+                  inspectedIdx !== null
+                    ? vialCols === 12
+                      ? inspectedIdx
+                      : inspectedIdx % 54
+                    : 0;
+                const inspectedLabel =
+                  inspectedIdx !== null
+                    ? vialCols === 9 && activeRun.wellStates.length > 54
+                      ? `Plate ${inspectedPlateId} · ${formatSimWellName(inspectedSlotId, 9)}`
+                      : formatSimWellName(inspectedIdx, vialCols)
+                    : '';
+                return (
+                  <div style={{ marginBottom: '14px' }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        fontSize: '11.5px',
+                        color: 'var(--mut)',
+                        marginBottom: '6px',
+                        flexWrap: 'wrap',
+                        gap: '6px',
+                      }}
+                    >
+                      <span>Plate vials ({activeRun.wellStates.length} shown · click any vial to inspect)</span>
+                      <span>Green = done · Amber = filling · Grey = waiting</span>
+                    </div>
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: `repeat(${vialCols}, minmax(0, 1fr))`,
+                        gap: '4px',
+                      }}
+                    >
+                      {activeRun.wellStates.map((ws, idx) => {
+                        const bg =
+                          ws === 'completed'
+                            ? 'var(--ok)'
+                            : ws === 'in_progress'
+                            ? 'var(--warn)'
+                            : 'var(--soft)';
+                        const fg =
+                          ws === 'completed' || ws === 'in_progress' ? '#ffffff' : 'var(--mut)';
+                        const detailLabel =
+                          activeRun.wellDetails && activeRun.wellDetails[idx]
+                            ? activeRun.wellDetails[idx]
+                            : ws === 'completed'
+                            ? 'Finished'
+                            : ws === 'in_progress'
+                            ? 'Currently being pipetted'
+                            : 'Waiting';
+                        const wellName =
+                          vialCols === 9 && activeRun.wellStates.length > 54
+                            ? `P${Math.floor(idx / 54)} ${formatSimWellName(idx % 54, 9)}`
+                            : formatSimWellName(idx, vialCols);
+                        const isSelected = inspectedIdx === idx;
+                        return (
+                          <button
+                            key={idx}
+                            type="button"
+                            title={`${wellName} (#${idx}): ${detailLabel}`}
+                            className="mono robot-vial-btn"
+                            data-selected={isSelected ? 'true' : undefined}
+                            aria-pressed={isSelected}
+                            onClick={() => setSelectedVialIdx((cur) => (cur === idx ? null : idx))}
+                            style={{
+                              height: '22px',
+                              borderRadius: '4px',
+                              background: bg,
+                              color: fg,
+                              border: '1px solid var(--line2)',
+                              fontSize: '10px',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              fontWeight: 600,
+                            }}
+                          >
+                            {idx}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {inspectedIdx !== null && (
+                      <div className="robot-vial-inspector" role="region" aria-label={`Vial ${inspectedIdx} details`}>
+                        <div style={{ minWidth: 0, flex: '1 1 200px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                            <strong className="mono" style={{ fontSize: '13px', color: 'var(--fg)' }}>
+                              {inspectedLabel} · #{inspectedIdx}
+                            </strong>
+                            <span
+                              style={{
+                                fontSize: '11.5px',
+                                fontWeight: 700,
+                                color:
+                                  inspectedState === 'completed'
+                                    ? 'var(--ok)'
+                                    : inspectedState === 'in_progress'
+                                    ? 'var(--warn)'
+                                    : 'var(--mut)',
+                              }}
+                            >
+                              {inspectedState === 'completed'
+                                ? 'Finished'
+                                : inspectedState === 'in_progress'
+                                ? 'Filling now'
+                                : 'Waiting'}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: '12px', color: 'var(--fg2)', marginTop: '3px' }}>
+                            {inspectedDetail}
+                          </div>
+                          {inspectedRecipe.length > 0 && (
+                            <div
+                              className="mono"
+                              style={{
+                                fontSize: '11.5px',
+                                color: 'var(--mut)',
+                                marginTop: '4px',
+                                lineHeight: 1.45,
+                              }}
+                            >
+                              {inspectedRecipe
+                                .map((item) => `${item.substance}: ${item.volumeUl} µL`)
+                                .join(' · ')}
+                            </div>
+                          )}
                         </div>
-                      );
-                    })}
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className="btn sm pri"
+                            disabled={motionGated}
+                            title={
+                              needsPin
+                                ? 'Enter Control PIN in top bar first'
+                                : needsConnect || needsHome
+                                ? 'Connect & Home robot before moving arm'
+                                : `Move gantry over ${inspectedLabel}`
+                            }
+                            onClick={() => {
+                              if (vialCols === 12) {
+                                runCommand('move_to_plate_well', {
+                                  plate_id: 0,
+                                  well_index: inspectedIdx,
+                                });
+                              } else {
+                                runCommand('move_to_container', {
+                                  plate_id: inspectedPlateId,
+                                  container_id: inspectedSlotId,
+                                });
+                              }
+                            }}
+                            style={{ whiteSpace: 'nowrap' }}
+                          >
+                            Move Over Vial
+                          </button>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => setSelectedVialIdx(null)}
+                            aria-label="Close vial inspector"
+                            style={{ padding: '4px 6px' }}
+                          >
+                            <X size={13} />
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {/* Per-reagent bars */}
               {activeRun.substances.length > 0 && (
@@ -2331,15 +3164,35 @@ export const RobotView: React.FC = () => {
                         <strong>{rack.remaining}</strong> / {rack.total} tips left
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      className="btn sm"
-                      disabled={cmdBusy}
-                      onClick={() => runCommand('reload_tip_rack', { tip_type: rack.tipType })}
-                      title={`Reset ${rack.tipType} rack to 96/96 full`}
-                    >
-                      Mark Full (96)
-                    </button>
+                    {pendingConfirmKey === `reload_card_${rack.tipType}` ? (
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px' }}>
+                        <span style={{ color: 'var(--warn)', fontWeight: 600 }}>Reset to 96?</span>
+                        <button
+                          type="button"
+                          className="btn sm pri"
+                          disabled={cmdBusy || needsPin}
+                          onClick={() => {
+                            clearConfirm();
+                            runCommand('reload_tip_rack', { tip_type: rack.tipType });
+                          }}
+                        >
+                          Yes
+                        </button>
+                        <button type="button" className="btn sm" onClick={clearConfirm}>
+                          Cancel
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={cmdBusy || needsPin}
+                        onClick={() => armConfirm(`reload_card_${rack.tipType}`)}
+                        title={`Reset ${rack.tipType} rack to 96/96 full`}
+                      >
+                        Mark Full (96)
+                      </button>
+                    )}
                   </div>
 
                   <div
@@ -2528,26 +3381,1416 @@ export const RobotView: React.FC = () => {
       {/* =================================================================== */}
       {/* TAB 4: MANUAL & TOOLS (Simulator + Jog + Wizard + Deck + Transfer)  */}
       {/* =================================================================== */}
-      {robotSubTab === 'manual' && (
-        <>
-          {simMode ? (
-            <RobotSimulatorStage
-              snapshot={simSnapshot}
-              speed={simSpeed}
-              onChangeSpeed={setSimSpeed}
-              hasPlannedRun={Boolean(run && run.rows && run.rows.length > 0)}
-              replayingPlan={replayingPlan}
-              replayProgress={replayProgress}
-              onStartPlanReplay={handleStartPlanReplay}
-              onStopPlanReplay={handleStopPlanReplay}
-              onResetDeck={handleResetSimDeck}
-              onClearLog={handleClearSimLog}
-              onSelectDeckSlot={(pl, sl) => {
-                setTargetPlate(pl);
-                setTargetSlot(sl);
+      {robotSubTab === 'manual' && (() => {
+        const jogSign = flipJogAxes ? -1 : 1;
+        const lowZJogBlocked = isLowZ && jogStepMm > 10;
+
+        const manualWorkspaceCard = (
+          <div className="card" style={{ marginBottom: '20px', minWidth: 0 }}>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'flex-start',
+                gap: '12px',
+                flexWrap: 'wrap',
+                marginBottom: '12px',
               }}
-            />
-          ) : (
+            >
+              <div>
+                <h2 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <Wrench size={18} />
+                  Robot Commands &amp; Bench Tools
+                </h2>
+                <p className="sub" style={{ margin: '2px 0 0 0' }}>
+                  Everyday controls replicated from <span className="mono">pipetter.py</span>,{' '}
+                  <span className="mono">zeus.py</span>, and <span className="mono">breadboard.py</span>.
+                </p>
+              </div>
+
+              {/* Right side: Phone Remote launcher + subtle PIN status (no duplicate input) */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                {!simMode && hw?.pinProtected && (
+                  controlPin.trim() ? (
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '4px',
+                        fontSize: '12px',
+                        fontWeight: 600,
+                        color: 'var(--ok)',
+                      }}
+                    >
+                      <Unlock size={13} />
+                      <span>PIN unlocked</span>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={focusPinInput}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '5px',
+                        color: 'var(--warn)',
+                        borderColor: 'color-mix(in srgb, var(--warn) 60%, var(--line))',
+                      }}
+                    >
+                      <Lock size={13} />
+                      <span>Enter PIN</span>
+                    </button>
+                  )
+                )}
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => setRemoteOpen(true)}
+                  title="Open large thumb-friendly remote for holding a phone at the fume hood"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', whiteSpace: 'nowrap' }}
+                >
+                  <Smartphone size={13} />
+                  <span>Phone Remote</span>
+                </button>
+              </div>
+            </div>
+
+            {/* 4-Way Segmented Tool Switcher */}
+            <div className="robot-manual-tabs" role="tablist" aria-label="Manual robot tools">
+              {(
+                [
+                  { id: 'jog', label: 'Jog & Controls' },
+                  { id: 'transfer', label: 'Transfers' },
+                  { id: 'calibrate', label: 'Plate Setup' },
+                  {
+                    id: 'wizard',
+                    label:
+                      calibrationBottles.length > 0
+                        ? `Bottle Z Wizard (${measuredBottleCount}/${calibrationBottles.length})`
+                        : 'Bottle Z Wizard',
+                  },
+                ] as const
+              ).map((tab) => {
+                const active = manualToolTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    className={`robot-manual-tab-btn${active ? ' active' : ''}`}
+                    onClick={() => {
+                      setManualToolTab(tab.id);
+                      if (tab.id === 'wizard') setWizardOpen(true);
+                    }}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Live Queued / Running Command State Banner */}
+            {liveStatus?.activeCommand &&
+              (liveStatus.activeCommand.state === 'queued' || liveStatus.activeCommand.state === 'running') && (
+                <div
+                  style={{
+                    marginBottom: '12px',
+                    padding: '9px 12px',
+                    borderRadius: '8px',
+                    background: 'color-mix(in srgb, var(--acc) 10%, var(--panel))',
+                    border: '1px solid color-mix(in srgb, var(--acc) 45%, var(--line))',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '10px',
+                    flexWrap: 'wrap',
+                    fontSize: '12.5px',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <strong
+                      style={{
+                        fontSize: '11.5px',
+                        textTransform: 'uppercase',
+                        color: liveStatus.activeCommand.state === 'running' ? 'var(--ok)' : 'var(--warn)',
+                      }}
+                    >
+                      {liveStatus.activeCommand.state === 'running' ? 'Running on Robot' : 'Queued'}
+                    </strong>
+                    <span>· {liveStatus.activeCommand.description || liveStatus.activeCommand.command}</span>
+                  </div>
+                  {liveStatus.activeCommand.state === 'queued' && (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => handleCancelQueuedCommand(liveStatus.activeCommand!.id)}
+                      style={{
+                        color: 'var(--bad)',
+                        borderColor: 'color-mix(in srgb, var(--bad) 55%, var(--line))',
+                      }}
+                    >
+                      Cancel Queued
+                    </button>
+                  )}
+                </div>
+              )}
+
+            {/* Unified Readiness & 1-Click Recovery Strip */}
+            {(needsPin || needsConnect || needsHome) && (
+              <div
+                style={{
+                  marginBottom: '12px',
+                  padding: '9px 12px',
+                  borderRadius: '8px',
+                  background: 'color-mix(in srgb, var(--warn) 10%, var(--panel))',
+                  border: '1px solid color-mix(in srgb, var(--warn) 50%, var(--line))',
+                  fontSize: '12px',
+                  color: 'var(--fg)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '10px',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 240px' }}>
+                  <AlertTriangle size={14} style={{ color: 'var(--warn)', flexShrink: 0 }} />
+                  <span>
+                    {needsPin
+                      ? 'Motion controls are locked until you enter your Control PIN in the top status bar.'
+                      : needsConnect
+                      ? 'Robot USB is disconnected. Confirm no tip is attached, then connect and home before moving.'
+                      : 'Robot is connected but not homed yet. Confirm no tip is attached, then home X/Y to unlock motion.'}
+                  </span>
+                </div>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                  {needsPin && (
+                    <button type="button" className="btn sm pri" onClick={focusPinInput}>
+                      Enter PIN
+                    </button>
+                  )}
+                  {!needsPin && (needsConnect || needsHome) && (
+                    <button
+                      type="button"
+                      className="btn sm pri"
+                      disabled={cmdBusy}
+                      onClick={() => runCommand('init_hardware')}
+                    >
+                      Connect &amp; Home
+                    </button>
+                  )}
+                  {!needsPin && needsHome && (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={cmdBusy}
+                      onClick={() => runCommand('recover_and_home')}
+                    >
+                      Recover &amp; Re-Home
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* TOOL TAB 1: JOG & CONTROLS */}
+            {manualToolTab === 'jog' && (
+              <>
+                <div
+                  className="robot-cmd-grid"
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: simMode
+                      ? 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))'
+                      : 'repeat(auto-fit, minmax(min(100%, 300px), 1fr))',
+                    gap: '14px',
+                  }}
+                >
+                  {/* Group A: Safety & Homing (no duplicate Software Stop) */}
+                  <div
+                    style={{
+                      padding: '12px 14px',
+                      borderRadius: '8px',
+                      background: 'var(--soft)',
+                      border: '1px solid var(--line)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontWeight: 700,
+                        fontSize: '13px',
+                        marginBottom: '8px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                      }}
+                    >
+                      <Home size={14} />
+                      <span>Safety, Homing &amp; Parking</span>
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
+                      <button
+                        type="button"
+                        className="btn sm pri"
+                        disabled={cmdBusy || needsPin}
+                        onClick={() => runCommand('init_hardware')}
+                      >
+                        Connect &amp; Home
+                      </button>
+
+                      {/* Two-tap confirmed Release USB */}
+                      {pendingConfirmKey === 'confirm_release_usb' ? (
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                            fontSize: '11.5px',
+                            padding: '2px 6px',
+                            borderRadius: '6px',
+                            background: 'var(--panel)',
+                            border: '1px solid color-mix(in srgb, var(--warn) 55%, var(--line))',
+                          }}
+                        >
+                          <span style={{ color: 'var(--warn)', fontWeight: 600 }}>Release USB?</span>
+                          <button
+                            type="button"
+                            className="btn sm pri"
+                            disabled={cmdBusy || needsPin}
+                            onClick={() => {
+                              clearConfirm();
+                              runCommand('disconnect_hardware');
+                            }}
+                            style={{ padding: '2px 7px', fontSize: '11px' }}
+                          >
+                            Yes
+                          </button>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={clearConfirm}
+                            style={{ padding: '2px 6px', fontSize: '11px' }}
+                          >
+                            Cancel
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={cmdBusy || needsPin}
+                          onClick={() => armConfirm('confirm_release_usb')}
+                          title="Close the helper's USB & CAN connection so main.py or diluter.py can use the robot without a COM port busy error"
+                          style={
+                            hw?.connected
+                              ? {
+                                  borderColor: 'color-mix(in srgb, var(--warn) 60%, var(--line))',
+                                  color: 'var(--warn)',
+                                  fontWeight: 600,
+                                }
+                              : undefined
+                          }
+                        >
+                          Release USB (for main.py)
+                        </button>
+                      )}
+
+                      {hw?.connected && hw.idleSecondsRemaining != null && (
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                            fontSize: '11.5px',
+                            color: 'var(--mut)',
+                            padding: '0 4px',
+                          }}
+                          title="If no robot button is clicked before this timer reaches zero, USB ports are released automatically so main.py never hits a port-busy error."
+                        >
+                          <Clock size={12} />
+                          <span>Auto-free in {formatCountdown(hw.idleSecondsRemaining)}</span>
+                        </span>
+                      )}
+
+                      {/* Two-tap Home X/Y guard when a tip is currently mounted */}
+                      {pendingConfirmKey === 'confirm_home_xy_tip' ? (
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                            fontSize: '11.5px',
+                            padding: '2px 6px',
+                            borderRadius: '6px',
+                            background: 'var(--panel)',
+                            border: '1px solid color-mix(in srgb, var(--warn) 55%, var(--line))',
+                          }}
+                        >
+                          <span style={{ color: 'var(--warn)', fontWeight: 600 }}>Tip on — Home?</span>
+                          <button
+                            type="button"
+                            className="btn sm pri"
+                            disabled={cmdBusy || needsPin}
+                            onClick={() => {
+                              clearConfirm();
+                              runCommand('home_xy');
+                            }}
+                            style={{ padding: '2px 7px', fontSize: '11px' }}
+                          >
+                            Yes
+                          </button>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={clearConfirm}
+                            style={{ padding: '2px 6px', fontSize: '11px' }}
+                          >
+                            Cancel
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={cmdBusy || needsPin || needsConnect}
+                          onClick={() => {
+                            if (hw?.currentTip) {
+                              armConfirm('confirm_home_xy_tip');
+                            } else {
+                              runCommand('home_xy');
+                            }
+                          }}
+                        >
+                          Home X/Y
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={cmdBusy || needsPin}
+                        onClick={() => runCommand('recover_and_home')}
+                        title="Safe 1-click recovery after a stop or alarm: clears GRBL alarm, lifts Z to safe traverse height, and re-homes X/Y"
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                      >
+                        <RotateCcw size={12} />
+                        <span>Recover &amp; Re-Home</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={cmdBusy || needsPin || needsConnect}
+                        onClick={() => runCommand('move_z_traverse')}
+                      >
+                        Lift Arm Safe
+                      </button>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={motionGated}
+                        onClick={() => runCommand('move_idle')}
+                      >
+                        Park Arm
+                      </button>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={cmdBusy || needsPin || needsConnect}
+                        onClick={() => runCommand('kill_alarm')}
+                      >
+                        Clear Alarm
+                      </button>
+                    </div>
+                    <div style={{ marginTop: '6px', fontSize: '11px', color: 'var(--mut)' }}>
+                      Use <strong>Software Stop</strong> in the top sticky bar anytime to halt active moves within ~0.5 s.
+                    </div>
+                  </div>
+
+                  {/* Group B: Tips */}
+                  <div
+                    style={{
+                      padding: '12px 14px',
+                      borderRadius: '8px',
+                      background: 'var(--soft)',
+                      border: '1px solid var(--line)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontWeight: 700,
+                        fontSize: '13px',
+                        marginBottom: '8px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                      }}
+                    >
+                      <FlaskConical size={14} />
+                      <span>Pipette Tips</span>
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                      {(['50ul', '300ul', '1000ul'] as const).map((tt) => (
+                        <button
+                          key={tt}
+                          type="button"
+                          className="btn sm"
+                          disabled={motionGated}
+                          onClick={() => runCommand('pick_tip', { tip_type: tt })}
+                        >
+                          Pick {tt.replace('ul', ' µL')}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={cmdBusy || needsPin || needsConnect}
+                        onClick={() => runCommand('discard_tip')}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                      >
+                        <Trash2 size={13} />
+                        <span>Drop Tip</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={cmdBusy || needsPin || needsConnect}
+                        onClick={() => runCommand('check_tip_status')}
+                      >
+                        Check Tip Sensor
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Group C: Move to Deck Position + Deck-True XY Jog */}
+                  <div
+                    style={{
+                      padding: '12px 14px',
+                      borderRadius: '8px',
+                      background: 'var(--soft)',
+                      border: '1px solid var(--line)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontWeight: 700,
+                        fontSize: '13px',
+                        marginBottom: '8px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '6px',
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                        <Move size={14} />
+                        <span>Move Arm to Deck &amp; Jog</span>
+                      </span>
+                      <span style={{ fontSize: '11px', fontWeight: 500, color: 'var(--mut)' }}>
+                        {hw?.deckLayoutLive
+                          ? 'Live from breadboard.py'
+                          : `${profile.pipetterName} layout`}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', marginBottom: '8px' }}>
+                      <select
+                        value={targetPlate}
+                        onChange={(e) => setTargetPlate(Number(e.target.value))}
+                        style={{
+                          height: '30px',
+                          padding: '0 8px',
+                          borderRadius: '6px',
+                          border: '1px solid var(--line)',
+                          background: 'var(--panel)',
+                          color: 'var(--fg)',
+                          fontSize: '12px',
+                        }}
+                      >
+                        {activeDeckLayout.map((pl) => (
+                          <option key={pl.plateId} value={pl.plateId} disabled={pl.slotCount <= 0}>
+                            {pl.label}
+                          </option>
+                        ))}
+                      </select>
+                      <NumericInput
+                        min={0}
+                        max={maxSlotForPlate}
+                        value={targetSlot}
+                        onChange={(v) => setTargetSlot(v)}
+                        className="mono"
+                        title={`Slot 0 to ${maxSlotForPlate}`}
+                        style={{
+                          width: '62px',
+                          height: '30px',
+                          padding: '0 8px',
+                          borderRadius: '6px',
+                          border: '1px solid var(--line)',
+                          background: 'var(--panel)',
+                          color: 'var(--fg)',
+                          fontSize: '12px',
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn sm pri"
+                        disabled={motionGated}
+                        onClick={() =>
+                          runCommand('move_to_container', { plate_id: targetPlate, container_id: targetSlot })
+                        }
+                      >
+                        Move Here
+                      </button>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={motionGated}
+                        onClick={() => runCommand('move_to_trash')}
+                      >
+                        Trash
+                      </button>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={motionGated}
+                        onClick={() => runCommand('move_to_balance')}
+                      >
+                        Balance
+                      </button>
+                    </div>
+
+                    {/* Deck-True Relative XY Jog (matches front-facing Robowski gantry) */}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: '11.5px', color: 'var(--mut)' }}>Nudge:</span>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={motionGated || lowZJogBlocked}
+                        onClick={() =>
+                          runCommand('move_xy_rel', {
+                            dx: jogStepMm * jogSign,
+                            dy: 0,
+                            allow_low_z: jogStepMm <= 10,
+                          })
+                        }
+                        title={`Move Left (X ${jogSign > 0 ? '+' : '-'}${jogStepMm} mm)`}
+                      >
+                        <ArrowLeft size={12} /> Left
+                      </button>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={motionGated || lowZJogBlocked}
+                        onClick={() =>
+                          runCommand('move_xy_rel', {
+                            dx: -jogStepMm * jogSign,
+                            dy: 0,
+                            allow_low_z: jogStepMm <= 10,
+                          })
+                        }
+                        title={`Move Right (X ${jogSign > 0 ? '-' : '+'}${jogStepMm} mm)`}
+                      >
+                        Right <ArrowRight size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={motionGated || lowZJogBlocked}
+                        onClick={() =>
+                          runCommand('move_xy_rel', {
+                            dx: 0,
+                            dy: jogStepMm * jogSign,
+                            allow_low_z: jogStepMm <= 10,
+                          })
+                        }
+                        title={`Move Back (Y ${jogSign > 0 ? '+' : '-'}${jogStepMm} mm)`}
+                      >
+                        <ArrowUp size={12} /> Back
+                      </button>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={motionGated || lowZJogBlocked}
+                        onClick={() =>
+                          runCommand('move_xy_rel', {
+                            dx: 0,
+                            dy: -jogStepMm * jogSign,
+                            allow_low_z: jogStepMm <= 10,
+                          })
+                        }
+                        title={`Move Front (Y ${jogSign > 0 ? '-' : '+'}${jogStepMm} mm)`}
+                      >
+                        <ArrowDown size={12} /> Front
+                      </button>
+                      <select
+                        aria-label="XY jog step size"
+                        value={jogStepMm}
+                        onChange={(e) =>
+                          setJogStepMm(Number(e.target.value) as 0.5 | 1 | 2 | 5 | 10 | 20)
+                        }
+                        style={{
+                          height: '28px',
+                          padding: '0 6px',
+                          borderRadius: '6px',
+                          border: '1px solid var(--line)',
+                          background: 'var(--panel)',
+                          color: 'var(--fg)',
+                          fontSize: '11.5px',
+                        }}
+                      >
+                        <option value={0.5}>0.5 mm</option>
+                        <option value={1}>1 mm</option>
+                        <option value={2}>2 mm</option>
+                        <option value={5}>5 mm</option>
+                        <option value={10}>10 mm</option>
+                        <option value={20}>20 mm</option>
+                      </select>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        onClick={() => setFlipJogAxes((v) => !v)}
+                        title="Invert XY jog directions if you stand behind the robot"
+                        style={{
+                          fontSize: '11px',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '4px',
+                          borderColor: flipJogAxes ? 'var(--acc)' : undefined,
+                          color: flipJogAxes ? 'var(--acc)' : undefined,
+                        }}
+                      >
+                        <Compass size={12} />
+                        <span>{flipJogAxes ? 'Flipped' : 'Flip Axes'}</span>
+                      </button>
+                    </div>
+                    {isLowZ && (
+                      <div
+                        style={{
+                          marginTop: '6px',
+                          fontSize: '11.5px',
+                          color: 'var(--warn)',
+                          fontWeight: 600,
+                        }}
+                      >
+                        LOW Z ({liveZ}) — max 10 mm nudge allowed
+                        {lowZJogBlocked ? '. Choose ≤ 10 mm or click Lift Arm Safe first.' : '.'}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Group D: Manual Z Height & Balance */}
+                  <div
+                    style={{
+                      padding: '12px 14px',
+                      borderRadius: '8px',
+                      background: 'var(--soft)',
+                      border: '1px solid var(--line)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontWeight: 700,
+                        fontSize: '13px',
+                        marginBottom: '8px',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '8px',
+                      }}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                        <Scale size={14} />
+                        <span>Manual Z Height &amp; Balance</span>
+                      </span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => setKeyboardMode((v) => !v)}
+                          title="Use keyboard ↑ / ↓ arrow keys to nudge tip height while watching the vial"
+                          style={{
+                            fontSize: '11px',
+                            padding: '2px 7px',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                            borderColor: keyboardMode ? 'var(--acc)' : undefined,
+                            color: keyboardMode ? 'var(--acc)' : undefined,
+                            background: keyboardMode
+                              ? 'color-mix(in srgb, var(--acc) 10%, var(--panel))'
+                              : undefined,
+                          }}
+                        >
+                          <Keyboard size={12} />
+                          <span>{keyboardMode ? 'Keys ON' : 'Keyboard'}</span>
+                        </button>
+                        {hw?.currentZ != null && (
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => copyText(String(hw.currentZ), `Z = ${hw.currentZ}`)}
+                            title="Click to copy current Z height for Excel"
+                            style={{ fontSize: '11px', padding: '2px 7px' }}
+                          >
+                            Z = <span className="mono">{hw.currentZ}</span> · Copy
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Gradual Z Up / Down buttons for touching liquid surface manually */}
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', marginBottom: '8px' }}>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={motionGated}
+                        onClick={() => runCommand('move_z_rel', { dz: -zStepUnits })}
+                        title={`Raise tip up by ${zStepUnits / 10} mm`}
+                      >
+                        <ArrowUp size={12} /> Raise
+                      </button>
+                      <button
+                        type="button"
+                        className="btn sm pri"
+                        disabled={motionGated}
+                        onClick={() => runCommand('move_z_rel', { dz: zStepUnits })}
+                        title={`Lower tip down toward liquid by ${zStepUnits / 10} mm`}
+                      >
+                        <ArrowDown size={12} /> Lower
+                      </button>
+                      <select
+                        aria-label="Z step size"
+                        value={zStepUnits}
+                        onChange={(e) => setZStepUnits(Number(e.target.value) as 10 | 50 | 100)}
+                        style={{
+                          height: '30px',
+                          padding: '0 6px',
+                          borderRadius: '6px',
+                          border: '1px solid var(--line)',
+                          background: 'var(--panel)',
+                          color: 'var(--fg)',
+                          fontSize: '12px',
+                        }}
+                      >
+                        <option value={10}>Step: 1 mm (10)</option>
+                        <option value={50}>Step: 5 mm (50)</option>
+                        <option value={100}>Step: 10 mm (100)</option>
+                      </select>
+                      <NumericInput
+                        aria-label="Go to Z height"
+                        min={500}
+                        max={2200}
+                        step={10}
+                        value={targetZInput}
+                        onChange={(v) => setTargetZInput(v)}
+                        className="mono"
+                        title="Target Z height (880 = safe travel, 2180 = bottle bottom)"
+                        style={{
+                          width: '70px',
+                          height: '30px',
+                          padding: '0 6px',
+                          borderRadius: '6px',
+                          border: '1px solid var(--line)',
+                          background: 'var(--panel)',
+                          color: 'var(--fg)',
+                          fontSize: '12px',
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={motionGated}
+                        onClick={() => runCommand('move_z', { z: targetZInput })}
+                      >
+                        Go Z
+                      </button>
+                    </div>
+
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={cmdBusy || needsPin || needsConnect}
+                        onClick={() => runCommand('read_instrument_status')}
+                      >
+                        Read Z &amp; Status
+                      </button>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={motionGated}
+                        onClick={() => runCommand('balance_door_open')}
+                      >
+                        Open Door
+                      </button>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={motionGated}
+                        onClick={() => runCommand('balance_door_close')}
+                      >
+                        Close Door
+                      </button>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={motionGated}
+                        onClick={() => runCommand('balance_tare')}
+                      >
+                        Tare
+                      </button>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={motionGated}
+                        onClick={() => runCommand('balance_read')}
+                      >
+                        Read Weight
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Active Keyboard Mode Banner */}
+                {keyboardMode && (
+                  <div
+                    style={{
+                      marginTop: '12px',
+                      padding: '9px 12px',
+                      borderRadius: '8px',
+                      background: 'color-mix(in srgb, var(--acc) 10%, var(--panel))',
+                      border: '1px solid color-mix(in srgb, var(--acc) 55%, var(--line))',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: '10px',
+                      flexWrap: 'wrap',
+                      fontSize: '12px',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                      <Keyboard size={15} style={{ color: 'var(--acc)' }} />
+                      <strong>Keyboard Mode ON</strong>
+                      <span style={{ color: 'var(--fg2)' }}>
+                        <kbd style={{ padding: '1px 5px', border: '1px solid var(--line)', borderRadius: '4px', background: 'var(--panel)' }}>↑</kbd>{' '}
+                        Raise ·{' '}
+                        <kbd style={{ padding: '1px 5px', border: '1px solid var(--line)', borderRadius: '4px', background: 'var(--panel)' }}>↓</kbd>{' '}
+                        Lower ({zStepUnits / 10} mm) ·{' '}
+                        <kbd style={{ padding: '1px 5px', border: '1px solid var(--line)', borderRadius: '4px', background: 'var(--panel)' }}>1</kbd>/
+                        <kbd style={{ padding: '1px 5px', border: '1px solid var(--line)', borderRadius: '4px', background: 'var(--panel)' }}>2</kbd>/
+                        <kbd style={{ padding: '1px 5px', border: '1px solid var(--line)', borderRadius: '4px', background: 'var(--panel)' }}>3</kbd>{' '}
+                        Step 1/5/10 mm ·{' '}
+                        <kbd style={{ padding: '1px 5px', border: '1px solid var(--line)', borderRadius: '4px', background: 'var(--panel)' }}>Space</kbd>{' '}
+                        Lift Safe
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => setKeyboardMode(false)}
+                      style={{ fontSize: '11.5px' }}
+                    >
+                      Turn Off (Esc)
+                    </button>
+                  </div>
+                )}
+
+                {/* Clickable Breadboard Deck Map — hidden in Simulation Mode since the pinned Virtual Deck is already visible */}
+                {!simMode && (
+                  <ClickableDeckMap
+                    run={run}
+                    deckLayout={activeDeckLayout}
+                    measuredSurfaceZ={state.measuredSurfaceZ}
+                    selectedPlate={targetPlate}
+                    selectedSlot={targetSlot}
+                    cmdBusy={motionGated}
+                    onSelectSlot={(plateId, slotId, moveImmediately) => {
+                      setTargetPlate(plateId);
+                      setTargetSlot(slotId);
+                      if (moveImmediately) {
+                        runCommand('move_to_container', { plate_id: plateId, container_id: slotId });
+                      }
+                    }}
+                    onMoveSelected={() =>
+                      runCommand('move_to_container', { plate_id: targetPlate, container_id: targetSlot })
+                    }
+                  />
+                )}
+              </>
+            )}
+
+            {/* TOOL TAB 2: TRANSFERS */}
+            {manualToolTab === 'transfer' && (
+              <QuickTransferCard
+                run={run}
+                measuredSurfaceZ={state.measuredSurfaceZ}
+                hw={hw}
+                deckLayout={activeDeckLayout}
+                tipRacks={tipRacks}
+                cmdBusy={cmdBusy}
+                selectedPlate={targetPlate}
+                selectedSlot={targetSlot}
+                onRunCommand={runCommand}
+                sectionMode="transfers"
+                onRequestCalibrateTab={() => setManualToolTab('calibrate')}
+              />
+            )}
+
+            {/* TOOL TAB 3: PLATE SETUP / CALIBRATION */}
+            {manualToolTab === 'calibrate' && (
+              <QuickTransferCard
+                run={run}
+                measuredSurfaceZ={state.measuredSurfaceZ}
+                hw={hw}
+                deckLayout={activeDeckLayout}
+                tipRacks={tipRacks}
+                cmdBusy={cmdBusy}
+                selectedPlate={targetPlate}
+                selectedSlot={targetSlot}
+                onRunCommand={runCommand}
+                sectionMode="calibrate"
+              />
+            )}
+
+            {/* TOOL TAB 4: BOTTLE Z WIZARD */}
+            {manualToolTab === 'wizard' && (
+              <div
+                style={{
+                  borderRadius: '8px',
+                  border: '1px solid var(--line)',
+                  background: 'var(--soft)',
+                  overflow: 'hidden',
+                }}
+              >
+                <div
+                  style={{
+                    padding: '10px 14px',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: '10px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <Ruler size={15} style={{ color: 'var(--acc)' }} />
+                    <strong style={{ fontSize: '13px' }}>Guided Bottle Height Check</strong>
+                    <span style={{ fontSize: '12px', color: 'var(--mut)' }}>
+                      {calibrationBottles.length > 0
+                        ? `${measuredBottleCount} of ${calibrationBottles.length} bottles measured · auto-fills Excel liquid_surface_height`
+                        : 'Design a run in Reagents / Deck first to step through its bottles here'}
+                    </span>
+                  </div>
+                  {measuredBottleCount > 0 && (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => clearSavedBottleZ()}
+                      style={{ fontSize: '11.5px', color: 'var(--mut)' }}
+                    >
+                      Clear Saved
+                    </button>
+                  )}
+                </div>
+
+                {currentWizardBottle && (
+                  <div
+                    style={{
+                      padding: '12px 14px 14px',
+                      borderTop: '1px solid var(--line)',
+                      background: 'var(--panel)',
+                    }}
+                  >
+                    {/* Bottle Selector Strip */}
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        gap: '6px',
+                        marginBottom: '12px',
+                      }}
+                    >
+                      {calibrationBottles.map((b, idx) => {
+                        const isActive = idx === safeWizardIdx;
+                        const isDone = b.savedZ !== null;
+                        return (
+                          <button
+                            key={b.key}
+                            type="button"
+                            onClick={() => {
+                              setWizardIdx(idx);
+                              setWizardManualZ('');
+                            }}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '5px',
+                              padding: '5px 9px',
+                              borderRadius: '6px',
+                              fontSize: '12px',
+                              cursor: 'pointer',
+                              border: isActive
+                                ? '1.5px solid var(--acc)'
+                                : isDone
+                                ? '1px solid color-mix(in srgb, var(--ok) 50%, var(--line))'
+                                : '1px solid var(--line)',
+                              background: isActive
+                                ? 'color-mix(in srgb, var(--acc) 10%, var(--panel))'
+                                : isDone
+                                ? 'color-mix(in srgb, var(--ok) 8%, var(--panel))'
+                                : 'var(--soft)',
+                              color: 'var(--fg)',
+                              fontWeight: isActive ? 700 : 500,
+                            }}
+                          >
+                            {isDone && <Check size={12} style={{ color: 'var(--ok)' }} />}
+                            <span>{b.label}</span>
+                            <span className="mono" style={{ fontSize: '11px', color: 'var(--mut)' }}>
+                              P{b.plateId}:{b.containerId}
+                            </span>
+                            {isDone && (
+                              <span className="mono" style={{ fontSize: '11px', color: 'var(--ok)' }}>
+                                Z={b.savedZ}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Active Bottle Step Controls */}
+                    <div
+                      style={{
+                        padding: '12px',
+                        borderRadius: '8px',
+                        border: '1px solid var(--line)',
+                        background: 'var(--soft)',
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'flex-start',
+                          gap: '10px',
+                          flexWrap: 'wrap',
+                          marginBottom: '10px',
+                        }}
+                      >
+                        <div>
+                          <div style={{ fontSize: '13.5px', fontWeight: 700 }}>
+                            Bottle {safeWizardIdx + 1} of {calibrationBottles.length}:{' '}
+                            {currentWizardBottle.label}
+                          </div>
+                          <div style={{ fontSize: '12px', color: 'var(--fg2)', marginTop: '2px' }}>
+                            Deck slot{' '}
+                            <span className="mono" style={{ fontWeight: 600 }}>
+                              plate{currentWizardBottle.plateId}, pos {currentWizardBottle.containerId}
+                            </span>{' '}
+                            · Planned fill{' '}
+                            <span className="mono">{currentWizardBottle.prepMl.toFixed(1)} mL</span> ·
+                            Expected Z ≈ <span className="mono">{currentWizardBottle.expectedZ}</span>
+                            {currentWizardBottle.savedZ !== null && (
+                              <>
+                                {' '}·{' '}
+                                <strong style={{ color: 'var(--ok)' }}>
+                                  Saved Z = {currentWizardBottle.savedZ}
+                                </strong>
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        <div style={{ textAlign: 'right', fontSize: '12px' }}>
+                          <div>
+                            Current Tip Z:{' '}
+                            <strong className="mono" style={{ fontSize: '14px' }}>
+                              {hw?.currentZ != null ? hw.currentZ : '—'}
+                            </strong>
+                          </div>
+                          {hw?.currentZ != null && (
+                            <div style={{ color: 'var(--mut)', fontSize: '11.5px' }}>
+                              ≈{' '}
+                              {Math.max(
+                                0,
+                                volumeFromSurfaceHeight(currentWizardBottle.kind, hw.currentZ) / 1000
+                              ).toFixed(1)}{' '}
+                              mL in {currentWizardBottle.kind}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Guided Action Row */}
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
+                        {!hw?.currentTip && (
+                          <button
+                            type="button"
+                            className="btn sm"
+                            disabled={motionGated}
+                            onClick={() => runCommand('pick_tip', { tip_type: '300ul' })}
+                          >
+                            1. Pick 300 µL Tip
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn sm pri"
+                          disabled={motionGated}
+                          onClick={() =>
+                            runCommand('move_to_container', {
+                              plate_id: currentWizardBottle.plateId,
+                              container_id: currentWizardBottle.containerId,
+                            })
+                          }
+                        >
+                          Move Over Bottle
+                        </button>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={motionGated}
+                          onClick={() => {
+                            const approachZ = Math.max(
+                              900,
+                              Math.min(2100, currentWizardBottle.expectedZ - 150)
+                            );
+                            runCommand('move_z', { z: approachZ });
+                          }}
+                          title="Move tip 15 mm above expected liquid level so you can step down gently"
+                        >
+                          Approach (Z={Math.max(900, Math.min(2100, currentWizardBottle.expectedZ - 150))})
+                        </button>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={motionGated}
+                          onClick={() => runCommand('move_z_rel', { dz: -zStepUnits })}
+                        >
+                          <ArrowUp size={12} /> Raise
+                        </button>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={motionGated}
+                          onClick={() => runCommand('move_z_rel', { dz: zStepUnits })}
+                        >
+                          <ArrowDown size={12} /> Lower
+                        </button>
+                        <select
+                          aria-label="Wizard Z step size"
+                          value={zStepUnits}
+                          onChange={(e) => setZStepUnits(Number(e.target.value) as 10 | 50 | 100)}
+                          style={{
+                            height: '30px',
+                            padding: '0 6px',
+                            borderRadius: '6px',
+                            border: '1px solid var(--line)',
+                            background: 'var(--panel)',
+                            color: 'var(--fg)',
+                            fontSize: '12px',
+                          }}
+                        >
+                          <option value={10}>1 mm</option>
+                          <option value={50}>5 mm</option>
+                          <option value={100}>10 mm</option>
+                        </select>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => setKeyboardMode((v) => !v)}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                            borderColor: keyboardMode ? 'var(--acc)' : undefined,
+                            color: keyboardMode ? 'var(--acc)' : undefined,
+                          }}
+                        >
+                          <Keyboard size={12} />
+                          <span>{keyboardMode ? 'Keys ON' : 'Keyboard Mode'}</span>
+                        </button>
+                      </div>
+
+                      {keyboardMode && (
+                        <div style={{ marginTop: '8px', fontSize: '11.5px', color: 'var(--acc)' }}>
+                          Keyboard ON: ↑/↓ adjust Z ({zStepUnits / 10} mm) · 1/2/3 step size · Space lift safe · Enter save Z &amp; next · Esc off
+                        </div>
+                      )}
+
+                      {/* Save Height Row */}
+                      <div
+                        style={{
+                          display: 'flex',
+                          flexWrap: 'wrap',
+                          gap: '8px',
+                          alignItems: 'center',
+                          marginTop: '10px',
+                          paddingTop: '10px',
+                          borderTop: '1px solid var(--line2)',
+                        }}
+                      >
+                        <button
+                          type="button"
+                          className="btn sm pri"
+                          disabled={cmdBusy || hw?.currentZ == null}
+                          onClick={() => {
+                            if (hw?.currentZ != null) {
+                              saveBottleZ(currentWizardBottle, hw.currentZ, true);
+                            }
+                          }}
+                          style={{
+                            background: 'var(--ok)',
+                            borderColor: 'var(--ok)',
+                            color: '#ffffff',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '5px',
+                          }}
+                        >
+                          <Check size={13} />
+                          <span>
+                            Save Z={hw?.currentZ ?? '—'} &amp;{' '}
+                            {safeWizardIdx + 1 < calibrationBottles.length ? 'Move Next' : 'Finish'}
+                          </span>
+                        </button>
+
+                        <span style={{ fontSize: '11.5px', color: 'var(--mut)' }}>or type Z:</span>
+                        <input
+                          type="number"
+                          min={500}
+                          max={2200}
+                          placeholder={String(currentWizardBottle.savedZ ?? currentWizardBottle.expectedZ)}
+                          value={wizardManualZ}
+                          onChange={(e) => setWizardManualZ(e.target.value)}
+                          className="mono"
+                          style={{
+                            width: '78px',
+                            height: '30px',
+                            padding: '0 8px',
+                            borderRadius: '6px',
+                            border: '1px solid var(--line)',
+                            background: 'var(--panel)',
+                            color: 'var(--fg)',
+                            fontSize: '12px',
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={!wizardManualZ.trim()}
+                          onClick={() => {
+                            const val = Number(wizardManualZ);
+                            if (Number.isFinite(val) && val >= 500 && val <= 2200) {
+                              saveBottleZ(currentWizardBottle, val, false);
+                            } else {
+                              toast('Enter a Z height between 500 and 2200.');
+                            }
+                          }}
+                        >
+                          Save Typed Z
+                        </button>
+                        {currentWizardBottle.savedZ !== null && (
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => clearSavedBottleZ(currentWizardBottle.key)}
+                            style={{ fontSize: '11.5px', color: 'var(--mut)' }}
+                          >
+                            Clear Bottle
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Latest Command Feedback Box */}
+            {lastCmdResult && (
+              <div
+                style={{
+                  marginTop: '14px',
+                  padding: '10px 12px',
+                  borderRadius: '8px',
+                  background: lastCmdResult.ok
+                    ? 'color-mix(in srgb, var(--acc) 7%, var(--panel))'
+                    : 'color-mix(in srgb, var(--bad) 10%, var(--panel))',
+                  border: `1px solid ${lastCmdResult.ok ? 'var(--line)' : 'var(--bad)'}`,
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: '10px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ fontSize: '13px', fontWeight: 600 }}>
+                    {lastCmdResult.humanMessage}
+                  </div>
+                  {lastCmdResult.pythonSnippet && (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => copyText(lastCmdResult.pythonSnippet, 'Python command')}
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                    >
+                      <ClipboardCopy size={12} />
+                      <span>Copy Python</span>
+                    </button>
+                  )}
+                </div>
+                {lastCmdResult.pythonSnippet && (
+                  <pre
+                    className="mono"
+                    style={{
+                      margin: '8px 0 0 0',
+                      padding: '8px 10px',
+                      borderRadius: '6px',
+                      background: 'var(--bg)',
+                      border: '1px solid var(--line2)',
+                      fontSize: '11.5px',
+                      overflowX: 'auto',
+                    }}
+                  >
+                    {lastCmdResult.pythonSnippet}
+                  </pre>
+                )}
+              </div>
+            )}
+          </div>
+        );
+
+        return simMode ? (
+          <div className="robot-sim-split">
+            <div className="robot-sim-stage-sticky">
+              <RobotSimulatorStage
+                snapshot={simSnapshot}
+                speed={simSpeed}
+                onChangeSpeed={setSimSpeed}
+                hasPlannedRun={Boolean(run && run.rows && run.rows.length > 0)}
+                replayingPlan={replayingPlan}
+                replayProgress={replayProgress}
+                onStartPlanReplay={handleStartPlanReplay}
+                onStopPlanReplay={handleStopPlanReplay}
+                onResetDeck={handleResetSimDeck}
+                onClearLog={handleClearSimLog}
+                onSelectDeckSlot={(pl, sl) => {
+                  setTargetPlate(pl);
+                  setTargetSlot(sl);
+                }}
+              />
+            </div>
+            <div className="robot-sim-tools-col">{manualWorkspaceCard}</div>
+          </div>
+        ) : (
+          <>
             <div
               className="card"
               style={{
@@ -2578,1128 +4821,10 @@ export const RobotView: React.FC = () => {
                 <span>Launch Virtual Simulator</span>
               </button>
             </div>
-          )}
-
-          {/* MANUAL ROBOT COMMANDS */}
-          <div className="card" style={{ marginBottom: '20px' }}>
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'flex-start',
-            gap: '12px',
-            flexWrap: 'wrap',
-            marginBottom: '12px',
-          }}
-        >
-          <div>
-            <h2 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <Wrench size={18} />
-              Robot Commands
-            </h2>
-            <p className="sub" style={{ margin: '2px 0 0 0' }}>
-              Everyday controls replicated from <span className="mono">pipetter.py</span>,{' '}
-              <span className="mono">zeus.py</span>, and <span className="mono">breadboard.py</span>
-              .{' '}
-              {hw?.controlEnabled
-                ? 'Live buttons are ready — enter your PIN on the right to move the robot.'
-                : 'Currently in safe monitor mode — save a shared token in relay_token.txt (both PCs) and a PIN in robot_pin.txt (Personal PC) to unlock live buttons.'}
-            </p>
-          </div>
-
-          {/* Right side: Phone Remote launcher + Control PIN */}
-          <div
-            className="robot-pin-row"
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}
-          >
-            <button
-              type="button"
-              className="btn sm"
-              onClick={() => setRemoteOpen(true)}
-              title="Open large thumb-friendly remote for holding a phone at the fume hood"
-              style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-            >
-              <Smartphone size={13} />
-              <span>Phone Remote</span>
-            </button>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flex: '1 1 160px' }}>
-              <Lock size={14} style={{ color: 'var(--mut)', flexShrink: 0 }} />
-              <input
-                type="password"
-                value={controlPin}
-                onChange={(e) => setControlPin(e.target.value)}
-                placeholder="Control PIN (6+ chars)"
-                autoComplete="off"
-                style={{
-                  width: '165px',
-                  height: '30px',
-                  padding: '0 8px',
-                  borderRadius: '6px',
-                  border: '1px solid var(--line)',
-                  background: 'var(--bg)',
-                  color: 'var(--fg)',
-                  fontSize: '12px',
-                }}
-              />
-            </div>
-          </div>
-        </div>
-
-        {/* Live Queued / Running Command State Banner */}
-        {liveStatus?.activeCommand &&
-          (liveStatus.activeCommand.state === 'queued' || liveStatus.activeCommand.state === 'running') && (
-            <div
-              style={{
-                marginBottom: '12px',
-                padding: '9px 12px',
-                borderRadius: '8px',
-                background: 'color-mix(in srgb, var(--acc) 10%, var(--panel))',
-                border: '1px solid color-mix(in srgb, var(--acc) 45%, var(--line))',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '10px',
-                flexWrap: 'wrap',
-                fontSize: '12.5px',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                <span
-                  style={{
-                    fontSize: '11px',
-                    fontWeight: 700,
-                    textTransform: 'uppercase',
-                    padding: '2px 7px',
-                    borderRadius: '4px',
-                    background:
-                      liveStatus.activeCommand.state === 'running' ? 'var(--ok)' : 'var(--warn)',
-                    color: '#ffffff',
-                  }}
-                >
-                  {liveStatus.activeCommand.state === 'running' ? 'Running on Robot' : 'Queued'}
-                </span>
-                <span>
-                  {liveStatus.activeCommand.description || liveStatus.activeCommand.command}
-                </span>
-              </div>
-              {liveStatus.activeCommand.state === 'queued' && (
-                <button
-                  type="button"
-                  className="btn sm"
-                  onClick={() => handleCancelQueuedCommand(liveStatus.activeCommand!.id)}
-                  style={{
-                    color: 'var(--bad)',
-                    borderColor: 'color-mix(in srgb, var(--bad) 55%, var(--line))',
-                  }}
-                >
-                  Cancel Queued
-                </button>
-              )}
-            </div>
-          )}
-
-        {/* Explicit Homing Required Hint */}
-        {hw?.controlEnabled && (!hw?.connected || hw?.homed === false) && (
-          <div
-            style={{
-              marginBottom: '12px',
-              padding: '8px 12px',
-              borderRadius: '8px',
-              background: 'color-mix(in srgb, var(--warn) 10%, var(--panel))',
-              border: '1px solid color-mix(in srgb, var(--warn) 45%, var(--line))',
-              fontSize: '12px',
-              color: 'var(--fg)',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px',
-            }}
-          >
-            <AlertTriangle size={14} style={{ color: 'var(--warn)', flexShrink: 0 }} />
-            <span>
-              {!hw?.connected
-                ? 'Robot USB is currently disconnected. Confirm no tip is attached, then click Connect & Home before running moves.'
-                : 'Robot is connected but not homed yet. Make sure no tip is attached (use Drop Tip if needed), then click Connect & Home or Home X/Y.'}
-            </span>
-          </div>
-        )}
-
-        {/* 4 Command Groups in a clean responsive grid */}
-        <div
-          className="robot-cmd-grid"
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 300px), 1fr))',
-            gap: '14px',
-          }}
-        >
-          {/* Group A: Safety & Homing */}
-          <div
-            style={{
-              padding: '12px 14px',
-              borderRadius: '8px',
-              background: 'var(--soft)',
-              border: '1px solid var(--line)',
-            }}
-          >
-            <div style={{ fontWeight: 700, fontSize: '13px', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-              <Home size={14} />
-              <span>Safety, Homing &amp; Parking</span>
-            </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-              <button
-                type="button"
-                className="btn sm pri"
-                disabled={cmdBusy}
-                onClick={() => runCommand('init_hardware')}
-              >
-                Connect &amp; Home
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('disconnect_hardware')}
-                title="Close the helper's USB & CAN connection so main.py or diluter.py can use the robot without a COM port busy error"
-                style={
-                  hw?.connected
-                    ? {
-                        borderColor: 'color-mix(in srgb, var(--warn) 60%, var(--line))',
-                        color: 'var(--warn)',
-                        fontWeight: 600,
-                      }
-                    : undefined
-                }
-              >
-                Release USB (for main.py)
-              </button>
-              {hw?.connected && hw.idleSecondsRemaining != null && (
-                <span
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '4px',
-                    fontSize: '11.5px',
-                    color: 'var(--mut)',
-                    padding: '0 4px',
-                  }}
-                  title="If no robot button is clicked before this timer reaches zero, USB ports are released automatically so main.py never hits a port-busy error."
-                >
-                  <Clock size={12} />
-                  <span>Auto-free in {formatCountdown(hw.idleSecondsRemaining)}</span>
-                </span>
-              )}
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('home_xy')}
-              >
-                Home X/Y
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('move_z_traverse')}
-              >
-                Lift Arm Safe
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('move_idle')}
-              >
-                Park Arm
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('kill_alarm')}
-              >
-                Clear Alarm
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                onClick={() => sendSoftwareStop()}
-                title="Immediately send a pre-emptive software stop to the robot (works even while another command is running). Does not replace a physical E-stop switch."
-                style={{
-                  background: 'var(--bad)',
-                  color: '#ffffff',
-                  borderColor: 'var(--bad)',
-                  fontWeight: 700,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '4px',
-                }}
-              >
-                <ShieldAlert size={13} />
-                <span>Software Stop</span>
-              </button>
-            </div>
-            <div style={{ marginTop: '6px', fontSize: '11px', color: 'var(--mut)' }}>
-              1-tap Software Stop interrupts active moves within ~0.5 s — always keep a physical E-stop switch accessible.
-            </div>
-          </div>
-
-          {/* Group B: Tips */}
-          <div
-            style={{
-              padding: '12px 14px',
-              borderRadius: '8px',
-              background: 'var(--soft)',
-              border: '1px solid var(--line)',
-            }}
-          >
-            <div style={{ fontWeight: 700, fontSize: '13px', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-              <FlaskConical size={14} />
-              <span>Pipette Tips</span>
-            </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-              {(['50ul', '300ul', '1000ul'] as const).map((tt) => (
-                <button
-                  key={tt}
-                  type="button"
-                  className="btn sm"
-                  disabled={cmdBusy}
-                  onClick={() => runCommand('pick_tip', { tip_type: tt })}
-                >
-                  Pick {tt.replace('ul', ' µL')}
-                </button>
-              ))}
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('discard_tip')}
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-              >
-                <Trash2 size={13} />
-                <span>Drop Tip</span>
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('check_tip_status')}
-              >
-                Check Tip Sensor
-              </button>
-            </div>
-          </div>
-
-          {/* Group C: Move to Deck Position + Jog */}
-          <div
-            style={{
-              padding: '12px 14px',
-              borderRadius: '8px',
-              background: 'var(--soft)',
-              border: '1px solid var(--line)',
-            }}
-          >
-            <div style={{ fontWeight: 700, fontSize: '13px', marginBottom: '8px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', flexWrap: 'wrap' }}>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                <Move size={14} />
-                <span>Move Arm to Deck &amp; Jog</span>
-              </span>
-              <span style={{ fontSize: '11px', fontWeight: 500, color: 'var(--mut)' }}>
-                {hw?.deckLayoutLive
-                  ? 'Live from breadboard.py'
-                  : `${profile.pipetterName} layout`}
-              </span>
-            </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', marginBottom: '8px' }}>
-              <select
-                value={targetPlate}
-                onChange={(e) => setTargetPlate(Number(e.target.value))}
-                style={{
-                  height: '30px',
-                  padding: '0 8px',
-                  borderRadius: '6px',
-                  border: '1px solid var(--line)',
-                  background: 'var(--panel)',
-                  color: 'var(--fg)',
-                  fontSize: '12px',
-                }}
-              >
-                {activeDeckLayout.map((pl) => (
-                  <option key={pl.plateId} value={pl.plateId} disabled={pl.slotCount <= 0}>
-                    {pl.label}
-                  </option>
-                ))}
-              </select>
-              <NumericInput
-                min={0}
-                max={maxSlotForPlate}
-                value={targetSlot}
-                onChange={(v) => setTargetSlot(v)}
-                className="mono"
-                title={`Slot 0 to ${maxSlotForPlate}`}
-                style={{
-                  width: '62px',
-                  height: '30px',
-                  padding: '0 8px',
-                  borderRadius: '6px',
-                  border: '1px solid var(--line)',
-                  background: 'var(--panel)',
-                  color: 'var(--fg)',
-                  fontSize: '12px',
-                }}
-              />
-              <button
-                type="button"
-                className="btn sm pri"
-                disabled={cmdBusy}
-                onClick={() =>
-                  runCommand('move_to_container', { plate_id: targetPlate, container_id: targetSlot })
-                }
-              >
-                Move Here
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('move_to_trash')}
-              >
-                Trash
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('move_to_balance')}
-              >
-                Balance
-              </button>
-            </div>
-
-            {/* Relative XY Jog */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-              <span style={{ fontSize: '11.5px', color: 'var(--mut)' }}>Nudge:</span>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('move_xy_rel', { dx: -jogStepMm, dy: 0, allow_low_z: jogStepMm <= 10 })}
-                title={`Move X -${jogStepMm} mm`}
-              >
-                <ArrowLeft size={12} /> X-
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('move_xy_rel', { dx: jogStepMm, dy: 0, allow_low_z: jogStepMm <= 10 })}
-                title={`Move X +${jogStepMm} mm`}
-              >
-                X+ <ArrowRight size={12} />
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('move_xy_rel', { dx: 0, dy: jogStepMm, allow_low_z: jogStepMm <= 10 })}
-                title={`Move Y +${jogStepMm} mm`}
-              >
-                <ArrowUp size={12} /> Y+
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('move_xy_rel', { dx: 0, dy: -jogStepMm, allow_low_z: jogStepMm <= 10 })}
-                title={`Move Y -${jogStepMm} mm`}
-              >
-                <ArrowDown size={12} /> Y-
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                onClick={() => setJogStepMm((s) => (s === 5 ? 20 : 5))}
-                style={{ fontSize: '11px' }}
-              >
-                Step: {jogStepMm} mm
-              </button>
-            </div>
-          </div>
-
-          {/* Group D: Manual Z Height & Balance */}
-          <div
-            style={{
-              padding: '12px 14px',
-              borderRadius: '8px',
-              background: 'var(--soft)',
-              border: '1px solid var(--line)',
-            }}
-          >
-            <div
-              style={{
-                fontWeight: 700,
-                fontSize: '13px',
-                marginBottom: '8px',
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                gap: '8px',
-              }}
-            >
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                <Scale size={14} />
-                <span>Manual Z Height &amp; Balance</span>
-              </span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="btn sm"
-                  onClick={() => setKeyboardMode((v) => !v)}
-                  title="Use keyboard ↑ / ↓ arrow keys to nudge tip height while watching the vial"
-                  style={{
-                    fontSize: '11px',
-                    padding: '2px 7px',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '4px',
-                    borderColor: keyboardMode ? 'var(--acc)' : undefined,
-                    color: keyboardMode ? 'var(--acc)' : undefined,
-                    background: keyboardMode
-                      ? 'color-mix(in srgb, var(--acc) 10%, var(--panel))'
-                      : undefined,
-                  }}
-                >
-                  <Keyboard size={12} />
-                  <span>{keyboardMode ? 'Keys ON' : 'Keyboard'}</span>
-                </button>
-                {hw?.currentZ != null && (
-                  <button
-                    type="button"
-                    className="btn sm"
-                    onClick={() => copyText(String(hw.currentZ), `Z = ${hw.currentZ}`)}
-                    title="Click to copy current Z height for Excel"
-                    style={{ fontSize: '11px', padding: '2px 7px' }}
-                  >
-                    Z = <span className="mono">{hw.currentZ}</span> · Copy
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* Gradual Z Up / Down buttons for touching liquid surface manually */}
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', marginBottom: '8px' }}>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('move_z_rel', { dz: -zStepUnits })}
-                title={`Raise tip up by ${zStepUnits / 10} mm`}
-              >
-                <ArrowUp size={12} /> Raise
-              </button>
-              <button
-                type="button"
-                className="btn sm pri"
-                disabled={cmdBusy}
-                onClick={() => runCommand('move_z_rel', { dz: zStepUnits })}
-                title={`Lower tip down toward liquid by ${zStepUnits / 10} mm`}
-              >
-                <ArrowDown size={12} /> Lower
-              </button>
-              <select
-                aria-label="Z step size"
-                value={zStepUnits}
-                onChange={(e) => setZStepUnits(Number(e.target.value) as 10 | 50 | 100)}
-                style={{
-                  height: '30px',
-                  padding: '0 6px',
-                  borderRadius: '6px',
-                  border: '1px solid var(--line)',
-                  background: 'var(--panel)',
-                  color: 'var(--fg)',
-                  fontSize: '12px',
-                }}
-              >
-                <option value={10}>Step: 1 mm (10)</option>
-                <option value={50}>Step: 5 mm (50)</option>
-                <option value={100}>Step: 10 mm (100)</option>
-              </select>
-              <NumericInput
-                aria-label="Go to Z height"
-                min={500}
-                max={2200}
-                step={10}
-                value={targetZInput}
-                onChange={(v) => setTargetZInput(v)}
-                className="mono"
-                title="Target Z height (880 = safe travel, 2180 = bottle bottom)"
-                style={{
-                  width: '70px',
-                  height: '30px',
-                  padding: '0 6px',
-                  borderRadius: '6px',
-                  border: '1px solid var(--line)',
-                  background: 'var(--panel)',
-                  color: 'var(--fg)',
-                  fontSize: '12px',
-                }}
-              />
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('move_z', { z: targetZInput })}
-              >
-                Go Z
-              </button>
-            </div>
-
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('read_instrument_status')}
-              >
-                Read Z &amp; Status
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('balance_door_open')}
-              >
-                Open Door
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('balance_door_close')}
-              >
-                Close Door
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('balance_tare')}
-              >
-                Tare
-              </button>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={cmdBusy}
-                onClick={() => runCommand('balance_read')}
-              >
-                Read Weight
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Active Keyboard Mode Banner */}
-        {keyboardMode && (
-          <div
-            style={{
-              marginTop: '12px',
-              padding: '9px 12px',
-              borderRadius: '8px',
-              background: 'color-mix(in srgb, var(--acc) 10%, var(--panel))',
-              border: '1px solid color-mix(in srgb, var(--acc) 55%, var(--line))',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              gap: '10px',
-              flexWrap: 'wrap',
-              fontSize: '12px',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <Keyboard size={15} style={{ color: 'var(--acc)' }} />
-              <strong>Keyboard Mode ON</strong>
-              <span style={{ color: 'var(--fg2)' }}>
-                <kbd style={{ padding: '1px 5px', border: '1px solid var(--line)', borderRadius: '4px', background: 'var(--panel)' }}>↑</kbd>{' '}
-                Raise ·{' '}
-                <kbd style={{ padding: '1px 5px', border: '1px solid var(--line)', borderRadius: '4px', background: 'var(--panel)' }}>↓</kbd>{' '}
-                Lower ({zStepUnits / 10} mm) ·{' '}
-                <kbd style={{ padding: '1px 5px', border: '1px solid var(--line)', borderRadius: '4px', background: 'var(--panel)' }}>1</kbd>/
-                <kbd style={{ padding: '1px 5px', border: '1px solid var(--line)', borderRadius: '4px', background: 'var(--panel)' }}>2</kbd>/
-                <kbd style={{ padding: '1px 5px', border: '1px solid var(--line)', borderRadius: '4px', background: 'var(--panel)' }}>3</kbd>{' '}
-                Step 1/5/10 mm ·{' '}
-                <kbd style={{ padding: '1px 5px', border: '1px solid var(--line)', borderRadius: '4px', background: 'var(--panel)' }}>Space</kbd>{' '}
-                Lift Safe
-                {wizardOpen ? (
-                  <>
-                    {' '}·{' '}
-                    <kbd style={{ padding: '1px 5px', border: '1px solid var(--line)', borderRadius: '4px', background: 'var(--panel)' }}>Enter</kbd>{' '}
-                    Save Z &amp; Next
-                  </>
-                ) : null}
-              </span>
-            </div>
-            <button
-              type="button"
-              className="btn sm"
-              onClick={() => setKeyboardMode(false)}
-              style={{ fontSize: '11.5px' }}
-            >
-              Turn Off (Esc)
-            </button>
-          </div>
-        )}
-
-        {/* Guided Manual Liquid-Height Wizard */}
-        <div
-          style={{
-            marginTop: '14px',
-            borderRadius: '8px',
-            border: '1px solid var(--line)',
-            background: 'var(--soft)',
-            overflow: 'hidden',
-          }}
-        >
-          <div
-            style={{
-              padding: '10px 14px',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              gap: '10px',
-              flexWrap: 'wrap',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <Ruler size={15} style={{ color: 'var(--acc)' }} />
-              <strong style={{ fontSize: '13px' }}>Guided Bottle Height Check</strong>
-              <span style={{ fontSize: '12px', color: 'var(--mut)' }}>
-                {calibrationBottles.length > 0
-                  ? `${measuredBottleCount} of ${calibrationBottles.length} bottles measured · auto-fills Excel liquid_surface_height`
-                  : 'Design a run in Reagents / Deck first to step through its bottles here'}
-              </span>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-              {measuredBottleCount > 0 && (
-                <button
-                  type="button"
-                  className="btn sm"
-                  onClick={() => clearSavedBottleZ()}
-                  style={{ fontSize: '11.5px', color: 'var(--mut)' }}
-                >
-                  Clear Saved
-                </button>
-              )}
-              <button
-                type="button"
-                className={wizardOpen ? 'btn sm' : 'btn sm pri'}
-                disabled={calibrationBottles.length === 0}
-                onClick={() => setWizardOpen((v) => !v)}
-              >
-                {wizardOpen ? 'Hide Wizard' : 'Start Height Check'}
-              </button>
-            </div>
-          </div>
-
-          {wizardOpen && currentWizardBottle && (
-            <div
-              style={{
-                padding: '12px 14px 14px',
-                borderTop: '1px solid var(--line)',
-                background: 'var(--panel)',
-              }}
-            >
-              {/* Bottle Selector Strip */}
-              <div
-                style={{
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  gap: '6px',
-                  marginBottom: '12px',
-                }}
-              >
-                {calibrationBottles.map((b, idx) => {
-                  const isActive = idx === safeWizardIdx;
-                  const isDone = b.savedZ !== null;
-                  return (
-                    <button
-                      key={b.key}
-                      type="button"
-                      onClick={() => {
-                        setWizardIdx(idx);
-                        setWizardManualZ('');
-                      }}
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '5px',
-                        padding: '5px 9px',
-                        borderRadius: '6px',
-                        fontSize: '12px',
-                        cursor: 'pointer',
-                        border: isActive
-                          ? '1.5px solid var(--acc)'
-                          : isDone
-                          ? '1px solid color-mix(in srgb, var(--ok) 50%, var(--line))'
-                          : '1px solid var(--line)',
-                        background: isActive
-                          ? 'color-mix(in srgb, var(--acc) 10%, var(--panel))'
-                          : isDone
-                          ? 'color-mix(in srgb, var(--ok) 8%, var(--panel))'
-                          : 'var(--soft)',
-                        color: 'var(--fg)',
-                        fontWeight: isActive ? 700 : 500,
-                      }}
-                    >
-                      {isDone && <Check size={12} style={{ color: 'var(--ok)' }} />}
-                      <span>{b.label}</span>
-                      <span className="mono" style={{ fontSize: '11px', color: 'var(--mut)' }}>
-                        P{b.plateId}:{b.containerId}
-                      </span>
-                      {isDone && (
-                        <span className="mono" style={{ fontSize: '11px', color: 'var(--ok)' }}>
-                          Z={b.savedZ}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Active Bottle Step Controls */}
-              <div
-                style={{
-                  padding: '12px',
-                  borderRadius: '8px',
-                  border: '1px solid var(--line)',
-                  background: 'var(--soft)',
-                }}
-              >
-                <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'flex-start',
-                    gap: '10px',
-                    flexWrap: 'wrap',
-                    marginBottom: '10px',
-                  }}
-                >
-                  <div>
-                    <div style={{ fontSize: '13.5px', fontWeight: 700 }}>
-                      Bottle {safeWizardIdx + 1} of {calibrationBottles.length}:{' '}
-                      {currentWizardBottle.label}
-                    </div>
-                    <div style={{ fontSize: '12px', color: 'var(--fg2)', marginTop: '2px' }}>
-                      Deck slot{' '}
-                      <span className="mono" style={{ fontWeight: 600 }}>
-                        plate{currentWizardBottle.plateId}, pos {currentWizardBottle.containerId}
-                      </span>{' '}
-                      · Planned fill{' '}
-                      <span className="mono">{currentWizardBottle.prepMl.toFixed(1)} mL</span> ·
-                      Expected Z ≈ <span className="mono">{currentWizardBottle.expectedZ}</span>
-                      {currentWizardBottle.savedZ !== null && (
-                        <>
-                          {' '}·{' '}
-                          <strong style={{ color: 'var(--ok)' }}>
-                            Saved Z = {currentWizardBottle.savedZ}
-                          </strong>
-                        </>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Live Z + implied mL readout */}
-                  <div style={{ textAlign: 'right', fontSize: '12px' }}>
-                    <div>
-                      Current Tip Z:{' '}
-                      <strong className="mono" style={{ fontSize: '14px' }}>
-                        {hw?.currentZ != null ? hw.currentZ : '—'}
-                      </strong>
-                    </div>
-                    {hw?.currentZ != null && (
-                      <div style={{ color: 'var(--mut)', fontSize: '11.5px' }}>
-                        ≈{' '}
-                        {Math.max(
-                          0,
-                          volumeFromSurfaceHeight(currentWizardBottle.kind, hw.currentZ) / 1000
-                        ).toFixed(1)}{' '}
-                        mL in {currentWizardBottle.kind}
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {/* Guided Action Row */}
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
-                  {!hw?.currentTip && (
-                    <button
-                      type="button"
-                      className="btn sm"
-                      disabled={cmdBusy}
-                      onClick={() => runCommand('pick_tip', { tip_type: '300ul' })}
-                    >
-                      1. Pick 300 µL Tip
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn sm pri"
-                    disabled={cmdBusy}
-                    onClick={() =>
-                      runCommand('move_to_container', {
-                        plate_id: currentWizardBottle.plateId,
-                        container_id: currentWizardBottle.containerId,
-                      })
-                    }
-                  >
-                    Move Over Bottle
-                  </button>
-                  <button
-                    type="button"
-                    className="btn sm"
-                    disabled={cmdBusy}
-                    onClick={() => {
-                      const approachZ = Math.max(
-                        900,
-                        Math.min(2100, currentWizardBottle.expectedZ - 150)
-                      );
-                      runCommand('move_z', { z: approachZ });
-                    }}
-                    title="Move tip 15 mm above expected liquid level so you can step down gently"
-                  >
-                    Approach (Z={Math.max(900, Math.min(2100, currentWizardBottle.expectedZ - 150))})
-                  </button>
-                  <button
-                    type="button"
-                    className="btn sm"
-                    disabled={cmdBusy}
-                    onClick={() => runCommand('move_z_rel', { dz: -zStepUnits })}
-                  >
-                    <ArrowUp size={12} /> Raise
-                  </button>
-                  <button
-                    type="button"
-                    className="btn sm"
-                    disabled={cmdBusy}
-                    onClick={() => runCommand('move_z_rel', { dz: zStepUnits })}
-                  >
-                    <ArrowDown size={12} /> Lower
-                  </button>
-                  <select
-                    aria-label="Wizard Z step size"
-                    value={zStepUnits}
-                    onChange={(e) => setZStepUnits(Number(e.target.value) as 10 | 50 | 100)}
-                    style={{
-                      height: '30px',
-                      padding: '0 6px',
-                      borderRadius: '6px',
-                      border: '1px solid var(--line)',
-                      background: 'var(--panel)',
-                      color: 'var(--fg)',
-                      fontSize: '12px',
-                    }}
-                  >
-                    <option value={10}>1 mm</option>
-                    <option value={50}>5 mm</option>
-                    <option value={100}>10 mm</option>
-                  </select>
-                  <button
-                    type="button"
-                    className="btn sm"
-                    onClick={() => setKeyboardMode((v) => !v)}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '4px',
-                      borderColor: keyboardMode ? 'var(--acc)' : undefined,
-                      color: keyboardMode ? 'var(--acc)' : undefined,
-                    }}
-                  >
-                    <Keyboard size={12} />
-                    <span>{keyboardMode ? 'Keys ON' : 'Keyboard Mode'}</span>
-                  </button>
-                </div>
-
-                {/* Save Height Row */}
-                <div
-                  style={{
-                    display: 'flex',
-                    flexWrap: 'wrap',
-                    gap: '8px',
-                    alignItems: 'center',
-                    marginTop: '10px',
-                    paddingTop: '10px',
-                    borderTop: '1px solid var(--line2)',
-                  }}
-                >
-                  <button
-                    type="button"
-                    className="btn sm pri"
-                    disabled={cmdBusy || hw?.currentZ == null}
-                    onClick={() => {
-                      if (hw?.currentZ != null) {
-                        saveBottleZ(currentWizardBottle, hw.currentZ, true);
-                      }
-                    }}
-                    style={{
-                      background: 'var(--ok)',
-                      borderColor: 'var(--ok)',
-                      color: '#ffffff',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '5px',
-                    }}
-                  >
-                    <Check size={13} />
-                    <span>
-                      Save Z={hw?.currentZ ?? '—'} &amp;{' '}
-                      {safeWizardIdx + 1 < calibrationBottles.length ? 'Move Next' : 'Finish'}
-                    </span>
-                  </button>
-
-                  <span style={{ fontSize: '11.5px', color: 'var(--mut)' }}>or type Z:</span>
-                  <input
-                    type="number"
-                    min={500}
-                    max={2200}
-                    placeholder={String(currentWizardBottle.savedZ ?? currentWizardBottle.expectedZ)}
-                    value={wizardManualZ}
-                    onChange={(e) => setWizardManualZ(e.target.value)}
-                    className="mono"
-                    style={{
-                      width: '78px',
-                      height: '30px',
-                      padding: '0 8px',
-                      borderRadius: '6px',
-                      border: '1px solid var(--line)',
-                      background: 'var(--panel)',
-                      color: 'var(--fg)',
-                      fontSize: '12px',
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="btn sm"
-                    disabled={!wizardManualZ.trim()}
-                    onClick={() => {
-                      const val = Number(wizardManualZ);
-                      if (Number.isFinite(val) && val >= 500 && val <= 2200) {
-                        saveBottleZ(currentWizardBottle, val, false);
-                      } else {
-                        toast('Enter a Z height between 500 and 2200.');
-                      }
-                    }}
-                  >
-                    Save Typed Z
-                  </button>
-                  {currentWizardBottle.savedZ !== null && (
-                    <button
-                      type="button"
-                      className="btn sm"
-                      onClick={() => clearSavedBottleZ(currentWizardBottle.key)}
-                      style={{ fontSize: '11.5px', color: 'var(--mut)' }}
-                    >
-                      Clear Bottle
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Clickable Breadboard Deck Map */}
-        <ClickableDeckMap
-          run={run}
-          deckLayout={activeDeckLayout}
-          measuredSurfaceZ={state.measuredSurfaceZ}
-          selectedPlate={targetPlate}
-          selectedSlot={targetSlot}
-          cmdBusy={cmdBusy}
-          onSelectSlot={(plateId, slotId, moveImmediately) => {
-            setTargetPlate(plateId);
-            setTargetSlot(slotId);
-            if (moveImmediately) {
-              runCommand('move_to_container', { plate_id: plateId, container_id: slotId });
-            }
-          }}
-          onMoveSelected={() =>
-            runCommand('move_to_container', { plate_id: targetPlate, container_id: targetSlot })
-          }
-        />
-
-        {/* Quick One-Off & Plate-to-Plate Liquid Transfer */}
-        <QuickTransferCard
-          run={run}
-          measuredSurfaceZ={state.measuredSurfaceZ}
-          hw={hw}
-          deckLayout={activeDeckLayout}
-          tipRacks={tipRacks}
-          cmdBusy={cmdBusy}
-          selectedPlate={targetPlate}
-          selectedSlot={targetSlot}
-          onRunCommand={runCommand}
-        />
-
-        {/* Latest Command Feedback Box */}
-        {lastCmdResult && (
-          <div
-            style={{
-              marginTop: '14px',
-              padding: '10px 12px',
-              borderRadius: '8px',
-              background: lastCmdResult.ok
-                ? 'color-mix(in srgb, var(--acc) 7%, var(--panel))'
-                : 'color-mix(in srgb, var(--bad) 10%, var(--panel))',
-              border: `1px solid ${lastCmdResult.ok ? 'var(--line)' : 'var(--bad)'}`,
-            }}
-          >
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                gap: '10px',
-                flexWrap: 'wrap',
-              }}
-            >
-              <div style={{ fontSize: '13px', fontWeight: 600 }}>
-                {lastCmdResult.humanMessage}
-              </div>
-              {lastCmdResult.pythonSnippet && (
-                <button
-                  type="button"
-                  className="btn sm"
-                  onClick={() => copyText(lastCmdResult.pythonSnippet, 'Python command')}
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-                >
-                  <ClipboardCopy size={12} />
-                  <span>Copy Python</span>
-                </button>
-              )}
-            </div>
-            {lastCmdResult.pythonSnippet && (
-              <pre
-                className="mono"
-                style={{
-                  margin: '8px 0 0 0',
-                  padding: '8px 10px',
-                  borderRadius: '6px',
-                  background: 'var(--bg)',
-                  border: '1px solid var(--line2)',
-                  fontSize: '11.5px',
-                  overflowX: 'auto',
-                }}
-              >
-                {lastCmdResult.pythonSnippet}
-              </pre>
-            )}
-          </div>
-        )}
-          </div>
-        </>
-      )}
+            {manualWorkspaceCard}
+          </>
+        );
+      })()}
 
       {/* Mobile-only sticky benchside quick-dock (hidden on desktop PC) */}
       <div className="robot-mobile-dock" aria-label="Quick benchside mobile controls">

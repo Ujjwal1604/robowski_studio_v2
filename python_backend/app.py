@@ -91,6 +91,7 @@ from robot_safety import (  # noqa: E402
     ALLOWED_COMMANDS as _ALLOWED_COMMANDS,
     ALLOWED_SOLVENTS as _ALLOWED_SOLVENTS,
     COMMANDS_ALLOWED_WITHOUT_HOMING as _COMMANDS_ALLOWED_WITHOUT_HOMING,
+    EXPECTED_ROBOT_AGENT_VERSION as _EXPECTED_AGENT_VERSION,
     MAX_CUSTOM_PRESETS as _MAX_CUSTOM_PRESETS,
     PinRateLimiter,
     apply_custom_xy_to_container as _apply_custom_xy_to_container,
@@ -1432,6 +1433,8 @@ _RELAY_STATE: Dict[str, Any] = {
     "pushedAt": 0.0,
     "requestedRunPath": None,
     "watchFolders": [],
+    "watchFoldersSeq": 0,
+    "preferredWatchFolder": None,
     "pendingCommand": None,  # signed dict: id, command, params, issuedAt, signature, createdAt, description
     "stopSignal": None,      # high-priority signed dict for emergency_stop / plate_transfer_stop
     "activeCommandId": None,
@@ -1895,6 +1898,7 @@ def _parse_robot_run_xlsx(xlsx_path: Path, data_dir: Path) -> Optional[Dict[str,
         reagent_steps_total = 0
         well_states: List[str] = []
         well_details: List[str] = []
+        well_recipes: List[List[Dict[str, Any]]] = []
         sub_done: Dict[str, int] = {s: 0 for s in vol_substances}
         sub_total: Dict[str, int] = {s: 0 for s in vol_substances}
         extra_sub_order: List[str] = []
@@ -1922,13 +1926,18 @@ def _parse_robot_run_xlsx(xlsx_path: Path, data_dir: Path) -> Optional[Dict[str,
                     pass
 
             row_nonzero_subs: List[str] = []
+            row_recipe: List[Dict[str, Any]] = []
             for sub in vol_substances:
                 ci = vol_col_by_sub.get(sub.lower())
                 try:
-                    if ci is not None and ci < len(row) and float(row[ci] or 0) > 0.0:
-                        row_nonzero_subs.append(sub)
+                    if ci is not None and ci < len(row) and row[ci] is not None:
+                        vol_val = float(row[ci])
+                        if vol_val > 0.0:
+                            row_nonzero_subs.append(sub)
+                            row_recipe.append({"substance": sub, "volumeUl": round(vol_val, 1)})
                 except Exception:
                     pass
+            well_recipes.append(row_recipe)
 
             fs_raw = row[full_status_col] if (full_status_col is not None and full_status_col < len(row)) else None
             st_raw = row[status_col] if (status_col is not None and status_col < len(row)) else None
@@ -2090,12 +2099,24 @@ def _parse_robot_run_xlsx(xlsx_path: Path, data_dir: Path) -> Optional[Dict[str,
             rel = str(xlsx_path.resolve().relative_to(data_dir.resolve())).replace("\\", "/")
         except Exception:
             rel = xlsx_path.name
-        mtime = xlsx_path.stat().st_mtime
+        st = xlsx_path.stat()
+        mtime = st.st_mtime
+        run_started_iso: Optional[str] = None
+        try:
+            created_dt = getattr(getattr(wb, "properties", None), "created", None)
+            if isinstance(created_dt, datetime):
+                if created_dt.tzinfo is None:
+                    created_dt = created_dt.replace(tzinfo=timezone.utc)
+                if created_dt.timestamp() <= mtime:
+                    run_started_iso = created_dt.astimezone(timezone.utc).isoformat()
+        except Exception:
+            run_started_iso = None
         return {
             "fileName": xlsx_path.name,
             "relativePath": rel,
             "sheetName": sheet_name,
             "updatedIso": datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat(),
+            "runStartedIso": run_started_iso,
             "totalVials": total_vials,
             "completedVials": completed_vials,
             "inProgressVials": in_progress_vials,
@@ -2109,8 +2130,9 @@ def _parse_robot_run_xlsx(xlsx_path: Path, data_dir: Path) -> Optional[Dict[str,
             "dilutionBarcodes": dilution_barcodes,
             "reactionDurationHours": reaction_duration,
             "substances": substances,
-            "wellStates": well_states[:162],
-            "wellDetails": well_details[:162],
+            "wellStates": well_states[:384],
+            "wellDetails": well_details[:384],
+            "wellRecipes": well_recipes[:384],
             "stocks": stocks_live,
         }
     finally:
@@ -2369,6 +2391,8 @@ def api_robot_relay_push(payload: RelayPushPayload, request: Request) -> Dict[st
         _RELAY_STATE["pushedAt"] = now
         req_run = _RELAY_STATE["requestedRunPath"]
         watch_folders = list(_RELAY_STATE.get("watchFolders") or [])
+        watch_folders_seq = int(_RELAY_STATE.get("watchFoldersSeq") or 0)
+        preferred_watch_folder = _RELAY_STATE.get("preferredWatchFolder")
 
         # Only the active long-poll (or a non-waiting push) pops queued commands
         if _RELAY_STATE.get("pollGen") == my_gen or wait_sec <= 0.0:
@@ -2423,6 +2447,8 @@ def api_robot_relay_push(payload: RelayPushPayload, request: Request) -> Dict[st
         "longPollSupported": True,
         "requestedRunPath": req_run,
         "watchFolders": watch_folders,
+        "watchFoldersSeq": watch_folders_seq,
+        "preferredWatchFolder": preferred_watch_folder,
         "pendingCommand": pending_out,
         "stopSignal": stop_out,
     }
@@ -2714,26 +2740,39 @@ def api_robot_watch_folder(payload: WatchFolderPayload, request: Request) -> Dic
     if any(low.startswith(bp) for bp in blocked_prefixes):
         raise HTTPException(status_code=400, detail="System or network UNC paths cannot be watched.")
 
+    def _norm_key(p: str) -> str:
+        return p.strip().replace("/", "\\").rstrip("\\").lower()
+
     is_xlsx = raw.lower().endswith(".xlsx")
     with _RELAY_LOCK:
         cur_list: List[str] = list(_RELAY_STATE.get("watchFolders") or [])
         if action == "remove":
-            cur_list = [p for p in cur_list if p.lower() != raw.lower()]
+            rem_key = _norm_key(raw)
+            cur_list = [p for p in cur_list if _norm_key(p) != rem_key]
             _RELAY_STATE["watchFolders"] = cur_list
-            if isinstance(_RELAY_STATE.get("requestedRunPath"), str) and _RELAY_STATE["requestedRunPath"].lower() == raw.lower():
-                _RELAY_STATE["requestedRunPath"] = None
+            req_cur = _RELAY_STATE.get("requestedRunPath")
+            if isinstance(req_cur, str):
+                req_key = _norm_key(req_cur)
+                if req_key == rem_key or req_key.startswith(rem_key + "\\"):
+                    _RELAY_STATE["requestedRunPath"] = None
+            pref_cur = _RELAY_STATE.get("preferredWatchFolder")
+            if isinstance(pref_cur, str) and _norm_key(pref_cur) == rem_key:
+                _RELAY_STATE["preferredWatchFolder"] = cur_list[0] if cur_list else None
             msg = f"Removed watch path: {raw}"
         else:
             folder_entry = str(Path(raw).parent) if is_xlsx and ("\\" in raw or "/" in raw) else raw
-            if folder_entry and all(p.lower() != folder_entry.lower() for p in cur_list):
-                cur_list.append(folder_entry)
+            if folder_entry:
+                f_key = _norm_key(folder_entry)
+                cur_list = [folder_entry] + [p for p in cur_list if _norm_key(p) != f_key]
             _RELAY_STATE["watchFolders"] = cur_list[:12]
+            _RELAY_STATE["preferredWatchFolder"] = folder_entry if folder_entry else None
             if is_xlsx:
                 _RELAY_STATE["requestedRunPath"] = raw
                 msg = f"Watching workbook directly: {Path(raw).name} (and its folder)"
             else:
                 _RELAY_STATE["requestedRunPath"] = None
-                msg = f"Added folder to scan: {folder_entry}"
+                msg = f"Now watching folder: {folder_entry}"
+        _RELAY_STATE["watchFoldersSeq"] = int(_RELAY_STATE.get("watchFoldersSeq") or 0) + 1
         _RELAY_STATE["pollGen"] = int(_RELAY_STATE.get("pollGen") or 0) + 1
         _RELAY_COND.notify_all()
 
@@ -2771,6 +2810,7 @@ def api_robot_status(run_path: Optional[str] = Query(default=None)) -> Dict[str,
         relayed["activeCommand"] = active_cmd
         relayed["simAgentManaged"] = sim_managed
         relayed["customWatchFolders"] = custom_watch_folders
+        relayed["expectedAgentVersion"] = _EXPECTED_AGENT_VERSION
         if not agent_online:
             relayed["state"] = "not_configured"
             mins = max(1, age // 60)
@@ -2884,6 +2924,7 @@ def api_robot_status(run_path: Optional[str] = Query(default=None)) -> Dict[str,
         "rawLogTail": raw_tail[-40:],
         "hardware": _hardware_state_snapshot(),
         "simAgentManaged": sim_managed,
+        "expectedAgentVersion": _EXPECTED_AGENT_VERSION,
     }
 
 
@@ -2900,6 +2941,8 @@ def _command_snippet(cmd: str, p: Dict[str, Any]) -> tuple[str, str]:
         return ("Release USB & CAN ports so main.py can use the robot", "pt.close_ports_and_zeus(); gt.close_gantry()")
     if cmd == "home_xy":
         return ("Raise arm safely and home X/Y to (0, 0)", "gt.home_xy()")
+    if cmd == "recover_and_home":
+        return ("Clear alarms, raise Z safely, verify no tip attached, and re-home X/Y", "gt.kill_alarm(); zm.move_zeus_to_traverse_height(); gt.home_xy()")
     if cmd == "move_idle":
         return ("Move pipetter arm to safe parking position", "gt.move_to_idle_position()")
     if cmd == "move_z_traverse":
@@ -3552,6 +3595,19 @@ def api_robot_command(req: RobotCommandRequest, request: Request) -> Dict[str, A
             elif cmd == "home_xy":
                 _safe_local_home_xy(zm, gt)
                 human_msg = "Moved pipetter arm back to home (0, 0)."
+            elif cmd == "recover_and_home":
+                if hasattr(zm, "setEmergencyStop"):
+                    try:
+                        zm.setEmergencyStop(0)
+                    except Exception:
+                        pass
+                if hasattr(gt, "kill_alarm"):
+                    try:
+                        gt.kill_alarm()
+                    except Exception:
+                        pass
+                _safe_local_home_xy(zm, gt)
+                human_msg = "Cleared alarms, verified no tip is attached, and re-homed arm to (0, 0)."
             elif cmd == "move_idle":
                 gt.move_to_idle_position()
                 _ROBOT_HW["currentPosition"] = "Park / Idle"

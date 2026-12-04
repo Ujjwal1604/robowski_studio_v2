@@ -414,7 +414,8 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
           default_z: defaultZ,
         });
       } else {
-        await onRunCommand('move_to_plate', { plate_id: plateSlot, container_id: 0 });
+        await onRunCommand('move_to_container', { plate_id: plateSlot, container_id: 0 });
+        setLocalHint(`Moved over plate${plateSlot} A1. Lower Z, fine-nudge over well center, and click Capture A1.`);
       }
       return;
     }

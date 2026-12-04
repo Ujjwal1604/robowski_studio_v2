@@ -577,11 +577,32 @@ export interface RobotStockLiveLevel {
   percentRemaining: number;
 }
 
+export const EXPECTED_ROBOT_AGENT_VERSION = '2.2.0';
+
+export interface RobotCalibratedDeckCoords {
+  version?: number;
+  robotName?: string;
+  source?: 'live' | 'cached';
+  updatedAt?: string;
+  plates: Record<string, { count: number; slots: Array<[number, number]> }>;
+  tipRacks?: Partial<Record<'50ul' | '300ul' | '1000ul', [number, number]>>;
+  trash?: [number, number];
+  idle?: [number, number];
+  balance?: [number, number];
+  nanodrop?: [number, number];
+}
+
+export interface RobotWellRecipeItem {
+  substance: string;
+  volumeUl: number;
+}
+
 export interface RobotRunProgress {
   fileName: string;
   relativePath: string;
   sheetName?: string;
   updatedIso: string;
+  runStartedIso?: string | null;
   totalVials: number;
   completedVials: number;
   inProgressVials: number;
@@ -597,6 +618,7 @@ export interface RobotRunProgress {
   substances: RobotSubstanceProgress[];
   wellStates: Array<'completed' | 'in_progress' | 'not_started'>;
   wellDetails?: string[];
+  wellRecipes?: RobotWellRecipeItem[][];
   stocks: RobotStockLiveLevel[];
 }
 
@@ -750,6 +772,7 @@ export interface RobotHardwareState {
   platePresets?: RobotPlatePreset[];
   deckLayout?: RobotDeckPlateInfo[];
   deckLayoutLive?: boolean;
+  calibratedDeckCoords?: RobotCalibratedDeckCoords | null;
 }
 
 export interface RobotActiveCommandState {
@@ -764,6 +787,8 @@ export interface RobotActiveCommandState {
 export interface RobotLiveStatus {
   ok: boolean;
   robotName: string;
+  agentVersion?: string | null;
+  expectedAgentVersion?: string | null;
   state: 'running' | 'waiting_user' | 'idle' | 'error' | 'not_configured';
   headline: string;
   detail: string;

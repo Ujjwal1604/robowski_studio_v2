@@ -60,6 +60,7 @@ from robot_safety import (  # noqa: E402
     ALLOWED_COMMANDS as _ALLOWED_COMMANDS,
     ALLOWED_SOLVENTS as _ALLOWED_SOLVENTS,
     COMMANDS_ALLOWED_WITHOUT_HOMING as _COMMANDS_ALLOWED_WITHOUT_HOMING,
+    EXPECTED_ROBOT_AGENT_VERSION as AGENT_VERSION,
     MAX_CUSTOM_PRESETS as _MAX_CUSTOM_PRESETS,
     PinRateLimiter,
     apply_custom_xy_to_container as _apply_custom_xy_to_container,
@@ -468,6 +469,8 @@ class RobotPcAgent:
         self.requested_run_path: Optional[str] = None
         self.extra_watch_folders: List[Path] = []
         self._extra_watch_raw: List[str] = []
+        self._watch_folders_seq: int = 0
+        self._preferred_watch_dir: Optional[Path] = None
         try:
             self.idle_release_sec = max(0, int(os.environ.get("ROBOWSKI_IDLE_RELEASE_SEC", "300").strip() or "300"))
         except ValueError:
@@ -486,6 +489,8 @@ class RobotPcAgent:
         self._cmd_thread: Optional[threading.Thread] = None
         self._active_cmd_id: Optional[str] = None
         self._cached_deck_layout: Optional[List[Dict[str, Any]]] = None
+        self._cached_calibrated_coords: Optional[Dict[str, Any]] = self._load_calibrated_deck_coords()
+        self._last_micro_push_mono: float = 0.0
         self._disk_scan_cache_mono: float = 0.0
         self._disk_scan_cache_req: Optional[str] = None
         self._disk_scan_cache: Optional[Dict[str, Any]] = None
@@ -529,6 +534,153 @@ class RobotPcAgent:
         if self._cached_deck_layout:
             return self._cached_deck_layout
         return _default_deck_layout_for_robot(self.robot_name)
+
+    def _calibration_cache_file(self) -> Path:
+        return SCRIPT_DIR / "deck_calibration_cache.json"
+
+    def _load_calibrated_deck_coords(self) -> Optional[Dict[str, Any]]:
+        fp = self._calibration_cache_file()
+        if not fp.exists() or not fp.is_file():
+            return None
+        try:
+            raw = json.loads(fp.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("plates"), dict) and raw["plates"]:
+                raw["source"] = "cached"
+                return raw
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _extract_xy_pair(obj: Any) -> Optional[List[float]]:
+        if obj is None:
+            return None
+        val = obj
+        if not isinstance(val, (list, tuple)):
+            val = getattr(obj, "xy", None)
+        if isinstance(val, (list, tuple)) and len(val) >= 2:
+            try:
+                x, y = float(val[0]), float(val[1])
+                if math.isfinite(x) and math.isfinite(y):
+                    return [round(x, 3), round(y, 3)]
+            except Exception:
+                return None
+        return None
+
+    def _extract_and_cache_calibrated_deck_coords(self, brb: Any, gt: Any = None, pt: Any = None) -> Optional[Dict[str, Any]]:
+        if brb is None:
+            return None
+        plates_out: Dict[str, Any] = {}
+        plate_list = getattr(brb, "plate_list", None) or []
+        for idx, plate in enumerate(plate_list):
+            containers = getattr(plate, "containers", None) or []
+            slots: List[List[float]] = []
+            for c in containers:
+                xy = self._extract_xy_pair(c)
+                if xy is not None:
+                    slots.append(xy)
+            if slots:
+                plates_out[str(idx)] = {
+                    "count": len(slots),
+                    "slots": slots,
+                }
+        if not plates_out:
+            return None
+
+        tip_racks_out: Dict[str, List[float]] = {}
+        for attr_name in ("tip_racks", "tip_rack_dict", "tip_rack_map"):
+            tr_map = getattr(brb, attr_name, None)
+            if isinstance(tr_map, dict):
+                for tt in ("50ul", "300ul", "1000ul"):
+                    rack_obj = tr_map.get(tt)
+                    if rack_obj is not None:
+                        tips_list = getattr(rack_obj, "tips", None) or getattr(rack_obj, "containers", None) or []
+                        xy = self._extract_xy_pair(tips_list[0]) if tips_list else self._extract_xy_pair(rack_obj)
+                        if xy is not None:
+                            tip_racks_out[tt] = xy
+        for tt, attrs in (
+            ("50ul", ("tip_rack_50ul", "tips_50ul")),
+            ("300ul", ("tip_rack_300ul", "tips_300ul")),
+            ("1000ul", ("tip_rack_1000ul", "tips_1000ul")),
+        ):
+            if tt in tip_racks_out:
+                continue
+            for an in attrs:
+                rack_obj = getattr(brb, an, None)
+                if rack_obj is not None:
+                    tips_list = getattr(rack_obj, "tips", None) or getattr(rack_obj, "containers", None) or []
+                    xy = self._extract_xy_pair(tips_list[0]) if tips_list else self._extract_xy_pair(rack_obj)
+                    if xy is not None:
+                        tip_racks_out[tt] = xy
+                        break
+
+        trash_xy = (
+            self._extract_xy_pair(getattr(brb, "trash_bin", None))
+            or self._extract_xy_pair(getattr(brb, "trash", None))
+            or self._extract_xy_pair(getattr(gt, "trash_xy", None))
+            or self._extract_xy_pair(getattr(gt, "trash_position", None))
+        )
+        idle_xy = (
+            self._extract_xy_pair(getattr(gt, "idle_position", None))
+            or self._extract_xy_pair(getattr(gt, "idle_xy", None))
+            or self._extract_xy_pair(getattr(brb, "idle_position", None))
+        )
+        balance_xy = (
+            self._extract_xy_pair(getattr(brb, "balance", None))
+            or self._extract_xy_pair(getattr(brb, "balance_cuvette", None))
+            or self._extract_xy_pair(getattr(pt, "balance_xy", None))
+        )
+        nanodrop_xy = (
+            self._extract_xy_pair(getattr(brb, "nanodrop_pedestal", None))
+            or self._extract_xy_pair(getattr(brb, "nanodrop", None))
+        )
+
+        payload: Dict[str, Any] = {
+            "version": 1,
+            "robotName": self.robot_name,
+            "source": "live",
+            "updatedAt": datetime.now(timezone.utc).isoformat(),
+            "plates": plates_out,
+            **({"tipRacks": tip_racks_out} if tip_racks_out else {}),
+            **({"trash": trash_xy} if trash_xy else {}),
+            **({"idle": idle_xy} if idle_xy else {}),
+            **({"balance": balance_xy} if balance_xy else {}),
+            **({"nanodrop": nanodrop_xy} if nanodrop_xy else {}),
+        }
+        self._cached_calibrated_coords = payload
+        # Only persist real physical robot calibration to disk (never overwrite with --simulate coords)
+        if not self.simulate:
+            try:
+                self._calibration_cache_file().write_text(
+                    json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            except OSError:
+                pass
+        return payload
+
+    def _get_calibrated_deck_coords(self) -> Optional[Dict[str, Any]]:
+        return self._cached_calibrated_coords
+
+    def _push_micro_step(
+        self,
+        position_label: str,
+        xy: Optional[List[float]] = None,
+        z: Optional[int] = None,
+        force: bool = False,
+    ) -> None:
+        """Non-blocking micro-step status update so the browser reflects live sub-actions without slowing pipetting."""
+        if position_label:
+            self.hw["currentPosition"] = position_label
+        if xy is not None and len(xy) >= 2:
+            self.hw["currentXY"] = [round(float(xy[0]), 3), round(float(xy[1]), 3)]
+        if z is not None:
+            self.hw["currentZ"] = int(z)
+        self.hw["lastActivityMono"] = time.monotonic()
+        now_m = time.monotonic()
+        if not force and (now_m - self._last_micro_push_mono) < 0.45:
+            return
+        self._last_micro_push_mono = now_m
+        threading.Thread(target=self._push_status_now, daemon=True).start()
 
     def _presets_file(self) -> Path:
         return SCRIPT_DIR / "custom_plates.json"
@@ -656,10 +808,12 @@ class RobotPcAgent:
                 pass
 
         _add(self._data_dir())
-        for extra in _read_optional_folder_list("watch_folders.txt"):
-            _add(extra)
         for extra in self.extra_watch_folders:
             _add(extra)
+        # Only fall back to watch_folders.txt when the UI hasn't explicitly updated watchFolders in this session
+        if self._watch_folders_seq == 0:
+            for extra in _read_optional_folder_list("watch_folders.txt"):
+                _add(extra)
         # Include custom default save folder if it already exists on disk
         try:
             raw_save = (
@@ -672,11 +826,24 @@ class RobotPcAgent:
             pass
         return roots
 
-    def _sync_extra_watch_folders(self, raw_items: List[Any]) -> None:
+    def _sync_extra_watch_folders(
+        self,
+        raw_items: List[Any],
+        seq: Optional[int] = None,
+        preferred_raw: Optional[Any] = None,
+    ) -> None:
         cleaned = [str(x).strip().strip('"').strip("'") for x in raw_items if isinstance(x, str) and str(x).strip()]
-        if cleaned == self._extra_watch_raw:
+        next_seq = int(seq) if isinstance(seq, int) and seq >= 0 else self._watch_folders_seq
+        pref_str = (
+            str(preferred_raw).strip().strip('"').strip("'")
+            if isinstance(preferred_raw, str) and str(preferred_raw).strip()
+            else ""
+        )
+        prev_pref_str = str(self._preferred_watch_dir) if self._preferred_watch_dir is not None else ""
+        if cleaned == self._extra_watch_raw and next_seq == self._watch_folders_seq and pref_str.lower() == prev_pref_str.lower():
             return
         self._extra_watch_raw = cleaned
+        self._watch_folders_seq = next_seq
         resolved_dirs: List[Path] = []
         seen: set[str] = set()
         for item in cleaned:
@@ -695,22 +862,28 @@ class RobotPcAgent:
             except OSError:
                 continue
         self.extra_watch_folders = resolved_dirs
+        pref_dir: Optional[Path] = None
+        if pref_str and not _is_protected_system_path(pref_str):
+            try:
+                p_cand = Path(pref_str).expanduser().resolve()
+                p_dir = p_cand.parent if p_cand.is_file() else p_cand
+                if not _is_protected_system_path(str(p_dir)) and p_dir.exists() and p_dir.is_dir():
+                    pref_dir = p_dir
+            except OSError:
+                pref_dir = None
+        self._preferred_watch_dir = pref_dir or (resolved_dirs[0] if resolved_dirs else None)
         self._disk_scan_cache = None
-        # Persist to watch_folders.txt next to this script when writable (e.g. USB stick)
-        try:
-            wf_path = SCRIPT_DIR / "watch_folders.txt"
-            if resolved_dirs:
-                existing = _read_optional_folder_list("watch_folders.txt")
-                merged: List[str] = []
-                m_seen: set[str] = set()
-                for p in list(existing) + resolved_dirs:
-                    k = str(p).lower()
-                    if k not in m_seen:
-                        m_seen.add(k)
-                        merged.append(str(p))
-                wf_path.write_text("\n".join(merged) + "\n", encoding="utf-8")
-        except OSError:
-            pass
+        # Persist to watch_folders.txt next to this script when writable (e.g. USB stick).
+        # When user explicitly edited folders in the UI (seq > 0), mirror the exact list so removals stick.
+        if next_seq > 0:
+            try:
+                wf_path = SCRIPT_DIR / "watch_folders.txt"
+                if resolved_dirs:
+                    wf_path.write_text("\n".join(str(p) for p in resolved_dirs) + "\n", encoding="utf-8")
+                elif wf_path.exists():
+                    wf_path.write_text("", encoding="utf-8")
+            except OSError:
+                pass
 
     def _find_tip_rack_json(self, data_dir: Optional[Path]) -> Optional[Path]:
         sub = "roboski1" if "1" in self.robot_name else "roboski2"
@@ -1134,6 +1307,7 @@ class RobotPcAgent:
             reagent_steps_total = 0
             well_states: List[str] = []
             well_details: List[str] = []
+            well_recipes: List[List[Dict[str, Any]]] = []
             sub_done: Dict[str, int] = {s: 0 for s in vol_subs}
             sub_total: Dict[str, int] = {s: 0 for s in vol_subs}
             extra_sub_order: List[str] = []
@@ -1167,14 +1341,18 @@ class RobotPcAgent:
 
                 # Track expected non-zero reagent additions from vol# columns
                 row_nonzero_subs: List[str] = []
+                row_recipe: List[Dict[str, Any]] = []
                 for s_name in vol_subs:
                     ci = vol_col_by_sub.get(s_name.lower())
                     if ci is not None and ci < len(row) and row[ci] is not None:
                         try:
-                            if float(row[ci]) > 0.0:
+                            vol_val = float(row[ci])
+                            if vol_val > 0.0:
                                 row_nonzero_subs.append(s_name)
+                                row_recipe.append({"substance": s_name, "volumeUl": round(vol_val, 1)})
                         except (TypeError, ValueError):
                             pass
+                well_recipes.append(row_recipe)
 
                 raw_status_val = row[status_col] if (status_col is not None and status_col < len(row)) else None
                 col_state = self._classify_step_state(raw_status_val)
@@ -1339,12 +1517,24 @@ class RobotPcAgent:
                 rel = str(xlsx_path.resolve().relative_to(base_dir.resolve())).replace("\\", "/") if base_dir else xlsx_path.name
             except ValueError:
                 rel = xlsx_path.name
-            mtime = xlsx_path.stat().st_mtime
+            st = xlsx_path.stat()
+            mtime = st.st_mtime
+            run_started_iso: Optional[str] = None
+            try:
+                created_dt = getattr(getattr(wb, "properties", None), "created", None)
+                if isinstance(created_dt, datetime):
+                    if created_dt.tzinfo is None:
+                        created_dt = created_dt.replace(tzinfo=timezone.utc)
+                    if created_dt.timestamp() <= mtime:
+                        run_started_iso = created_dt.astimezone(timezone.utc).isoformat()
+            except Exception:
+                run_started_iso = None
             return {
                 "fileName": xlsx_path.name,
                 "relativePath": rel,
                 "sheetName": sheet_name,
                 "updatedIso": datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat(),
+                "runStartedIso": run_started_iso,
                 "totalVials": total_vials,
                 "completedVials": completed_vials,
                 "inProgressVials": in_progress_vials,
@@ -1358,8 +1548,9 @@ class RobotPcAgent:
                 "dilutionBarcodes": dilution_barcodes,
                 "reactionDurationHours": reaction_duration,
                 "substances": substances,
-                "wellStates": well_states[:162],
-                "wellDetails": well_details[:162],
+                "wellStates": well_states[:384],
+                "wellDetails": well_details[:384],
+                "wellRecipes": well_recipes[:384],
                 "stocks": stocks_live,
             }
         finally:
@@ -1515,16 +1706,23 @@ class RobotPcAgent:
             "platePresets": self._load_plate_presets(),
             "deckLayout": self._get_deck_layout(),
             "deckLayoutLive": self.hw.get("brb") is not None,
+            "calibratedDeckCoords": self._get_calibrated_deck_coords(),
         }
 
     def collect_status(self) -> Dict[str, Any]:
         self._check_idle_auto_release()
         data_dir = self._data_dir()
         now_mono = time.monotonic()
+        sr_job_cur = self.hw.get("scriptRun")
+        is_actively_running = bool(
+            self._is_worker_busy()
+            or (isinstance(sr_job_cur, dict) and sr_job_cur.get("active"))
+        )
+        cache_ttl = 0.4 if is_actively_running else 2.0
         cache_valid = (
             self._disk_scan_cache is not None
             and self._disk_scan_cache_req == self.requested_run_path
-            and (now_mono - self._disk_scan_cache_mono) < 5.0
+            and (now_mono - self._disk_scan_cache_mono) < cache_ttl
         )
         # Immediately invalidate cache if the watched .xlsx or .log file changed on disk!
         if cache_valid and self._disk_scan_cache is not None:
@@ -1590,10 +1788,28 @@ class RobotPcAgent:
             target: Optional[Path] = requested_xlsx
             if target is None and script_xlsx is not None and isinstance(sr_cur, dict) and sr_cur.get("active"):
                 target = script_xlsx
-            if target is None and logged_xlsx is not None:
-                target = logged_xlsx
-            if target is None and script_xlsx is not None:
-                target = script_xlsx
+
+            # Helper to check if Robowski's log was written very recently (meaning logged_xlsx is actively running right now)
+            log_is_live = False
+            if log_file is not None:
+                try:
+                    log_age = max(0.0, datetime.now(timezone.utc).timestamp() - log_file.stat().st_mtime)
+                    log_is_live = log_age <= 180.0
+                except OSError:
+                    log_is_live = False
+
+            def _safe_mtime(p: Optional[Path]) -> float:
+                if p is None:
+                    return -1.0
+                try:
+                    return p.stat().st_mtime
+                except OSError:
+                    return -1.0
+
+            # Resolve newest Robowski run workbook overall and inside the user's most recently added watch folder
+            newest_overall: Optional[Path] = None
+            newest_in_preferred: Optional[Path] = None
+            pref_root = self._preferred_watch_dir
             if target is None and available_runs:
                 for cand_run in available_runs:
                     cand_p = self._resolve_allowed_xlsx(
@@ -1602,16 +1818,40 @@ class RobotPcAgent:
                         cand_run.get("fullPath") or cand_run["relativePath"],
                         script_xlsx=script_xlsx,
                     )
-                    if cand_p is not None and self._is_robowski_run_xlsx(cand_p):
-                        target = cand_p
-                        break
-                if target is None:
-                    target = self._resolve_allowed_xlsx(
-                        roots,
-                        logged_xlsx,
-                        available_runs[0].get("fullPath") or available_runs[0]["relativePath"],
-                        script_xlsx=script_xlsx,
-                    )
+                    if cand_p is None:
+                        continue
+                    is_run = self._is_robowski_run_xlsx(cand_p)
+                    if is_run and (newest_overall is None or _safe_mtime(cand_p) > _safe_mtime(newest_overall)):
+                        newest_overall = cand_p
+                    if pref_root is not None:
+                        try:
+                            cand_p.relative_to(pref_root)
+                            if is_run and (newest_in_preferred is None or _safe_mtime(cand_p) > _safe_mtime(newest_in_preferred)):
+                                newest_in_preferred = cand_p
+                        except ValueError:
+                            pass
+
+            if target is None and log_is_live and logged_xlsx is not None:
+                target = logged_xlsx
+            if target is None and newest_in_preferred is not None:
+                # Honor the folder the user most recently added unless a log-tracked run was modified more recently
+                if logged_xlsx is not None and _safe_mtime(logged_xlsx) > _safe_mtime(newest_in_preferred):
+                    target = logged_xlsx
+                else:
+                    target = newest_in_preferred
+            if target is None and logged_xlsx is not None and (newest_overall is None or _safe_mtime(logged_xlsx) >= _safe_mtime(newest_overall)):
+                target = logged_xlsx
+            if target is None and newest_overall is not None:
+                target = newest_overall
+            if target is None and script_xlsx is not None:
+                target = script_xlsx
+            if target is None and available_runs:
+                target = self._resolve_allowed_xlsx(
+                    roots,
+                    logged_xlsx,
+                    available_runs[0].get("fullPath") or available_runs[0]["relativePath"],
+                    script_xlsx=script_xlsx,
+                )
             target_mtime: Optional[float] = None
             if target is not None:
                 try:
@@ -1627,6 +1867,11 @@ class RobotPcAgent:
                     and prev_cached.get("active_run") is not None
                 ):
                     active_run = prev_cached["active_run"]
+                # Refine runStartedIso from Robowski's active log if the log references this workbook
+                if isinstance(active_run, dict) and raw_tail:
+                    log_start_iso = self._extract_log_run_start_iso(raw_tail, target.name)
+                    if log_start_iso:
+                        active_run["runStartedIso"] = log_start_iso
 
             recent_activity = [self._translate_log(ln) for ln in raw_tail[-25:]][::-1]
 
@@ -1720,6 +1965,7 @@ class RobotPcAgent:
         return {
             "ok": True,
             "robotName": self.robot_name,
+            "agentVersion": AGENT_VERSION,
             "state": state,
             "headline": headline,
             "detail": detail,
@@ -1735,6 +1981,31 @@ class RobotPcAgent:
             "rawLogTail": raw_tail[-40:],
             "hardware": self._hardware_snapshot(),
         }
+
+    @staticmethod
+    def _extract_log_run_start_iso(raw_tail: List[str], xlsx_name: str) -> Optional[str]:
+        """Finds the earliest timestamp in the current log tail for this run so mid-run ETA works immediately."""
+        if not raw_tail:
+            return None
+        target_low = (xlsx_name or "").lower()
+        first_ts: Optional[str] = None
+        matched_ts: Optional[str] = None
+        for ln in raw_tail:
+            m = re.match(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})", ln.strip())
+            if not m:
+                continue
+            ts_str = f"{m.group(1)}T{m.group(2)}"
+            try:
+                local_dt = datetime.fromisoformat(ts_str).astimezone()
+                iso = local_dt.astimezone(timezone.utc).isoformat()
+            except Exception:
+                continue
+            if first_ts is None:
+                first_ts = iso
+            if target_low and target_low in ln.lower():
+                matched_ts = iso
+                break
+        return matched_ts or first_ts
 
     @staticmethod
     def _is_zeus_dir(folder: Path) -> bool:
@@ -1975,6 +2246,14 @@ class RobotPcAgent:
         # Match main.py initiate_hardware() 1-to-1: Zeus and Arduino/GRBL MUST have
         # their 3-second boot waits after opening CAN/COM5 or GRBL drops $H during DTR reset
         # and pipetter.py's send_to_xy_stage() hangs forever waiting for 'ok'.
+        # R4: Non-invasive pre-check of visible serial ports so busy/missing COM ports produce clear diagnostics.
+        visible_ports: List[str] = []
+        try:
+            import serial.tools.list_ports as _list_ports  # type: ignore
+            visible_ports = [str(p.device) for p in _list_ports.comports() if getattr(p, "device", None)]
+        except Exception:
+            visible_ports = []
+
         zm: Any = None
         gt: Any = None
         try:
@@ -1996,7 +2275,7 @@ class RobotPcAgent:
                 pass
             pt = pipetter.Pipetter(zeus=zm, gantry=gt)
             time.sleep(1)
-        except Exception:
+        except Exception as exc:
             # Never leak an open Zeus CAN bus or COM port if a later step (like busy COM5) fails!
             for fn in (
                 lambda: gt.serial.close() if gt is not None and getattr(gt, "serial", None) is not None else None,
@@ -2007,6 +2286,10 @@ class RobotPcAgent:
                     fn()
                 except Exception:
                     pass
+            low_err = str(exc).lower()
+            if ("com" in low_err or "serial" in low_err or "port" in low_err) and visible_ports:
+                ports_note = ", ".join(visible_ports[:8])
+                raise RuntimeError(f"{exc} (Detected ports on Robot PC: {ports_note})") from exc
             raise
         self.hw.update(
             {
@@ -2022,6 +2305,11 @@ class RobotPcAgent:
                 "lastError": None,
             }
         )
+        # R1: Extract real calibrated XY deck coordinates and cache them for 1-to-1 simulation sync
+        try:
+            self._extract_and_cache_calibrated_deck_coords(brb, gt=gt, pt=pt)
+        except Exception:
+            pass
 
     def _safe_home_xy(self, zm: Any, gt: Any) -> None:
         """
@@ -3195,6 +3483,20 @@ class RobotPcAgent:
                 elif cmd == "home_xy":
                     self._safe_home_xy(zm, gt)
                     msg = "Moved arm back to home (0, 0)."
+                elif cmd == "recover_and_home":
+                    self._emergency_stop_flag.clear()
+                    if hasattr(zm, "setEmergencyStop"):
+                        try:
+                            zm.setEmergencyStop(0)
+                        except Exception:
+                            pass
+                    if hasattr(gt, "kill_alarm"):
+                        try:
+                            gt.kill_alarm()
+                        except Exception:
+                            pass
+                    self._safe_home_xy(zm, gt)
+                    msg = "Cleared alarms, verified no tip is attached, and re-homed arm to (0, 0)."
                 elif cmd == "move_idle":
                     gt.move_to_idle_position()
                     self.hw["currentPosition"] = "Park / Idle"
@@ -3565,6 +3867,7 @@ class RobotPcAgent:
                                 self.hw["lastActivityMono"] = time.monotonic()
 
                                 if change_tip_each:
+                                    self._push_micro_step(f"Picking {tip_type.replace('ul', ' µL')} tip ({idx_i + 1}/{len(pairs)})")
                                     if self._tip_currently_attached(zm):
                                         self._safe_change_tip(zm, pt, tip_type, data_dir=data_dir)
                                     else:
@@ -3586,6 +3889,12 @@ class RobotPcAgent:
                                 )
                                 src_c.liquid_surface_height = src_z
                                 dst_c.liquid_surface_height = dst_z
+                                src_xy = self._extract_xy_pair(src_c)
+                                dst_xy = self._extract_xy_pair(dst_c)
+                                self._push_micro_step(
+                                    f"Aspirating {vol_ul:g} µL at plate{src_plate} {src_code} → plate{dst_plate} {dst_code}",
+                                    xy=src_xy,
+                                )
 
                                 ev = SimpleNamespace(
                                     source_container=src_c,
@@ -3624,18 +3933,11 @@ class RobotPcAgent:
                                 job_state["completedList"].append(src_w)
                                 job_state["completedPairs"].append([src_w, dst_w])
                                 job_state["completedWells"] = len(job_state["completedPairs"])
-                                self.hw["currentPosition"] = f"plate{dst_plate} {dst_code}"
-                                try:
-                                    self.hw["currentXY"] = [
-                                        round(float(dst_c.xy[0]), 3),
-                                        round(float(dst_c.xy[1]), 3),
-                                    ]
-                                except Exception:
-                                    pass
-                                self.hw["currentZ"] = int(
-                                    getattr(zm, "pos", None) or getattr(zm, "ZeusTraversePosition", 880)
+                                self._push_micro_step(
+                                    f"Dispensed plate{dst_plate} {dst_code} ({job_state['completedWells']}/{len(pairs)})",
+                                    xy=dst_xy,
+                                    z=int(getattr(zm, "pos", None) or getattr(zm, "ZeusTraversePosition", 880)),
                                 )
-                                self.hw["lastActivityMono"] = time.monotonic()
 
                             else:
                                 job_state["state"] = "completed"
@@ -3647,6 +3949,7 @@ class RobotPcAgent:
                                 )
 
                             if drop_tip_at_end and not self._emergency_stop_flag.is_set() and (getattr(zm, "tip_on_zeus", "") or ""):
+                                self._push_micro_step("Dropping tip in waste bin", force=True)
                                 pt.discard_tip()
                                 self.hw["currentTip"] = ""
                                 self.hw["currentPosition"] = "Trash bin"
@@ -4059,12 +4362,11 @@ class RobotPcAgent:
                                             if p_idx == len(phases) - 1:
                                                 nd_state["wellStatuses"][w] = "done"
                                                 st_prog["completedWells"] = w_off + 1
-                                            self.hw["currentPosition"] = f"plate{dst_plate_for_phase} {dst_lbl}"
-                                            try:
-                                                self.hw["currentXY"] = [round(float(dst_c.xy[0]), 3), round(float(dst_c.xy[1]), 3)]
-                                            except Exception:
-                                                pass
-                                            self.hw["currentZ"] = int(getattr(zm, "pos", None) or getattr(zm, "ZeusTraversePosition", 880))
+                                            self._push_micro_step(
+                                                f"Solvent → plate{dst_plate_for_phase} {dst_lbl} ({w_off + 1}/{len(wells)})",
+                                                xy=self._extract_xy_pair(dst_c),
+                                                z=int(getattr(zm, "pos", None) or getattr(zm, "ZeusTraversePosition", 880)),
+                                            )
 
                                         if halted:
                                             break
@@ -4138,12 +4440,11 @@ class RobotPcAgent:
                                             if p_idx == len(phases) - 1:
                                                 nd_state["wellStatuses"][w] = "done"
                                                 st_prog["completedWells"] = w_off + 1
-                                            self.hw["currentPosition"] = f"plate{dp} {dst_lbl}"
-                                            try:
-                                                self.hw["currentXY"] = [round(float(dst_c.xy[0]), 3), round(float(dst_c.xy[1]), 3)]
-                                            except Exception:
-                                                pass
-                                            self.hw["currentZ"] = int(getattr(zm, "pos", None) or getattr(zm, "ZeusTraversePosition", 880))
+                                            self._push_micro_step(
+                                                f"Diluted plate{dp} {dst_lbl} ({w_off + 1}/{len(wells)})",
+                                                xy=self._extract_xy_pair(dst_c),
+                                                z=int(getattr(zm, "pos", None) or getattr(zm, "ZeusTraversePosition", 880)),
+                                            )
 
                                         if halted:
                                             break
@@ -4632,7 +4933,7 @@ class RobotPcAgent:
         except OSError:
             pass
 
-        print(f"[Robowski Helper] Robot: {self.robot_name}")
+        print(f"[Robowski Helper v{AGENT_VERSION}] Robot: {self.robot_name}")
         print(f"[Robowski Helper] Robowski main.py folder: {self._find_zeus_dir() or 'Not found yet (set ROBOWSKI_MAIN_FOLDER in .bat if using hardware buttons)'}")
         print(f"[Robowski Helper] Data folder: {self._data_dir() or 'Not set (log-tracking still works)'}")
         print(f"[Robowski Helper] Instant command channel (long-poll + Keep-Alive) connected to: {self.server_url}")
@@ -4684,7 +4985,11 @@ class RobotPcAgent:
                             self.requested_run_path = new_req
                             self._disk_scan_cache = None
                     if "watchFolders" in reply and isinstance(reply.get("watchFolders"), list):
-                        self._sync_extra_watch_folders(reply.get("watchFolders"))
+                        self._sync_extra_watch_folders(
+                            reply.get("watchFolders"),
+                            seq=reply.get("watchFoldersSeq"),
+                            preferred_raw=reply.get("preferredWatchFolder"),
+                        )
 
                     # Priority 1: Handle stop signals immediately on the main polling thread
                     stop_sig = reply.get("stopSignal")

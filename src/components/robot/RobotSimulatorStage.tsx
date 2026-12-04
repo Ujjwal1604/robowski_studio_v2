@@ -208,6 +208,17 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
             <span style={{ color: hw.homed ? 'var(--ok)' : 'var(--warn)', fontWeight: 600 }}>
               {hw.homed ? 'Homed' : hw.connected ? 'Not homed' : 'Disconnected'}
             </span>
+            {snapshot.calibratedSyncActive && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span
+                  style={{ color: 'var(--ok)', fontWeight: 600 }}
+                  title={`Using real calibrated coordinates (${snapshot.calibratedSyncSource || 'cached'}) from ${snapshot.calibratedSyncRobot || 'Robot PC'}`}
+                >
+                  Calibrated 1:1 ({snapshot.calibratedSyncSource === 'live' ? 'live' : 'synced'})
+                </span>
+              </>
+            )}
           </div>
         </div>
 
@@ -223,25 +234,37 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
               borderRadius: '6px',
               background: 'var(--soft)',
               border: '1px solid var(--line)',
+              flexWrap: 'wrap',
             }}
           >
-            {([1, 5, 20, 0] as SimSpeed[]).map((s) => (
+            {(
+              [
+                { v: 0.25 as SimSpeed, label: '0.25×', title: 'Quarter-speed gantry motion (very slow)' },
+                { v: 0.5 as SimSpeed, label: '0.5×', title: 'Half-speed gantry motion (slow)' },
+                { v: 1 as SimSpeed, label: '1×', title: 'Real-time physical gantry speed' },
+                { v: 5 as SimSpeed, label: '5×', title: '5× fast gantry motion' },
+                { v: 20 as SimSpeed, label: '20×', title: '20× turbo gantry motion' },
+                { v: 0 as SimSpeed, label: 'Instant', title: 'Instant (skip gantry travel animation)' },
+              ]
+            ).map((opt) => (
               <button
-                key={s}
+                key={opt.v}
                 type="button"
-                onClick={() => onChangeSpeed(s)}
+                title={opt.title}
+                onClick={() => onChangeSpeed(opt.v)}
                 style={{
                   border: 'none',
                   borderRadius: '4px',
                   padding: '4px 8px',
                   fontSize: '11.5px',
-                  fontWeight: speed === s ? 700 : 500,
+                  fontWeight: speed === opt.v ? 700 : 500,
                   cursor: 'pointer',
-                  background: speed === s ? 'var(--panel)' : 'transparent',
-                  color: speed === s ? 'var(--fg)' : 'var(--mut)',
+                  whiteSpace: 'nowrap',
+                  background: speed === opt.v ? 'var(--panel)' : 'transparent',
+                  color: speed === opt.v ? 'var(--fg)' : 'var(--mut)',
                 }}
               >
-                {s === 0 ? 'Instant' : `${s}×`}
+                {opt.label}
               </button>
             ))}
           </div>
@@ -976,53 +999,106 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                 </g>
               )}
 
-              {/* Moving Y-Axis FUYU Linear Arm (slides left/right along back & front rails) */}
-              <g style={{ transition: 'transform 140ms ease-out' }}>
+              {/* Moving Y-Axis FUYU Linear Arm (slides left/right along back & front rails via rAF) */}
+              <g transform={`translate(${headX}, 0)`}>
                 <rect
-                  x={headX - 4}
+                  x={-4}
                   y={22}
                   width="8"
                   height="428"
                   rx="2"
                   fill="var(--acc)"
-                  opacity="0.12"
+                  opacity="0.14"
                 />
                 <line
-                  x1={headX}
+                  x1={0}
                   y1={22}
-                  x2={headX}
+                  x2={0}
                   y2={450}
                   stroke="var(--acc)"
-                  strokeWidth="1.1"
-                  opacity="0.45"
+                  strokeWidth="1.25"
+                  opacity="0.52"
                 />
-                <line
-                  x1={16}
-                  y1={headY}
-                  x2={SVG_W - 16}
-                  y2={headY}
-                  stroke="var(--acc)"
-                  strokeWidth="0.8"
-                  strokeDasharray="3 3"
-                  opacity="0.3"
-                />
+                {/* Top & bottom carriage sliders riding the X rails */}
+                <rect x={-7} y={19} width="14" height="7" rx="2" fill="var(--acc)" opacity="0.65" />
+                <rect x={-7} y={446} width="14" height="7" rx="2" fill="var(--acc)" opacity="0.65" />
               </g>
+              <line
+                x1={16}
+                y1={headY}
+                x2={SVG_W - 16}
+                y2={headY}
+                stroke="var(--acc)"
+                strokeWidth="0.85"
+                strokeDasharray="3 3"
+                opacity="0.32"
+              />
 
-              {/* Animated Zeus R2 Pipetter Head Reticle */}
-              <g
-                transform={`translate(${headX}, ${headY})`}
-                style={{ transition: 'transform 140ms ease-out' }}
-              >
+              {/* Real-time rAF-Animated Zeus R2 Pipetter Head Reticle */}
+              <g transform={`translate(${headX}, ${headY})`}>
+                {/* Active phase halo (aspirate = sky blue, dispense = emerald, tip pick/drop = amber) */}
+                {(snapshot.activeLiquidPhase === 'aspirating' ||
+                  snapshot.activeLiquidPhase === 'dispensing' ||
+                  snapshot.activeLiquidPhase === 'tip_action') && (
+                  <circle
+                    r="15"
+                    fill={
+                      snapshot.activeLiquidPhase === 'aspirating'
+                        ? 'rgba(14, 165, 233, 0.22)'
+                        : snapshot.activeLiquidPhase === 'dispensing'
+                        ? 'rgba(16, 185, 129, 0.24)'
+                        : 'rgba(245, 158, 11, 0.22)'
+                    }
+                    stroke={
+                      snapshot.activeLiquidPhase === 'aspirating'
+                        ? '#0284c7'
+                        : snapshot.activeLiquidPhase === 'dispensing'
+                        ? '#059669'
+                        : '#d97706'
+                    }
+                    strokeWidth="1.4"
+                    strokeDasharray="3 2"
+                  />
+                )}
+                {/* Plunged Z ring when tip is lowered below traverse height */}
+                {currentZ > 920 && (
+                  <circle
+                    r="12"
+                    fill="none"
+                    stroke="var(--fg)"
+                    strokeWidth="1"
+                    opacity="0.45"
+                  />
+                )}
                 <circle
                   r="9"
                   fill="var(--panel)"
-                  stroke={snapshot.emergencyStopped ? 'var(--bad)' : 'var(--acc)'}
-                  strokeWidth="2.2"
+                  stroke={
+                    snapshot.emergencyStopped
+                      ? 'var(--bad)'
+                      : snapshot.activeLiquidPhase === 'aspirating'
+                      ? '#0284c7'
+                      : snapshot.activeLiquidPhase === 'dispensing'
+                      ? '#059669'
+                      : 'var(--acc)'
+                  }
+                  strokeWidth="2.3"
                 />
                 <circle
-                  r="4"
+                  r="4.2"
                   fill={hw.currentTip ? tipColor(hw.currentTip) : 'var(--mut)'}
                 />
+                {/* Blue liquid droplet dot inside head whenever tip is carrying liquid */}
+                {snapshot.tipLiquidUl > 0.5 && (
+                  <circle
+                    cx="7"
+                    cy="-7"
+                    r="3.6"
+                    fill="#0284c7"
+                    stroke="var(--panel)"
+                    strokeWidth="1.2"
+                  />
+                )}
               </g>
             </svg>
           </div>
@@ -1117,8 +1193,8 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                 </g>
               )}
 
-              {/* Pipette shaft & tip */}
-              <g style={{ transition: 'transform 140ms ease-out' }}>
+              {/* Pipette shaft & tip (driven directly by rAF Z animation) */}
+              <g>
                 {/* Upper Zeus Z-drive shaft */}
                 <rect x="106" y="6" width="8" height={Math.max(12, tipBottomY - 40)} fill="#64748b" rx="2" />
                 {/* Tip cone (if mounted) */}

@@ -20,11 +20,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+EXPECTED_ROBOT_AGENT_VERSION = "2.2.0"
+
 ALLOWED_COMMANDS = frozenset(
     {
         "init_hardware",
         "disconnect_hardware",
         "home_xy",
+        "recover_and_home",
         "move_idle",
         "move_z_traverse",
         "kill_alarm",
@@ -80,6 +83,7 @@ COMMANDS_ALLOWED_WITHOUT_HOMING = frozenset(
         "init_hardware",
         "disconnect_hardware",
         "home_xy",
+        "recover_and_home",
         "move_z_traverse",
         "kill_alarm",
         "emergency_stop",
@@ -1514,6 +1518,7 @@ _COMMAND_DISPLAY_NAMES: Dict[str, str] = {
     "init_hardware": "Connect & Home",
     "disconnect_hardware": "Release for main.py",
     "home_xy": "Home XY",
+    "recover_and_home": "Recover & Re-Home",
     "move_idle": "Park Arm",
     "move_z_traverse": "Raise to Safe Height",
     "kill_alarm": "Clear Alarm",

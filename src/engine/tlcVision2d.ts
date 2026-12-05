@@ -609,6 +609,8 @@ export interface CurvedFrontSeamOptions {
   effEndPos?: number;
   /** Optional sibling channels (e.g. UV366, White) for cross-channel graphite pencil-line confirmation during single-channel seam runs */
   referenceChannels?: CurvedFrontChannelInput[];
+  /** Optional spotted-but-undeveloped pre-run plate channels (any straight dark line already present pre-run is guaranteed to be a pencil mark) */
+  preRunChannels?: CurvedFrontChannelInput[];
 }
 
 export interface DualHalfGapCeilingResult {
@@ -633,6 +635,8 @@ export interface CurvedFrontSeamResult {
   bandOrStepBacked?: boolean;
   /** Median positions of straight ruler graphite pencil lines that were confirmed & erased */
   suppressedPencilPositions?: number[];
+  /** Per-lane positions of each confirmed & erased straight ruler graphite pencil line */
+  suppressedPencilLines?: Array<Record<number, number>>;
 }
 
 function medianFilter1d(src: Float64Array, win: number): Float64Array {
@@ -1589,15 +1593,21 @@ interface StraightPencilLine {
 /**
  * Detects a razor-thin, ruler-straight graphite pencil line (e.g. 9.5/10.5 cm target line)
  * across the outer ruler zone [78% .. hi] of dark-polarity channels (UV254/White).
- * Uses 3 independent physical signatures:
- *   1. Razor-sharp narrow V-trough cross-section (FWHM <= 0.8% of laneLen, strong bilateral drop),
- *   2. Ruler-straight linear geometry across >= 65% of columns and all 3 thirds (median residual <= 1.2 px),
- *   3. Cross-channel graphite optics (White sharp dark line OR UV366 negative dark dip — graphite
- *      absorbs UV366 and never glows brightly like a real fluorescent solvent front).
+ * Uses 4 independent physical & multi-channel optical signatures:
+ *   1. Tight local gap-crest cross-section (detects pencil lines even 4–12 native px ahead of a dark front),
+ *   2. Ruler-straight linear geometry across >= 65% of columns and all 3 thirds (median residual <= 1.25 px),
+ *   3. Multi-channel graphite optics:
+ *      - Pre-run undeveloped plate ground truth (if loaded),
+ *      - White-light primary detection + White/UV254 contrast ratio (graphite is opaque broadband dark in White,
+ *        whereas colorless organic solvent fronts are nearly invisible in White — also vetoes UV254-only fronts
+ *        when White is cleanly on-plate and shows no line),
+ *      - UV366 positive-fluorescence veto (real fluorescent fronts glow brightly in UV366; graphite never glows
+ *        and instead stays neutral or dips slightly darker).
  */
 function detectStraightPencilLine(
   channels: CurvedFrontChannelInput[],
   referenceChannels: CurvedFrontChannelInput[] | undefined,
+  preRunChannels: CurvedFrontChannelInput[] | undefined,
   activeCols: number[],
   colToLaneX: (origCol: number) => number,
   lo: number,
@@ -1619,8 +1629,11 @@ function detectStraightPencilLine(
   if (searchHi <= pencilLo + 4) return null;
 
   const numActive = activeCols.length;
+  const shSpan = Math.max(4, Math.round(minLen * 0.006));
+  const snapTol = Math.max(3, Math.round(minLen * 0.004));
+  const preSnapTol = Math.max(4, Math.round(minLen * 0.005));
   const buf = new Float64Array(24);
-  const medRange = (p: number[], sIdx: number, eIdx: number): number => {
+  const medRange = (p: ArrayLike<number>, sIdx: number, eIdx: number): number => {
     const a = Math.max(0, sIdx);
     const b = Math.min(p.length - 1, eIdx);
     if (b < a) return p[Math.max(0, Math.min(p.length - 1, a))];
@@ -1629,17 +1642,126 @@ function detectStraightPencilLine(
     return medianOfSorted(buf, k);
   };
 
-  const allRefChannels = referenceChannels && referenceChannels.length > channels.length ? referenceChannels : channels;
+  // Tight local bright-crest shoulder sampler for dark troughs: walks outward from y and stops
+  // immediately at a narrow bright dry gap crest if an adjacent dark solvent front sits only 4–12 px away.
+  const localDarkShoulder = (
+    p: ArrayLike<number>,
+    y: number,
+    dir: -1 | 1
+  ): { val: number; pos: number; turnedBack: boolean } => {
+    const n = p.length;
+    const maxR = Math.max(6, maxHalfW + shSpan);
+    const v0 = p[y];
+    let peakVal = v0;
+    let peakPos = y;
+    let turnedBack = false;
+    for (let d = 1; d <= maxR; d++) {
+      const idx = y + dir * d;
+      if (idx < 0 || idx >= n) break;
+      const v = p[idx];
+      if (v > peakVal) {
+        peakVal = v;
+        peakPos = idx;
+      } else if (
+        d >= 2 &&
+        peakVal - v0 >= 5 &&
+        v < peakVal - Math.max(4, 0.25 * (peakVal - v0))
+      ) {
+        turnedBack = true;
+        break;
+      }
+    }
+    if (turnedBack) {
+      // 2nd-highest value in 3-px window around peakPos: immune to 1-px noise while preserving 2–3 px gaps
+      const a = Math.max(0, peakPos - 1);
+      const b = Math.min(n - 1, peakPos + 1);
+      let v1 = -Infinity;
+      let v2 = -Infinity;
+      for (let i = a; i <= b; i++) {
+        const vi = p[i];
+        if (vi >= v1) {
+          v2 = v1;
+          v1 = vi;
+        } else if (vi > v2) {
+          v2 = vi;
+        }
+      }
+      const robustPeak = Number.isFinite(v2) ? v2 : peakVal;
+      return { val: Math.max(v0, robustPeak), pos: peakPos, turnedBack: true };
+    }
+    const sIdx = dir < 0 ? y - maxHalfW - shSpan : y + maxHalfW;
+    const eIdx = dir < 0 ? y - maxHalfW : y + maxHalfW + shSpan;
+    return { val: medRange(p, sIdx, eIdx), pos: peakPos, turnedBack: false };
+  };
+
+  // Local dark-valley baseline sampler for UV366 (bright-positive polarity): stops before climbing
+  // into an adjacent bright fluorescent front band so nearby fluorescence never fakes a graphite dip.
+  const localUv366Baseline = (p: ArrayLike<number>, y: number, dir: -1 | 1): number => {
+    const n = p.length;
+    const maxR = Math.max(6, maxHalfW + shSpan);
+    const sIdx = dir < 0 ? y - maxHalfW - shSpan : y + maxHalfW;
+    const eIdx = dir < 0 ? y - maxHalfW : y + maxHalfW + shSpan;
+    const medSh = medRange(p, sIdx, eIdx);
+    let valleyVal = Infinity;
+    let valleyD = 2;
+    let climbedIntoBright = false;
+    for (let d = 2; d <= maxR; d++) {
+      const idx = y + dir * d;
+      if (idx < 0 || idx >= n) break;
+      const v = p[idx];
+      if (v < valleyVal) {
+        valleyVal = v;
+        valleyD = d;
+      } else if (d > valleyD && v > valleyVal + 4.5) {
+        climbedIntoBright = true;
+        break;
+      }
+    }
+    if (climbedIntoBright && Number.isFinite(valleyVal)) {
+      const a = Math.max(0, y + dir * valleyD - 1);
+      const b = Math.min(n - 1, y + dir * valleyD + 1);
+      return Math.min(medSh, medRange(p, a, b));
+    }
+    return medSh;
+  };
+
+  const estColSigma = (p: ArrayLike<number>): number => {
+    const nD2 = Math.min(120, Math.max(10, searchHi - pencilLo));
+    const d2 = new Float64Array(nD2);
+    let d2Cnt = 0;
+    const stepD2 = Math.max(1, Math.floor((searchHi - pencilLo) / nD2));
+    for (let y = pencilLo + 1; y < searchHi && d2Cnt < nD2; y += stepD2) {
+      d2[d2Cnt++] = Math.abs(p[y + 1] - 2 * p[y] + p[y - 1]);
+    }
+    return Math.max(0.7, 1.4826 * medianOfSorted(d2, d2Cnt) * 0.408);
+  };
+
+  const allRefChannels =
+    referenceChannels && referenceChannels.length > channels.length ? referenceChannels : channels;
   const detectDarkChannels = allRefChannels.filter((ch) => ch.sign < 0);
+  const preDarkChannels = (preRunChannels ?? []).filter((ch) => ch.sign < 0);
+  const whiteCh = allRefChannels.find((ch) => ch.channel === 'White' && ch.sign < 0);
+  const uv254Ch = allRefChannels.find((ch) => ch.channel === 'UV254' && ch.sign < 0);
+  const uv366Ch = allRefChannels.find((ch) => ch.sign > 0);
+  const hasUvRef = allRefChannels.some((ch) => ch.channel === 'UV254' || ch.channel === 'UV366');
 
-  // Gather razor-thin bilateral dark-trough peaks per column across dark channels (UV254/White)
-  const colPeaks: Array<
-    Array<{ y: number; depth: number; fwhm: number; fromWhite: boolean; fromUv254: boolean }>
-  > = Array.from({ length: numActive }, () => []);
+  // Gather razor-thin bilateral dark-trough peaks per column across White, UV254, and Pre-Run channels
+  interface ColPeak {
+    y: number;
+    depth: number;
+    fwhm: number;
+    fromWhite: boolean;
+    fromUv254: boolean;
+    fromPreRun: boolean;
+  }
+  const colPeaks: ColPeak[][] = Array.from({ length: numActive }, () => []);
 
-  for (const ch of detectDarkChannels) {
-    const isWhite = ch.channel === 'White';
-    const isUv254 = ch.channel === 'UV254';
+  const extractPeaksFromChannel = (
+    ch: CurvedFrontChannelInput,
+    isPreRun: boolean
+  ): void => {
+    const isWhite = !isPreRun && ch.channel === 'White';
+    const isUv254 = !isPreRun && ch.channel === 'UV254';
     for (let aIdx = 0; aIdx < numActive; aIdx++) {
       const col = activeCols[aIdx];
       const m = ch.metrics?.[col];
@@ -1647,32 +1769,21 @@ function detectStraightPencilLine(
       const p = ch.profiles[col];
       if (!p || p.length < minLen || !isProfileOnPlate(p, ch.sign)) continue;
 
-      // Estimate per-column noise from 2nd differences
-      const nD2 = Math.min(120, Math.max(10, searchHi - pencilLo));
-      const d2 = new Float64Array(nD2);
-      let d2Cnt = 0;
-      const stepD2 = Math.max(1, Math.floor((searchHi - pencilLo) / nD2));
-      for (let y = pencilLo + 1; y < searchHi && d2Cnt < nD2; y += stepD2) {
-        d2[d2Cnt++] = Math.abs(p[y + 1] - 2 * p[y] + p[y - 1]);
-      }
-      const sigmaCol = Math.max(0.7, 1.4826 * medianOfSorted(d2, d2Cnt) * 0.408);
-      const minDrop = Math.max(8, 4.5 * sigmaCol);
-      const shSpan = Math.max(4, Math.round(minLen * 0.006));
+      const sigmaCol = estColSigma(p);
+      const minDrop = Math.max(isWhite || isPreRun ? 6.5 : 8, (isWhite || isPreRun ? 3.8 : 4.5) * sigmaCol);
 
       const localCands: Array<{ y: number; depth: number; fwhm: number }> = [];
       for (let y = pencilLo; y <= searchHi; y++) {
-        // Local dark minimum
         if (p[y] > p[y - 1] || p[y] > p[y + 1]) continue;
-        const shL = medRange(p, y - maxHalfW - shSpan, y - maxHalfW);
-        const shR = medRange(p, y + maxHalfW, y + maxHalfW + shSpan);
-        const dropL = shL - p[y];
-        const dropR = shR - p[y];
+        const shLObj = localDarkShoulder(p, y, -1);
+        const shRObj = localDarkShoulder(p, y, 1);
+        const dropL = shLObj.val - p[y];
+        const dropR = shRObj.val - p[y];
         const minSide = Math.min(dropL, dropR);
         const maxSide = Math.max(dropL, dropR);
-        if (minSide < minDrop || minSide < 0.35 * maxSide) continue;
+        if (minSide < minDrop || minSide < 0.30 * maxSide) continue;
 
-        // Verify narrow ruler-line FWHM (0.3-0.85 mm graphite stroke, never a broad solvent band)
-        const halfThr = Math.min(shL, shR) - 0.5 * minSide;
+        const halfThr = Math.min(shLObj.val, shRObj.val) - 0.5 * minSide;
         let wL = 0;
         while (wL <= maxFwhmConfirmed && y - wL - 1 >= 0 && p[y - wL - 1] <= halfThr) wL++;
         let wR = 0;
@@ -1682,41 +1793,67 @@ function detectStraightPencilLine(
 
         localCands.push({ y, depth: minSide, fwhm });
       }
-      // Prefer narrowest, deepest dark troughs first so a razor-sharp pencil line beats any nearby band
       localCands.sort((u, v) => v.depth / (v.fwhm + 2) - u.depth / (u.fwhm + 2));
       const kept: Array<{ y: number; depth: number; fwhm: number }> = [];
       for (const c of localCands) {
-        if (kept.some((k) => Math.abs(k.y - c.y) < Math.max(7, maxHalfW + 2))) continue;
+        if (kept.some((k) => Math.abs(k.y - c.y) < Math.max(6, maxHalfW + 1))) continue;
+        // For pre-run seeds, snap to any nearby developed dark trough so minor registration shifts never misplace a line
+        let peakY = c.y;
+        if (isPreRun) {
+          let devSnap: number | null = null;
+          let bestDevDrop = 0;
+          for (const dch of detectDarkChannels) {
+            const dp = dch.profiles[col];
+            if (!dp || dp.length < minLen) continue;
+            let bestY = c.y;
+            for (let dy = -preSnapTol; dy <= preSnapTol; dy++) {
+              const idx = c.y + dy;
+              if (idx >= pencilLo && idx <= searchHi && dp[idx] < dp[bestY]) bestY = idx;
+            }
+            const dL = localDarkShoulder(dp, bestY, -1).val - dp[bestY];
+            const dR = localDarkShoulder(dp, bestY, 1).val - dp[bestY];
+            const dMin = Math.min(dL, dR);
+            if (dMin >= 4 && dMin > bestDevDrop) {
+              bestDevDrop = dMin;
+              devSnap = bestY;
+            }
+          }
+          if (devSnap == null) continue;
+          peakY = devSnap;
+        }
         kept.push(c);
-        const existing = colPeaks[aIdx].find((pk) => Math.abs(pk.y - c.y) <= 2);
+        const existing = colPeaks[aIdx].find((pk) => Math.abs(pk.y - peakY) <= 2);
         if (existing) {
           existing.depth = Math.max(existing.depth, c.depth);
           existing.fwhm = Math.min(existing.fwhm, c.fwhm);
           existing.fromWhite = existing.fromWhite || isWhite;
           existing.fromUv254 = existing.fromUv254 || isUv254;
+          existing.fromPreRun = existing.fromPreRun || isPreRun;
         } else {
           colPeaks[aIdx].push({
-            y: c.y,
+            y: peakY,
             depth: c.depth,
             fwhm: c.fwhm,
             fromWhite: isWhite,
             fromUv254: isUv254,
+            fromPreRun: isPreRun,
           });
         }
-        if (kept.length >= 2) break;
+        if (kept.length >= 3) break;
       }
     }
-  }
+  };
 
-  // Fit a ruler-straight line y(x) = a + b * x using deterministic pair consensus across well-separated columns
-  const flatPts: Array<{ aIdx: number; x: number; y: number; depth: number; fwhm: number }> = [];
-  for (let aIdx = 0; aIdx < numActive; aIdx++) {
-    const x = colToLaneX(activeCols[aIdx]);
-    for (const pk of colPeaks[aIdx]) {
-      flatPts.push({ aIdx, x, y: pk.y, depth: pk.depth, fwhm: pk.fwhm });
-    }
+  // Extract White and Pre-Run first (unaffected by colorless organic solvent fronts), then UV254
+  for (const ch of detectDarkChannels) {
+    if (ch.channel === 'White') extractPeaksFromChannel(ch, false);
   }
-  if (flatPts.length < Math.max(4, Math.ceil(numActive * 0.65))) return null;
+  for (const ch of preDarkChannels) {
+    extractPeaksFromChannel(ch, true);
+  }
+  for (const ch of detectDarkChannels) {
+    if (ch.channel !== 'White') extractPeaksFromChannel(ch, false);
+  }
 
   const maxSlope = (minLen * 0.045) / Math.max(1, numLanes - 1);
   const inlierTol = Math.max(2.2, minLen * 0.003);
@@ -1725,187 +1862,377 @@ function detectStraightPencilLine(
     thirdTot[Math.min(2, Math.floor((aIdx * 3) / numActive))]++;
   }
 
-  let bestLine: {
+  // Fit candidate ruler-straight lines (collecting top distinct lines so if a straight real front
+  // gets vetoed by White-absence or UV366 fluorescence, the genuine pencil line still wins).
+  interface LineCand {
     a: number;
     b: number;
-    inliers: Array<{ aIdx: number; x: number; y: number }>;
     score: number;
-  } | null = null;
+    priority: number;
+  }
+  const candLines: LineCand[] = [];
+  const midX = (numLanes - 1) * 0.5;
+  const distinctSep = Math.max(7, maxHalfW + 1);
 
-  // Deterministic pair sampling from left-half and right-half peaks for fast exact ruler fit
-  const rawLeft = flatPts.filter((p) => p.aIdx < Math.ceil(numActive * 0.45));
-  const rawRight = flatPts.filter((p) => p.aIdx >= Math.floor(numActive * 0.55));
-  const leftStep = Math.max(1, Math.ceil(rawLeft.length / 22));
-  const rightStep = Math.max(1, Math.ceil(rawRight.length / 22));
-  const leftPts = leftStep > 1 ? rawLeft.filter((_, idx) => idx % leftStep === 0) : rawLeft;
-  const rightPts = rightStep > 1 ? rawRight.filter((_, idx) => idx % rightStep === 0) : rawRight;
-  for (let i = 0; i < leftPts.length; i++) {
-    const p1 = leftPts[i];
-    for (let j = 0; j < rightPts.length; j++) {
-      const p2 = rightPts[j];
-      const dx = p2.x - p1.x;
-      if (Math.abs(dx) < Math.max(2, (numLanes - 1) * 0.25)) continue;
-      const b = (p2.y - p1.y) / dx;
-      if (Math.abs(b) > maxSlope) continue;
-      const a = p1.y - b * p1.x;
+  const collectCandidates = (onlyWhiteOrPre: boolean, priority: number): void => {
+    const flatPts: Array<{ aIdx: number; x: number; y: number; depth: number; fwhm: number }> = [];
+    for (let aIdx = 0; aIdx < numActive; aIdx++) {
+      const x = colToLaneX(activeCols[aIdx]);
+      for (const pk of colPeaks[aIdx]) {
+        if (onlyWhiteOrPre && !pk.fromWhite && !pk.fromPreRun) continue;
+        flatPts.push({ aIdx, x, y: pk.y, depth: pk.depth, fwhm: pk.fwhm });
+      }
+    }
+    if (flatPts.length < Math.max(4, Math.ceil(numActive * 0.55))) return;
 
-      const inliers: Array<{ aIdx: number; x: number; y: number }> = [];
-      let sumDepth = 0;
-      let sumFwhm = 0;
-      let whiteHits = 0;
-      let sumY = 0;
-      for (let aIdx = 0; aIdx < numActive; aIdx++) {
-        const pks = colPeaks[aIdx];
-        if (!pks.length) continue;
-        const x = colToLaneX(activeCols[aIdx]);
-        const pred = a + b * x;
-        let bestPk: { y: number; depth: number; fwhm: number; fromWhite: boolean } | null = null;
-        let bestErr = inlierTol;
-        let hasWhite = false;
-        for (const pk of pks) {
-          const err = Math.abs(pk.y - pred);
-          if (err <= bestErr) {
-            bestErr = err;
-            bestPk = pk;
+    const rawLeft = flatPts.filter((p) => p.aIdx < Math.ceil(numActive * 0.45));
+    const rawRight = flatPts.filter((p) => p.aIdx >= Math.floor(numActive * 0.55));
+    const leftStep = Math.max(1, Math.ceil(rawLeft.length / 22));
+    const rightStep = Math.max(1, Math.ceil(rawRight.length / 22));
+    const leftPts = leftStep > 1 ? rawLeft.filter((_, idx) => idx % leftStep === 0) : rawLeft;
+    const rightPts = rightStep > 1 ? rawRight.filter((_, idx) => idx % rightStep === 0) : rawRight;
+
+    const localBest: Array<{
+      a: number;
+      b: number;
+      inliers: Array<{ aIdx: number; x: number; y: number }>;
+      score: number;
+    }> = [];
+
+    for (let i = 0; i < leftPts.length; i++) {
+      const p1 = leftPts[i];
+      for (let j = 0; j < rightPts.length; j++) {
+        const p2 = rightPts[j];
+        const dx = p2.x - p1.x;
+        if (Math.abs(dx) < Math.max(2, (numLanes - 1) * 0.25)) continue;
+        const b = (p2.y - p1.y) / dx;
+        if (Math.abs(b) > maxSlope) continue;
+        const a = p1.y - b * p1.x;
+
+        const inliers: Array<{ aIdx: number; x: number; y: number }> = [];
+        let sumDepth = 0;
+        let sumFwhm = 0;
+        let whiteHits = 0;
+        let preHits = 0;
+        let sumY = 0;
+        for (let aIdx = 0; aIdx < numActive; aIdx++) {
+          const pks = colPeaks[aIdx];
+          if (!pks.length) continue;
+          const x = colToLaneX(activeCols[aIdx]);
+          const pred = a + b * x;
+          let bestPk: ColPeak | null = null;
+          let bestErr = inlierTol;
+          let hasWhite = false;
+          let hasPre = false;
+          for (const pk of pks) {
+            if (onlyWhiteOrPre && !pk.fromWhite && !pk.fromPreRun) continue;
+            const err = Math.abs(pk.y - pred);
+            if (err <= bestErr) {
+              bestErr = err;
+              bestPk = pk;
+            }
+            if (pk.fromWhite && err <= inlierTol + 1.2) hasWhite = true;
+            if (pk.fromPreRun && err <= inlierTol + 1.5) hasPre = true;
           }
-          if (pk.fromWhite && err <= inlierTol + 1.2) hasWhite = true;
+          if (bestPk) {
+            inliers.push({ aIdx, x, y: bestPk.y });
+            sumDepth += Math.min(60, bestPk.depth);
+            sumFwhm += bestPk.fwhm;
+            sumY += bestPk.y;
+            if (hasWhite) whiteHits++;
+            if (hasPre) preHits++;
+          }
         }
-        if (bestPk) {
-          inliers.push({ aIdx, x, y: bestPk.y });
-          sumDepth += Math.min(60, bestPk.depth);
-          sumFwhm += bestPk.fwhm;
-          sumY += bestPk.y;
-          if (hasWhite) whiteHits++;
+        if (inliers.length < Math.max(4, Math.ceil(numActive * 0.55))) continue;
+        const meanFwhm = sumFwhm / inliers.length;
+        const meanY = sumY / inliers.length;
+        const sc =
+          inliers.length * 100 +
+          preHits * 90 +
+          whiteHits * 75 -
+          meanFwhm * 18 +
+          (meanY / minLen) * 20 +
+          sumDepth * 0.05;
+
+        const midY = a + b * midX;
+        const existingIdx = localBest.findIndex((c) => Math.abs(c.a + c.b * midX - midY) < distinctSep);
+        if (existingIdx >= 0) {
+          if (sc > localBest[existingIdx].score) {
+            localBest[existingIdx] = { a, b, inliers, score: sc };
+          }
+        } else if (localBest.length < 3) {
+          localBest.push({ a, b, inliers, score: sc });
+        } else {
+          let minIdx = 0;
+          for (let k = 1; k < localBest.length; k++) {
+            if (localBest[k].score < localBest[minIdx].score) minIdx = k;
+          }
+          if (sc > localBest[minIdx].score) {
+            localBest[minIdx] = { a, b, inliers, score: sc };
+          }
         }
       }
-      if (inliers.length < Math.max(4, Math.ceil(numActive * 0.55))) continue;
-      const meanFwhm = sumFwhm / inliers.length;
-      const meanY = sumY / inliers.length;
-      // Strongly prefer full-width, White-confirmed, razor-thin, outermost ruler lines
-      const sc =
-        inliers.length * 100 +
-        whiteHits * 60 -
-        meanFwhm * 18 +
-        (meanY / minLen) * 20 +
-        sumDepth * 0.05;
-      if (!bestLine || sc > bestLine.score) {
-        bestLine = { a, b, inliers, score: sc };
+    }
+
+    for (const lb of localBest) {
+      // OLS refinement on inliers
+      let sx = 0,
+        sy = 0,
+        sxx = 0,
+        sxy = 0;
+      for (const pt of lb.inliers) {
+        sx += pt.x;
+        sy += pt.y;
+        sxx += pt.x * pt.x;
+        sxy += pt.x * pt.y;
+      }
+      const mCnt = lb.inliers.length;
+      const denom = mCnt * sxx - sx * sx;
+      const refB = Math.abs(denom) > 1e-6 ? (mCnt * sxy - sx * sy) / denom : lb.b;
+      const refA = (sy - refB * sx) / Math.max(1, mCnt);
+      const midY = refA + refB * midX;
+      const dup = candLines.find((c) => Math.abs(c.a + c.b * midX - midY) < distinctSep);
+      if (!dup) {
+        candLines.push({ a: refA, b: refB, score: lb.score, priority });
+      } else if (priority > dup.priority || (priority === dup.priority && lb.score > dup.score)) {
+        dup.a = refA;
+        dup.b = refB;
+        dup.score = lb.score;
+        dup.priority = priority;
       }
     }
+  };
+
+  // Pass 1: White / Pre-Run ruler lines first (immune to colorless UV254 solvent fronts)
+  if (whiteCh || preDarkChannels.length > 0) {
+    collectCandidates(true, 2);
   }
+  // Pass 2: All dark channels (captures UV254-only or UV254+UV366 plates)
+  collectCandidates(false, 1);
 
-  if (!bestLine) return null;
+  if (!candLines.length) return null;
+  candLines.sort((u, v) => v.priority - u.priority || v.score - u.score);
 
-  // Refine line via ordinary least squares on inliers and re-evaluate tight residuals
-  let sx = 0,
-    sy = 0,
-    sxx = 0,
-    sxy = 0;
-  for (const pt of bestLine.inliers) {
-    sx += pt.x;
-    sy += pt.y;
-    sxx += pt.x * pt.x;
-    sxy += pt.x * pt.y;
-  }
-  const mCnt = bestLine.inliers.length;
-  const denom = mCnt * sxx - sx * sx;
-  const refB = Math.abs(denom) > 1e-6 ? (mCnt * sxy - sx * sy) / denom : bestLine.b;
-  const refA = (sy - refB * sx) / Math.max(1, mCnt);
-
-  const thirdIn = [0, 0, 0];
-  const residuals: number[] = [];
-  const fwhmVals: number[] = [];
-  let whiteInliers = 0;
-  let uv254Inliers = 0;
-  for (let aIdx = 0; aIdx < numActive; aIdx++) {
-    const pks = colPeaks[aIdx];
-    if (!pks.length) continue;
-    const x = colToLaneX(activeCols[aIdx]);
-    const pred = refA + refB * x;
-    let bestErr = inlierTol;
-    let bestFwhm = maxFwhmConfirmed;
-    let matched = false;
-    let matchedWhite = false;
-    let matchedUv254 = false;
-    for (const pk of pks) {
-      const err = Math.abs(pk.y - pred);
-      if (err <= bestErr) {
-        bestErr = err;
-        bestFwhm = pk.fwhm;
-        matched = true;
+  // Measure narrow dark trough depth/FWHM directly along y(x) = refA + refB * x in a given dark channel
+  const measureLineOnDarkChannel = (
+    ch: CurvedFrontChannelInput,
+    refA: number,
+    refB: number,
+    tol: number
+  ): { validCols: number; hitFrac: number; medDepth: number; medFwhm: number; medSigma: number } => {
+    const depths: number[] = [];
+    const fwhms: number[] = [];
+    const sigmas: number[] = [];
+    let validCols = 0;
+    let hits = 0;
+    for (let aIdx = 0; aIdx < numActive; aIdx++) {
+      const col = activeCols[aIdx];
+      const m = ch.metrics?.[col];
+      if (m?.offPlate || m?.borderStraddle) continue;
+      const p = ch.profiles[col];
+      if (!p || p.length < minLen || !isProfileOnPlate(p, ch.sign)) continue;
+      const yp = Math.round(refA + refB * colToLaneX(col));
+      if (yp < 3 || yp >= minLen - 3) continue;
+      validCols++;
+      const sig = estColSigma(p);
+      sigmas.push(sig);
+      let yMin = yp;
+      for (let dy = -tol; dy <= tol; dy++) {
+        const idx = yp + dy;
+        if (idx >= 1 && idx < minLen - 1 && p[idx] < p[yMin]) yMin = idx;
       }
-      if (pk.fromWhite && err <= inlierTol + 1.2) matchedWhite = true;
-      if (pk.fromUv254 && err <= inlierTol + 1.2) matchedUv254 = true;
+      const shL = localDarkShoulder(p, yMin, -1).val;
+      const shR = localDarkShoulder(p, yMin, 1).val;
+      const dropL = shL - p[yMin];
+      const dropR = shR - p[yMin];
+      const minSide = Math.max(0, Math.min(dropL, dropR));
+      depths.push(minSide);
+
+      let fwhm = maxFwhmConfirmed + 4;
+      if (minSide >= Math.max(4.5, 2.6 * sig)) {
+        const halfThr = Math.min(shL, shR) - 0.5 * minSide;
+        let wL = 0;
+        while (wL <= maxFwhmConfirmed + 2 && yMin - wL - 1 >= 0 && p[yMin - wL - 1] <= halfThr) wL++;
+        let wR = 0;
+        while (wR <= maxFwhmConfirmed + 2 && yMin + wR + 1 < minLen && p[yMin + wR + 1] <= halfThr) wR++;
+        fwhm = wL + wR + 1;
+        fwhms.push(fwhm);
+        if (minSide >= Math.max(5.0, 3.0 * sig) && fwhm <= maxFwhmConfirmed + 2) {
+          hits++;
+        }
+      }
     }
-    if (matched) {
-      thirdIn[Math.min(2, Math.floor((aIdx * 3) / numActive))]++;
-      residuals.push(bestErr);
-      fwhmVals.push(bestFwhm);
+    if (!validCols) return { validCols: 0, hitFrac: 0, medDepth: 0, medFwhm: maxFwhmConfirmed + 4, medSigma: 1 };
+    depths.sort((u, v) => u - v);
+    sigmas.sort((u, v) => u - v);
+    fwhms.sort((u, v) => u - v);
+    return {
+      validCols,
+      hitFrac: hits / validCols,
+      medDepth: depths[depths.length >> 1] ?? 0,
+      medFwhm: fwhms.length ? fwhms[fwhms.length >> 1] : maxFwhmConfirmed + 4,
+      medSigma: sigmas[sigmas.length >> 1] ?? 1,
+    };
+  };
+
+  // Evaluate candidate lines in priority order using the 4-signal optical graphite classifier
+  for (const cand of candLines) {
+    const refA = cand.a;
+    const refB = cand.b;
+
+    const thirdIn = [0, 0, 0];
+    const residuals: number[] = [];
+    const fwhmVals: number[] = [];
+    let whitePeakInliers = 0;
+    for (let aIdx = 0; aIdx < numActive; aIdx++) {
+      const pks = colPeaks[aIdx];
+      if (!pks.length) continue;
+      const x = colToLaneX(activeCols[aIdx]);
+      const pred = refA + refB * x;
+      let bestErr = inlierTol;
+      let bestFwhm = maxFwhmConfirmed;
+      let matched = false;
+      let matchedWhite = false;
+      for (const pk of pks) {
+        const err = Math.abs(pk.y - pred);
+        if (err <= bestErr) {
+          bestErr = err;
+          bestFwhm = pk.fwhm;
+          matched = true;
+        }
+        if (pk.fromWhite && err <= inlierTol + 1.2) matchedWhite = true;
+      }
+      if (matched) {
+        thirdIn[Math.min(2, Math.floor((aIdx * 3) / numActive))]++;
+        residuals.push(bestErr);
+        fwhmVals.push(bestFwhm);
+      }
+      if (matchedWhite) whitePeakInliers++;
     }
-    if (matchedWhite) whiteInliers++;
-    if (matchedUv254) uv254Inliers++;
-  }
 
-  const inlierFrac = residuals.length / numActive;
-  const allThirdsOk = thirdTot.every((tot, t) => tot === 0 || thirdIn[t] / tot >= 0.50);
-  if (inlierFrac < 0.65 || !allThirdsOk || residuals.length < 4) return null;
+    const inlierFrac = residuals.length / numActive;
+    const allThirdsOk = thirdTot.every((tot, t) => tot === 0 || thirdIn[t] / tot >= 0.50);
+    if (inlierFrac < 0.65 || !allThirdsOk || residuals.length < 4) continue;
 
-  residuals.sort((u, v) => u - v);
-  const medRes = residuals[residuals.length >> 1];
-  if (medRes > Math.max(1.25, minLen * 0.0018)) return null;
+    residuals.sort((u, v) => u - v);
+    const medRes = residuals[residuals.length >> 1];
+    if (medRes > Math.max(1.25, minLen * 0.0018)) continue;
 
-  fwhmVals.sort((u, v) => u - v);
-  const medFwhm = fwhmVals[fwhmVals.length >> 1];
+    fwhmVals.sort((u, v) => u - v);
+    const medFwhm = fwhmVals[fwhmVals.length >> 1];
 
-  // Cross-channel graphite confirmation using all available sibling channels:
-  // (a) White channel shows the exact same razor-thin dark ruler line (especially alongside UV254/UV366), OR
-  // (b) UV366 shows a consistent negative (dark) dip along the line (graphite blocks UV366 and never glows).
-  const hasUvRef = allRefChannels.some((ch) => ch.channel === 'UV254' || ch.channel === 'UV366');
-  let graphiteConfirmed =
-    (whiteInliers / numActive >= 0.50 && hasUvRef) ||
-    (whiteInliers / numActive >= 0.55 && uv254Inliers / numActive >= 0.50);
-  if (!graphiteConfirmed) {
-    const uv366Ch = allRefChannels.find((ch) => ch.sign > 0);
+    // Signal 1: Pre-run undeveloped plate ground truth
+    let preRunConfirmed = false;
+    for (const preCh of preDarkChannels) {
+      const pm = measureLineOnDarkChannel(preCh, refA, refB, preSnapTol);
+      if (pm.validCols >= 4 && pm.hitFrac >= 0.50 && pm.medDepth >= Math.max(5.5, 3.0 * pm.medSigma)) {
+        preRunConfirmed = true;
+        break;
+      }
+    }
+
+    // Signal 2: UV366 positive-fluorescence veto + negative-dip graphite confirmation
+    let uv366GlowVeto = false;
+    let uv366NegConfirmed = false;
     if (uv366Ch) {
       const uv366Dips: number[] = [];
-      const shSpan = Math.max(4, Math.round(minLen * 0.006));
+      const uv366Glows: number[] = [];
+      const uv366Sigmas: number[] = [];
       for (let aIdx = 0; aIdx < numActive; aIdx++) {
         const col = activeCols[aIdx];
+        const m = uv366Ch.metrics?.[col];
+        if (m?.offPlate || m?.borderStraddle) continue;
         const p = uv366Ch.profiles[col];
-        if (!p || p.length < minLen) continue;
+        if (!p || p.length < minLen || !isProfileOnPlate(p, uv366Ch.sign)) continue;
         const yp = Math.round(refA + refB * colToLaneX(col));
         if (yp - maxHalfW - shSpan < 0 || yp + 3 >= minLen) continue;
+        uv366Sigmas.push(estColSigma(p));
         let minVal = p[yp];
-        for (let dy = -3; dy <= 3; dy++) {
+        let maxVal = p[yp];
+        for (let dy = -snapTol; dy <= snapTol; dy++) {
           const idx = yp + dy;
-          if (idx >= 0 && idx < minLen && p[idx] < minVal) minVal = p[idx];
+          if (idx >= 0 && idx < minLen) {
+            if (p[idx] < minVal) minVal = p[idx];
+            if (p[idx] > maxVal) maxVal = p[idx];
+          }
         }
-        const shL = medRange(p, yp - maxHalfW - shSpan, yp - maxHalfW);
-        const shR = medRange(p, yp + maxHalfW, yp + maxHalfW + shSpan);
-        // Positive value means UV366 dipped DARKER than its shoulders at the pencil line
-        uv366Dips.push(0.5 * (shL + shR) - minVal);
+        const baseL = localUv366Baseline(p, yp, -1);
+        const baseR = localUv366Baseline(p, yp, 1);
+        // Require a true bilateral dip darker than BOTH left and right baselines so the dry-side
+        // step-down edge of a bright fluorescent UV366 solvent front never fakes a graphite dip.
+        uv366Dips.push(Math.min(baseL, baseR) - minVal);
+        uv366Glows.push(maxVal - Math.max(baseL, baseR));
       }
       if (uv366Dips.length >= 4) {
+        uv366Sigmas.sort((u, v) => u - v);
+        const medSigUv366 = uv366Sigmas[uv366Sigmas.length >> 1] ?? 1;
+        const glowThr = Math.max(4.5, 3.0 * medSigUv366);
+        const glowCnt = uv366Glows.filter((g) => g >= glowThr).length;
+        uv366Glows.sort((u, v) => u - v);
+        const medGlow = uv366Glows[uv366Glows.length >> 1];
+        // A line glowing bright under UV366 is a real fluorescent solvent front — never graphite!
+        if (medGlow >= glowThr && glowCnt / uv366Glows.length >= 0.55) {
+          uv366GlowVeto = true;
+        }
         const negCnt = uv366Dips.filter((d) => d > 0.5).length;
         uv366Dips.sort((u, v) => u - v);
         const medDip = uv366Dips[uv366Dips.length >> 1];
-        if (medDip >= 1.5 || (medDip >= 1.0 && negCnt / uv366Dips.length >= 0.65)) {
-          graphiteConfirmed = true;
+        if (!uv366GlowVeto && (medDip >= 1.5 || (medDip >= 1.0 && negCnt / uv366Dips.length >= 0.65))) {
+          uv366NegConfirmed = true;
         }
       }
     }
+    if (uv366GlowVeto) continue;
+
+    // Signal 3: White-light optical contrast & White/UV254 ratio + White-absence veto
+    const whiteStats = whiteCh ? measureLineOnDarkChannel(whiteCh, refA, refB, snapTol) : null;
+    const uv254Stats = uv254Ch ? measureLineOnDarkChannel(uv254Ch, refA, refB, snapTol) : null;
+
+    const whiteOpticalOk =
+      !!whiteStats &&
+      whiteStats.validCols >= 4 &&
+      (whiteStats.hitFrac >= 0.50 || whitePeakInliers / numActive >= 0.50) &&
+      whiteStats.medDepth >= Math.max(5.5, 3.0 * whiteStats.medSigma) &&
+      whiteStats.medFwhm <= maxFwhmConfirmed + 1 &&
+      (!uv254Stats ||
+        uv254Stats.medDepth < 10 ||
+        whiteStats.medDepth >= Math.min(14, 0.16 * uv254Stats.medDepth));
+
+    // White-absence negative veto: when White light IS loaded and cleanly on-plate, a graphite ruler
+    // pencil line is always visibly dark in White. A colorless UV254-only line absent in White (and
+    // unconfirmed by Pre-Run or UV366 negative dip) is a genuine solvent front, NOT a pencil line.
+    if (
+      whiteStats &&
+      whiteStats.validCols >= 4 &&
+      !whiteOpticalOk &&
+      !preRunConfirmed &&
+      !uv366NegConfirmed &&
+      whiteStats.hitFrac < 0.30 &&
+      whiteStats.medDepth < Math.max(4.5, 2.2 * whiteStats.medSigma)
+    ) {
+      continue;
+    }
+
+    const graphiteConfirmed =
+      preRunConfirmed ||
+      (whiteOpticalOk && hasUvRef) ||
+      uv366NegConfirmed;
+
+    // Without cross-channel graphite proof (Pre-Run, White optical match, or UV366 negative dip),
+    // require a razor-sharp mechanical-pencil FWHM so medium-width straight solvent fronts stay intact.
+    if (!graphiteConfirmed && medFwhm > maxFwhmUnconfirmed) continue;
+
+    return { a: refA, b: refB, inlierFrac, maxHalfW, graphiteConfirmed };
   }
 
-  // Without cross-channel graphite proof (White dark line or UV366 negative dip), require a razor-sharp
-  // mechanical-pencil FWHM so a medium-width straight solvent front band is never misclassified.
-  if (!graphiteConfirmed && medFwhm > maxFwhmUnconfirmed) return null;
-
-  return { a: refA, b: refB, inlierFrac, maxHalfW, graphiteConfirmed };
+  return null;
 }
 
 /**
  * Surgically bridges across a detected straight graphite ruler pencil line on dark-polarity
- * profiles (and their 2D flank profiles if present), preserving adjacent faint solvent fronts.
+ * profiles (and their 2D flank profiles if present), plus cleans confirmed negative graphite
+ * dips on UV366 without ever attenuating positive fluorescence. Uses tight local crest bridging
+ * so a real dark solvent front sitting only 4–12 native px behind the pencil line is completely preserved.
  */
 function erasePencilLineFromChannels(
   channels: CurvedFrontChannelInput[],
@@ -1915,6 +2242,8 @@ function erasePencilLineFromChannels(
 ): CurvedFrontChannelInput[] {
   const hw = pencil.maxHalfW;
   const shSpan = Math.max(4, Math.round(minLen * 0.006));
+  const snapTol = Math.max(3, Math.round(minLen * 0.004));
+  const maxSpan = Math.max(hw + shSpan + 2, Math.round(hw * 1.8) + 4);
   const buf = new Float64Array(24);
   const medArr = (arr: ArrayLike<number>, sIdx: number, eIdx: number): number => {
     const a = Math.max(0, sIdx);
@@ -1925,62 +2254,132 @@ function erasePencilLineFromChannels(
     return medianOfSorted(buf, k);
   };
 
-  const eraseInPlace = (arr: number[] | Float32Array, yp: number): void => {
+  // Scan outward from yMin to locate either a tight local bright gap crest (before an adjacent dark
+  // solvent front or second pencil line drops back down) or a clean flat shoulder baseline.
+  const findBridgeAnchor = (
+    arr: ArrayLike<number>,
+    yMin: number,
+    dir: -1 | 1
+  ): { yAnchor: number; vAnchor: number; depth: number; hitCrest: boolean } => {
+    const n = arr.length;
+    const vMin = arr[yMin];
+    let crestVal = vMin;
+    let crestPos = yMin;
+    let hitCrest = false;
+    for (let d = 1; d <= maxSpan; d++) {
+      const idx = yMin + dir * d;
+      if (idx < 0 || idx >= n) break;
+      const v = arr[idx];
+      if (v > crestVal) {
+        crestVal = v;
+        crestPos = idx;
+      } else if (
+        d >= 2 &&
+        crestVal - vMin >= 5 &&
+        v < crestVal - Math.max(4, 0.22 * (crestVal - vMin))
+      ) {
+        hitCrest = true;
+        break;
+      }
+    }
+    if (hitCrest) {
+      return { yAnchor: crestPos, vAnchor: crestVal, depth: crestVal - vMin, hitCrest: true };
+    }
+    const sh =
+      dir < 0
+        ? medArr(arr, yMin - hw - shSpan, yMin - hw)
+        : medArr(arr, yMin + hw, yMin + hw + shSpan);
+    const depthSh = sh - vMin;
+    if (depthSh < 4 && crestVal - vMin >= 4) {
+      return { yAnchor: crestPos, vAnchor: crestVal, depth: crestVal - vMin, hitCrest: true };
+    }
+    if (depthSh < 4) {
+      return { yAnchor: yMin, vAnchor: vMin, depth: depthSh, hitCrest: false };
+    }
+    const tol = Math.min(1.5, 0.03 * depthSh);
+    let yCur = yMin + dir;
+    const lim = dir < 0 ? Math.max(0, yMin - maxSpan) : Math.min(n - 1, yMin + maxSpan);
+    while ((dir < 0 ? yCur > lim : yCur < lim) && arr[yCur] < sh - tol) {
+      const nextIdx = yCur + dir;
+      if (
+        Math.abs(yCur - yMin) >= hw &&
+        arr[yCur] >= sh - 0.12 * depthSh &&
+        nextIdx >= 0 &&
+        nextIdx < n &&
+        arr[nextIdx] < arr[yCur] - 1.5
+      ) {
+        break;
+      }
+      yCur += dir;
+    }
+    return {
+      yAnchor: yCur,
+      vAnchor: Math.max(arr[yCur], sh - tol),
+      depth: depthSh,
+      hitCrest: false,
+    };
+  };
+
+  const eraseDarkInPlace = (arr: number[] | Float32Array, yp: number): void => {
     const n = arr.length;
     if (yp - hw - shSpan < 0 || yp + 2 >= n) return;
     let yMin = yp;
-    for (let dy = -3; dy <= 3; dy++) {
+    for (let dy = -snapTol; dy <= snapTol; dy++) {
+      const idx = yp + dy;
+      if (idx >= 0 && idx < n && arr[idx] < arr[yMin]) yMin = idx;
+    }
+    const left = findBridgeAnchor(arr, yMin, -1);
+    const right = findBridgeAnchor(arr, yMin, 1);
+    if (left.depth < 4 || right.depth < 4) return;
+    if (right.yAnchor - left.yAnchor <= 1) return;
+
+    const span = right.yAnchor - left.yAnchor;
+    for (let k = left.yAnchor + 1; k < right.yAnchor; k++) {
+      arr[k] = left.vAnchor + ((right.vAnchor - left.vAnchor) * (k - left.yAnchor)) / span;
+    }
+  };
+
+  // Gently fill negative graphite absorption dips on UV366 (strictly upward-only, never dims fluorescence)
+  const eraseUv366DipInPlace = (arr: number[] | Float32Array, yp: number): void => {
+    const n = arr.length;
+    if (yp - hw - shSpan < 0 || yp + 2 >= n) return;
+    let yMin = yp;
+    for (let dy = -snapTol; dy <= snapTol; dy++) {
       const idx = yp + dy;
       if (idx >= 0 && idx < n && arr[idx] < arr[yMin]) yMin = idx;
     }
     const shL = medArr(arr, yMin - hw - shSpan, yMin - hw);
     const shR = medArr(arr, yMin + hw, yMin + hw + shSpan);
-    const depthL = shL - arr[yMin];
-    const depthR = shR - arr[yMin];
-    if (depthL < 4 || depthR < 4) return;
-
-    // Walk all the way out to the clean shoulder baseline (within ~1.5 gray levels of shL/shR)
-    // so deep graphite troughs leave zero residual flat-bottomed trench after bridging.
-    const tolL = Math.min(1.5, 0.03 * depthL);
-    const tolR = Math.min(1.5, 0.03 * depthR);
-    const maxSpan = Math.max(hw + shSpan + 2, Math.round(hw * 1.8) + 4);
-
-    let yL = yMin - 1;
-    const limL = Math.max(0, yMin - maxSpan);
-    while (yL > limL && arr[yL] < shL - tolL) {
-      // Stop at a local shoulder crest if an adjacent darker front sits immediately behind the pencil line
-      if (yMin - yL >= hw && arr[yL] >= shL - 0.12 * depthL && yL > 1 && arr[yL - 1] < arr[yL] - 1.5) {
-        break;
-      }
-      yL--;
-    }
-
-    let yR = yMin + 1;
-    const limR = Math.min(n - 1, yMin + maxSpan);
-    while (yR < limR && arr[yR] < shR - tolR) {
-      if (yR - yMin >= hw && arr[yR] >= shR - 0.12 * depthR && yR + 1 < n && arr[yR + 1] < arr[yR] - 1.5) {
-        break;
-      }
-      yR++;
-    }
-
+    if (shL - arr[yMin] < 1.0 || shR - arr[yMin] < 1.0) return;
+    const yL = Math.max(0, yMin - hw);
+    const yR = Math.min(n - 1, yMin + hw);
     if (yR - yL <= 1) return;
-    // Anchor bridge endpoints to local shoulder medians when they didn't fully clear a deep tail
-    const vL = Math.max(arr[yL], shL - tolL);
-    const vR = Math.max(arr[yR], shR - tolR);
+    const vL = Math.min(arr[yL], shL);
+    const vR = Math.min(arr[yR], shR);
     const span = yR - yL;
     for (let k = yL + 1; k < yR; k++) {
-      arr[k] = vL + ((vR - vL) * (k - yL)) / span;
+      const bridge = vL + ((vR - vL) * (k - yL)) / span;
+      if (bridge > arr[k]) arr[k] = bridge;
     }
   };
 
   return channels.map((ch) => {
-    if (ch.sign >= 0) return ch;
+    if (ch.sign >= 0) {
+      if (!pencil.graphiteConfirmed) return ch;
+      const profiles = ch.profiles.map((prof, col) => {
+        if (!prof || prof.length < minLen) return prof;
+        const copy = prof.slice();
+        const yp = Math.round(pencil.a + pencil.b * colToLaneX(col));
+        eraseUv366DipInPlace(copy, yp);
+        return copy;
+      });
+      return { ...ch, profiles };
+    }
     const profiles = ch.profiles.map((prof, col) => {
       if (!prof || prof.length < minLen) return prof;
       const copy = prof.slice();
       const yp = Math.round(pencil.a + pencil.b * colToLaneX(col));
-      eraseInPlace(copy, yp);
+      eraseDarkInPlace(copy, yp);
       return copy;
     });
     const metrics = ch.metrics
@@ -1988,7 +2387,7 @@ function erasePencilLineFromChannels(
           if (!m || !m.flankProfile || m.flankProfile.length < minLen) return m;
           const flankCopy = new Float32Array(m.flankProfile);
           const yp = Math.round(pencil.a + pencil.b * colToLaneX(col));
-          eraseInPlace(flankCopy, yp);
+          eraseDarkInPlace(flankCopy, yp);
           return { ...m, flankProfile: flankCopy };
         })
       : undefined;
@@ -2085,12 +2484,13 @@ function detectCurvedFrontSeamCore(
 
   // Ruler pencil-line removal: if a razor-thin, ruler-straight dark line sits in the outer 78%..hi zone,
   // erase it (up to 2 parallel lines, e.g. 9.5 & 10.5 cm marks) and re-run front tracking whenever either
-  // (a) White/UV366 confirms graphite optics or (b) erasing it reveals a genuine sustained band/step-backed
+  // (a) Pre-Run / White / UV366 confirms graphite optics or (b) erasing it reveals a genuine sustained band/step-backed
   // solvent front. Leaves thin hairline-meniscus-only plates (no sustained band behind them) untouched.
   if (pencilPassesLeft > 0 && hasDarkFrontCh) {
     const pencil = detectStraightPencilLine(
       channels,
       options?.referenceChannels,
+      options?.preRunChannels,
       activeCols,
       colToLaneX,
       lo,
@@ -2100,16 +2500,32 @@ function detectCurvedFrontSeamCore(
     );
     if (pencil) {
       const cleanedChannels = erasePencilLineFromChannels(channels, pencil, colToLaneX, minLen);
-      const nextOpts =
-        options?.referenceChannels && options.referenceChannels.length > 0
+      const hasRef = !!(options?.referenceChannels && options.referenceChannels.length > 0);
+      const hasPre = !!(options?.preRunChannels && options.preRunChannels.length > 0);
+      const nextOpts: CurvedFrontSeamOptions | undefined =
+        hasRef || hasPre
           ? {
               ...options,
-              referenceChannels: erasePencilLineFromChannels(
-                options.referenceChannels,
-                pencil,
-                colToLaneX,
-                minLen
-              ),
+              ...(hasRef
+                ? {
+                    referenceChannels: erasePencilLineFromChannels(
+                      options!.referenceChannels!,
+                      pencil,
+                      colToLaneX,
+                      minLen
+                    ),
+                  }
+                : {}),
+              ...(hasPre
+                ? {
+                    preRunChannels: erasePencilLineFromChannels(
+                      options!.preRunChannels!,
+                      pencil,
+                      colToLaneX,
+                      minLen
+                    ),
+                  }
+                : {}),
             }
           : options;
       const cleanedRes = detectCurvedFrontSeamCore(
@@ -2121,10 +2537,18 @@ function detectCurvedFrontSeamCore(
       );
       if (pencil.graphiteConfirmed || (cleanedRes.medianPos > 0 && cleanedRes.bandOrStepBacked)) {
         const medPencilPos = Math.round(pencil.a + pencil.b * (numLanes - 1) * 0.5);
+        const pencilByLane: Record<number, number> = {};
+        for (let i = 0; i < numLanes; i++) {
+          pencilByLane[sortedIds[i]] = Math.round(
+            Math.max(lo, Math.min(minLen - 1, pencil.a + pencil.b * i))
+          );
+        }
         const prevSuppressed = cleanedRes.suppressedPencilPositions ?? [];
+        const prevSuppressedLines = cleanedRes.suppressedPencilLines ?? [];
         return {
           ...cleanedRes,
           suppressedPencilPositions: [...prevSuppressed, medPencilPos],
+          suppressedPencilLines: [...prevSuppressedLines, pencilByLane],
         };
       }
     }

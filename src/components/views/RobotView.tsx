@@ -74,9 +74,81 @@ import {
   buildPlannedReactionSteps,
   formatSimWellName,
   type SimMotionHooks,
+  type SimPlannedStep,
   type SimSnapshot,
   type SimSpeed,
 } from '../../engine/robotSimulator';
+
+function buildDemoSimReactionSteps(
+  sequence: 'by_solvent' | 'by_vial' = 'by_solvent',
+  changeTipEveryDispense = false,
+  prewetTips = true
+): SimPlannedStep[] {
+  const vials = [0, 1, 2, 3, 4, 5];
+  const reagents = [
+    { name: 'Solvent (Ethanol)', srcPlate: 6, srcSlot: 0, volumeUl: 250, solvent: 'ethanol', tipType: '300ul' as const, srcZ: 1820 },
+    { name: 'Reagent A', srcPlate: 3, srcSlot: 0, volumeUl: 100, solvent: 'ethanol', tipType: '300ul' as const, srcZ: 1850 },
+    { name: 'Catalyst B', srcPlate: 3, srcSlot: 1, volumeUl: 35, solvent: 'ethanol', tipType: '50ul' as const, srcZ: 1880 },
+  ];
+  const raw: SimPlannedStep[] = [];
+  if (sequence === 'by_vial') {
+    for (const v of vials) {
+      for (const r of reagents) {
+        raw.push({
+          label: `${r.name} → plate0 #${v}`,
+          srcPlate: r.srcPlate,
+          srcSlot: r.srcSlot,
+          dstPlate: 0,
+          dstSlot: v,
+          volumeUl: r.volumeUl,
+          solvent: r.solvent,
+          tipType: r.tipType,
+          srcZ: r.srcZ,
+          dstZ: 2050,
+          substance: r.name,
+          pickTip: true,
+          dropTip: true,
+          prewet: prewetTips,
+        });
+      }
+    }
+  } else {
+    for (const r of reagents) {
+      vials.forEach((v, i) => {
+        raw.push({
+          label: `${r.name} → plate0 #${v}`,
+          srcPlate: r.srcPlate,
+          srcSlot: r.srcSlot,
+          dstPlate: 0,
+          dstSlot: v,
+          volumeUl: r.volumeUl,
+          solvent: r.solvent,
+          tipType: r.tipType,
+          srcZ: r.srcZ,
+          dstZ: 2050,
+          substance: r.name,
+          pickTip: changeTipEveryDispense || i === 0,
+          dropTip: changeTipEveryDispense || i === vials.length - 1,
+          prewet: prewetTips && (changeTipEveryDispense || i === 0),
+        });
+      });
+    }
+  }
+  return raw;
+}
+
+function parseSimWellList(startId: number, endId: number, onlyIdsRaw: string): number[] {
+  const only = String(onlyIdsRaw || '')
+    .split(/[,\s]+/)
+    .map((s) => Number.parseInt(s.trim(), 10))
+    .filter((n) => Number.isFinite(n) && n >= 0 && n <= 53);
+  if (only.length > 0) return [...new Set(only)];
+  const lo = Math.max(0, Math.min(53, Math.round(startId)));
+  const hi = Math.max(lo, Math.min(53, Math.round(endId)));
+  const out: number[] = [];
+  for (let i = lo; i <= hi; i += 1) out.push(i);
+  return out;
+}
 import {
   getMaxSlotForDeckPlate,
   resolveActiveDeckLayout,
@@ -432,12 +504,13 @@ export const RobotView: React.FC = () => {
       if (liveStatus?.hardware?.calibratedDeckCoords) {
         simRef.current.syncCalibratedDeckCoords(liveStatus.hardware.calibratedDeckCoords);
       }
+      // Auto-connect & home virtual robot so every program tab works in 1 click
+      simRef.current.executeCommand('init_hardware', {});
       setSimSnapshot(simRef.current.getSnapshot());
       setReplayProgress(null);
       setReplayingPlan(false);
       replayAbortRef.current = false;
-      setRobotSubTab('manual');
-      toast('Simulation Mode ON — all buttons now control the virtual deck only (no hardware motion).');
+      toast('Simulation Mode ON — virtual deck is connected, homed, and active across all tabs.');
     } else {
       replayAbortRef.current = true;
       setReplayingPlan(false);
@@ -738,7 +811,16 @@ export const RobotView: React.FC = () => {
       // Simulation Mode: route EVERY command through the 1-to-1 virtual robot (zero hardware contact)
       if (simMode && simRef.current) {
         const sim = simRef.current;
+
+        const ensureSimReady = () => {
+          const snapHw = sim.getHardwareSnapshot();
+          if (!snapHw.connected || !snapHw.homed) {
+            sim.executeCommand('init_hardware', {});
+          }
+        };
+
         if (command === 'plate_transfer_start') {
+          ensureSimReady();
           const started = sim.initPlateTransferJob(params);
           syncSimState();
           if (!started.ok || !started.pairs) {
@@ -755,6 +837,7 @@ export const RobotView: React.FC = () => {
             toast(failRes.humanMessage);
             return failRes;
           }
+          sim.setPlateTransferResumeParams(params, started.pairs);
           const startRes: RobotCommandResult = {
             ok: true,
             executed: true,
@@ -792,6 +875,7 @@ export const RobotView: React.FC = () => {
         }
 
         if (command === 'native_dilute_start') {
+          ensureSimReady();
           const started = sim.initNativeDilutionJob(params);
           syncSimState();
           if (!started.ok || !started.ops) {
@@ -840,6 +924,380 @@ export const RobotView: React.FC = () => {
           return startRes;
         }
 
+        if (command === 'resume_checkpoint') {
+          ensureSimReady();
+          const jobType = String(params.job_type || 'reaction');
+          if (jobType === 'native_dilution') {
+            const saved = sim.getDilutionResumePayload();
+            if (!saved) {
+              const res: RobotCommandResult = {
+                ok: false,
+                executed: false,
+                command,
+                humanMessage: '[SIM] No interrupted dilution checkpoint available to resume.',
+                pythonSnippet: '# Virtual simulation',
+                hardware: sim.getHardwareSnapshot(),
+              };
+              toast(res.humanMessage);
+              return res;
+            }
+            return runCommand('native_dilute_start', { ...saved.params, resume_from: saved.resumePoint });
+          }
+          if (jobType === 'plate_transfer') {
+            const saved = sim.getPlateTransferResumePayload();
+            if (!saved || saved.remainingPairs.length === 0) {
+              const res: RobotCommandResult = {
+                ok: false,
+                executed: false,
+                command,
+                humanMessage: '[SIM] No remaining plate transfer pairs to resume.',
+                pythonSnippet: '# Virtual simulation',
+                hardware: sim.getHardwareSnapshot(),
+              };
+              toast(res.humanMessage);
+              return res;
+            }
+            return runCommand('plate_transfer_start', { ...saved.params, pairs: saved.remainingPairs });
+          }
+          const savedRxn = sim.getReactionResumePayload();
+          if (!savedRxn || savedRxn.nextIndex >= savedRxn.steps.length) {
+            const res: RobotCommandResult = {
+              ok: false,
+              executed: false,
+              command,
+              humanMessage: '[SIM] No remaining reaction dispenses to resume.',
+              pythonSnippet: '# Virtual simulation',
+              hardware: sim.getHardwareSnapshot(),
+            };
+            toast(res.humanMessage);
+            return res;
+          }
+          const started = sim.initNativeReactionRun(savedRxn.steps, {
+            fileName: savedRxn.fileName,
+            sequence: savedRxn.sequence,
+            totalVials: savedRxn.totalVials,
+            startIndex: savedRxn.nextIndex,
+          });
+          syncSimState();
+          if (!started.ok) {
+            const failRes: RobotCommandResult = {
+              ok: false,
+              executed: false,
+              command,
+              humanMessage: `[SIM] ${started.error || 'Could not resume reaction.'}`,
+              pythonSnippet: '# Virtual simulation',
+              hardware: sim.getHardwareSnapshot(),
+            };
+            toast(failRes.humanMessage);
+            return failRes;
+          }
+          const rxnHooks = makeSimMotionHooks(() => sim.isNativeReactionStopRequested());
+          void (async () => {
+            for (let idx = savedRxn.nextIndex; idx < savedRxn.steps.length; idx += 1) {
+              while (sim.isNativeReactionPaused() && !sim.isNativeReactionStopRequested() && simModeRef.current) {
+                await new Promise((resolve) => window.setTimeout(resolve, 150));
+              }
+              const { continueJob, error } = await sim.executeNativeReactionStepAsync(
+                savedRxn.steps[idx],
+                idx,
+                savedRxn.steps.length,
+                rxnHooks
+              );
+              syncSimState();
+              if (!continueJob) {
+                sim.finishNativeReaction(
+                  error ? 'error' : 'stopped',
+                  error
+                    ? `[SIM] Stopped on error: ${error}`
+                    : `[SIM] Stopped after ${idx}/${savedRxn.steps.length} dispenses.`
+                );
+                syncSimState();
+                return;
+              }
+            }
+            sim.finishNativeReaction(
+              'completed',
+              `[SIM] Resumed and completed all ${savedRxn.steps.length} simulated reaction dispenses.`
+            );
+            syncSimState();
+          })();
+          const okRes: RobotCommandResult = {
+            ok: true,
+            executed: true,
+            command,
+            humanMessage: `[SIM] Resuming reaction from dispense ${savedRxn.nextIndex + 1}/${savedRxn.steps.length}.`,
+            pythonSnippet: '# Virtual simulation — resume checkpoint',
+            hardware: sim.getHardwareSnapshot(),
+          };
+          setLastCmdResult(okRes);
+          toast(okRes.humanMessage);
+          return okRes;
+        }
+
+        if (command === 'run_robowski_script') {
+          ensureSimReady();
+          const scriptKey = String(params.script || 'main') as
+            | 'main_auto_liquid_height'
+            | 'main'
+            | 'diluter'
+            | 'measure_spectrum';
+          const excelName =
+            String(
+              params.excel_filename ||
+                (params.excel_rel_path ? String(params.excel_rel_path).split('/').pop() : '') ||
+                (params.excel_full_path ? String(params.excel_full_path).split(/[\\/]/).pop() : '') ||
+                'simulated_run.xlsx'
+            ) || 'simulated_run.xlsx';
+
+          sim.startScriptRun(
+            scriptKey,
+            excelName,
+            `[SIM] Running ${scriptKey}.py on the 1-to-1 virtual deck…`,
+            [
+              `[SIM ${scriptKey}.py] Connected to virtual Robowski deck (${excelName})`,
+              `[SIM ${scriptKey}.py] Watch the Virtual Deck on the left for live gantry, Z, and liquid motion.`,
+            ]
+          );
+          syncSimState();
+
+          const scriptHooks = makeSimMotionHooks(() => sim.isScriptStopRequested());
+
+          void (async () => {
+            try {
+              if (scriptKey === 'main' || scriptKey === 'main_auto_liquid_height') {
+                const seq: 'by_solvent' | 'by_vial' =
+                  params.pipetting_method === 'by_vial' ? 'by_vial' : 'by_solvent';
+                const planned =
+                  run && run.rows.length > 0
+                    ? buildPlannedReactionSteps(run, state.measuredSurfaceZ)
+                    : buildDemoSimReactionSteps(seq, false, true);
+                const steps =
+                  seq === 'by_vial'
+                    ? [...planned].sort((a, b) => a.dstPlate - b.dstPlate || a.dstSlot - b.dstSlot)
+                    : planned;
+
+                if (scriptKey === 'main_auto_liquid_height') {
+                  sim.appendScriptLog(
+                    `[SIM main_auto_liquid_height.py] Computing initial bottle liquid heights (${params.initial_level_source || 'liquid_surface_height'})…`
+                  );
+                  const seenBottles = new Set<string>();
+                  for (const st of steps) {
+                    const bk = `${st.srcPlate}:${st.srcSlot}`;
+                    if (seenBottles.has(bk)) continue;
+                    seenBottles.add(bk);
+                    if (sim.isScriptStopRequested() || !simModeRef.current) break;
+                    const chk = sim.executeCommand('check_liquid_level', {
+                      plate_id: st.srcPlate,
+                      container_id: st.srcSlot,
+                    });
+                    sim.appendScriptLog(`  • ${st.substance} (plate${st.srcPlate}[${st.srcSlot}]): ${chk.humanMessage}`);
+                    syncSimState();
+                  }
+                }
+
+                for (let idx = 0; idx < steps.length; idx += 1) {
+                  if (sim.isScriptStopRequested() || !simModeRef.current) {
+                    sim.finishScriptRun('stopped', `Stopped cleanly at dispense ${idx}/${steps.length}.`);
+                    syncSimState();
+                    return;
+                  }
+                  const st = steps[idx];
+                  if (st.pickTip) {
+                    const tipRes = await sim.executeCommandAsync(
+                      sim.getHardwareSnapshot().currentTip ? 'change_tip' : 'pick_tip',
+                      { tip_type: st.tipType },
+                      scriptHooks
+                    );
+                    if (!tipRes.ok) {
+                      sim.finishScriptRun('error', `Halted on tip pickup: ${tipRes.error || tipRes.humanMessage}`, tipRes.error);
+                      syncSimState();
+                      return;
+                    }
+                  }
+                  const trRes = await sim.executeCommandAsync(
+                    'single_transfer',
+                    {
+                      src_plate: st.srcPlate,
+                      src_slot: st.srcSlot,
+                      dst_plate: st.dstPlate,
+                      dst_slot: st.dstSlot,
+                      volume_ul: st.volumeUl,
+                      solvent: st.solvent,
+                      tip_type: st.tipType,
+                      src_z: st.srcZ,
+                      dst_z: st.dstZ,
+                      pick_tip: false,
+                      prewet: Boolean(st.prewet),
+                      drop_tip: false,
+                    },
+                    scriptHooks
+                  );
+                  if (!trRes.ok) {
+                    sim.finishScriptRun('error', `Halted at step ${idx + 1}: ${trRes.error || trRes.humanMessage}`, trRes.error);
+                    syncSimState();
+                    return;
+                  }
+                  if (st.dropTip) {
+                    await sim.executeCommandAsync('discard_tip', {}, scriptHooks);
+                  }
+                  sim.appendScriptLog(
+                    `  ✓ [${idx + 1}/${steps.length}] ${st.volumeUl.toFixed(1)} µL ${st.substance} → plate${st.dstPlate} ${formatSimWellName(st.dstSlot, 9)}`,
+                    `[SIM ${scriptKey}.py] Dispensed ${idx + 1}/${steps.length}…`
+                  );
+                  syncSimState();
+                }
+                if (sim.getHardwareSnapshot().currentTip) {
+                  await sim.executeCommandAsync('discard_tip', {}, scriptHooks);
+                }
+                sim.finishScriptRun('completed', `Completed all ${steps.length} simulated dispenses in ${scriptKey}.py.`);
+                syncSimState();
+                return;
+              }
+
+              if (scriptKey === 'diluter') {
+                const vols: number[] = Array.isArray(params.dilution_volumes)
+                  ? params.dilution_volumes.map((v: any) => Math.max(0, Number(v) || 0))
+                  : [0, 50, 950, 0, 0, 0];
+                const ev = (params.event_ids && typeof params.event_ids === 'object' ? params.event_ids : {}) as Record<string, any>;
+                const aStart = Math.max(0, Math.min(53, Number(ev.A_start_alpha ?? 0)));
+                const aEnd = Math.max(aStart, Math.min(53, Number(ev.A_end_alpha ?? 5)));
+                const wells: number[] = [];
+                for (let w = aStart; w <= aEnd; w += 1) wells.push(w);
+                const stages: any[] = [
+                  {
+                    label: 'Stage 1 (A → B)',
+                    src_plate: 0,
+                    dst_plate: 1,
+                    source_plate: 6,
+                    source_pos: 0,
+                    solvent: run?.reactionSolvent || diluterInput.solvent0 || 'ethanol',
+                    aliquot_ul: vols[1] || 50,
+                    solvent_ul: vols[2] || 950,
+                    pre_dilute_source_ul: vols[0] || 0,
+                    dispense_order: 'solvent_first',
+                    fresh_tip_per_vial: true,
+                    mix_after: true,
+                  },
+                ];
+                if (Number(params.dest_barcode_1 || 0) > 0 && (vols[4] > 0 || vols[5] > 0)) {
+                  stages.push({
+                    label: 'Stage 2 (B → C)',
+                    src_plate: 1,
+                    dst_plate: 2,
+                    source_plate: 6,
+                    source_pos: 1,
+                    solvent: run?.reactionSolvent || diluterInput.solvent1 || 'ethanol',
+                    aliquot_ul: vols[4] || 50,
+                    solvent_ul: vols[5] || 950,
+                    pre_dilute_source_ul: vols[3] || 0,
+                    dispense_order: 'solvent_first',
+                    fresh_tip_per_vial: true,
+                    mix_after: true,
+                  });
+                }
+                const initDil = sim.initNativeDilutionJob({
+                  crude_volume_ul: Number(params.crude_volume_ul || 500),
+                  wells,
+                  stages,
+                  drop_tip_at_end: true,
+                });
+                if (!initDil.ok || !initDil.ops) {
+                  sim.finishScriptRun('error', initDil.error || 'Could not start simulated dilution.', initDil.error);
+                  syncSimState();
+                  return;
+                }
+                sim.appendScriptLog(
+                  `[SIM diluter.py] Executing ${stages.length}-stage dilution across ${wells.length} vials (${initDil.ops.length} operations)…`
+                );
+                syncSimState();
+                for (let i = 0; i < initDil.ops.length; i += 1) {
+                  if (sim.isScriptStopRequested() || !simModeRef.current) {
+                    sim.finishNativeDilution('stopped', '[SIM diluter.py] Stopped cleanly.');
+                    sim.finishScriptRun('stopped', `Stopped cleanly at operation ${i}/${initDil.ops.length}.`);
+                    syncSimState();
+                    return;
+                  }
+                  const op = initDil.ops[i];
+                  const { continueJob } = await sim.advanceNativeDilutionStepAsync(op, scriptHooks);
+                  sim.appendScriptLog(
+                    `  ✓ Stage ${op.stageIndex + 1} (${op.phase}) well #${op.well}: ${op.volumeUl} µL ${op.solvent}`,
+                    `[SIM diluter.py] Operation ${i + 1}/${initDil.ops.length}…`
+                  );
+                  syncSimState();
+                  if (!continueJob) {
+                    sim.finishScriptRun('error', 'Simulated diluter halted on safety guard.');
+                    syncSimState();
+                    return;
+                  }
+                }
+                sim.finishNativeDilution('completed', `[SIM diluter.py] Completed ${initDil.ops.length} operations.`);
+                sim.finishScriptRun('completed', `Completed all ${initDil.ops.length} simulated diluter.py operations.`);
+                syncSimState();
+                return;
+              }
+
+              // measure_spectrum.py simulation
+              const specWells = parseSimWellList(
+                Number(params.start_id ?? 0),
+                Number(params.end_id ?? 5),
+                String(params.only_do_ids || '')
+              );
+              const washPedestal = params.wash_pedestal !== false;
+              const plateId = 0;
+              sim.appendScriptLog(
+                `[SIM measure_spectrum.py] Measuring ${specWells.length} well(s) on virtual NanoDrop 2000c (wash=${washPedestal ? 'Yes' : 'No'})…`
+              );
+              syncSimState();
+              for (let i = 0; i < specWells.length; i += 1) {
+                const wellId = specWells[i];
+                if (sim.isScriptStopRequested() || !simModeRef.current) {
+                  sim.finishScriptRun('stopped', `Stopped cleanly after ${i}/${specWells.length} spectra.`);
+                  syncSimState();
+                  return;
+                }
+                sim.appendScriptLog(
+                  `  → Sampling plate${plateId} well #${wellId} (${i + 1}/${specWells.length})…`,
+                  `[SIM measure_spectrum.py] Measuring well #${wellId} (${i + 1}/${specWells.length})…`
+                );
+                syncSimState();
+                const spRes = await sim.runSimulatedSpectrumWellAsync(plateId, wellId, { washPedestal }, scriptHooks);
+                if (!spRes.ok) {
+                  sim.finishScriptRun(
+                    sim.isScriptStopRequested() ? 'stopped' : 'error',
+                    spRes.error === 'Stopped'
+                      ? `Stopped cleanly after ${i}/${specWells.length} spectra.`
+                      : `Halted at well #${wellId}: ${spRes.error || 'Unknown error'}`,
+                    spRes.error === 'Stopped' ? null : spRes.error
+                  );
+                  syncSimState();
+                  return;
+                }
+                sim.appendScriptLog(
+                  `  ✓ Well #${wellId}: UV-Vis recorded (λ_max = ${spRes.peakNm} nm, Abs = ${spRes.peakAbs})${washPedestal ? ' · pedestal washed' : ''}`
+                );
+                syncSimState();
+              }
+              sim.finishScriptRun('completed', `Measured all ${specWells.length} simulated UV-Vis spectra on virtual NanoDrop.`);
+              syncSimState();
+            } catch (err: any) {
+              sim.finishScriptRun('error', err?.message || 'Simulated script error.', err?.message);
+              syncSimState();
+            }
+          })();
+
+          const startRes: RobotCommandResult = {
+            ok: true,
+            executed: true,
+            command,
+            humanMessage: `[SIM] Started live simulation of ${scriptKey}.py on the virtual deck.`,
+            pythonSnippet: `# Virtual simulation — ${scriptKey}.py`,
+            hardware: sim.getHardwareSnapshot(),
+          };
+          setLastCmdResult(startRes);
+          toast(startRes.humanMessage);
+          return startRes;
+        }
+
         const simInstantCmds = new Set([
           'emergency_stop',
           'plate_transfer_stop',
@@ -849,10 +1307,11 @@ export const RobotView: React.FC = () => {
           'native_reaction_pause',
           'native_reaction_resume',
           'native_reaction_stop',
-          'native_reaction_skip_failed',
-          'native_reaction_retry_failed',
           'native_reaction_skip_delay',
+          'native_reaction_retry_failed',
+          'native_reaction_skip_failed',
           'discard_checkpoint',
+          'stop_robowski_script',
           'kill_alarm',
           'disconnect_hardware',
           'reload_tip_rack',
@@ -948,7 +1407,7 @@ export const RobotView: React.FC = () => {
       }
       return res;
     },
-    [simMode, makeSimMotionHooks, syncSimState, backendUrl, controlPin, refreshStatus, toast]
+    [simMode, run, state.measuredSurfaceZ, diluterInput.solvent0, diluterInput.solvent1, makeSimMotionHooks, syncSimState, backendUrl, controlPin, refreshStatus, toast]
   );
 
   // Pre-emptive 1-tap Software Stop: never blocked by cmdBusy so it can interrupt an active move immediately.
@@ -1239,11 +1698,13 @@ export const RobotView: React.FC = () => {
       } else if (
         e.key === 'Enter' &&
         wizardOpen &&
-        currentWizardBottle &&
-        liveStatus?.hardware?.currentZ != null
+        currentWizardBottle
       ) {
-        e.preventDefault();
-        saveBottleZ(currentWizardBottle, liveStatus.hardware.currentZ, true);
+        const activeZ = simMode ? simSnapshot.hardware.currentZ : liveStatus?.hardware?.currentZ;
+        if (activeZ != null) {
+          e.preventDefault();
+          saveBottleZ(currentWizardBottle, activeZ, true);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1255,6 +1716,8 @@ export const RobotView: React.FC = () => {
     runCommand,
     wizardOpen,
     currentWizardBottle,
+    simMode,
+    simSnapshot.hardware.currentZ,
     liveStatus?.hardware?.currentZ,
     saveBottleZ,
     toast,
@@ -1401,34 +1864,78 @@ export const RobotView: React.FC = () => {
   const activeReaction = hw?.nativeReaction?.active ? hw.nativeReaction : null;
 
   const handleDryRunNativeReactionInSim = useCallback(
-    (opts: { sequence: 'by_solvent' | 'by_vial'; prewetTips: boolean; changeTipEveryDispense: boolean }) => {
-      if (!run || run.rows.length === 0) {
-        toast('Load or generate a Studio recipe before running a dry-run in Simulator.');
-        return;
-      }
+    (opts: {
+      sequence: 'by_solvent' | 'by_vial';
+      prewetTips: boolean;
+      changeTipEveryDispense: boolean;
+      dropTipAtEnd?: boolean;
+      selectedWells?: number[] | null;
+    }) => {
       if (!simMode) {
+        // Set ref synchronously BEFORE starting async animation loop so isAborted() never triggers false-abort on frame 1!
+        simModeRef.current = true;
         setSimMode(true);
       }
       const sim = simRef.current;
       if (!sim.getHardwareSnapshot().connected || !sim.getHardwareSnapshot().homed) {
         sim.executeCommand('init_hardware', {});
       }
-      const planned = buildPlannedReactionSteps(run, state.measuredSurfaceZ);
-      const steps =
+      const hasStudioRun = Boolean(run && run.rows.length > 0);
+      let planned: SimPlannedStep[] = hasStudioRun
+        ? buildPlannedReactionSteps(run!, state.measuredSurfaceZ)
+        : buildDemoSimReactionSteps(opts.sequence, opts.changeTipEveryDispense, opts.prewetTips);
+
+      if (opts.selectedWells && opts.selectedWells.length > 0) {
+        const allow = new Set(opts.selectedWells);
+        const filtered = planned.filter((s) => allow.has(s.dstSlot));
+        if (filtered.length > 0) planned = filtered;
+      }
+
+      const ordered =
         opts.sequence === 'by_vial'
           ? [...planned].sort((a, b) => a.dstPlate - b.dstPlate || a.dstSlot - b.dstSlot)
           : planned;
+
+      const steps: SimPlannedStep[] = ordered.map((s, idx, arr) => {
+        const prev = idx > 0 ? arr[idx - 1] : null;
+        const next = idx + 1 < arr.length ? arr[idx + 1] : null;
+        const needNewTip =
+          opts.changeTipEveryDispense ||
+          idx === 0 ||
+          !prev ||
+          prev.substance !== s.substance ||
+          prev.tipType !== s.tipType;
+        const needDropTip =
+          opts.changeTipEveryDispense ||
+          (idx === arr.length - 1 ? opts.dropTipAtEnd !== false : !next || next.substance !== s.substance || next.tipType !== s.tipType);
+        return {
+          ...s,
+          pickTip: needNewTip,
+          dropTip: needDropTip,
+          prewet: opts.prewetTips && needNewTip,
+        };
+      });
+
+      const totalVials = hasStudioRun
+        ? run!.rows.length
+        : new Set(steps.map((s) => `${s.dstPlate}:${s.dstSlot}`)).size;
       const started = sim.initNativeReactionRun(steps, {
-        fileName: `${(state.name || 'studio_reaction').trim() || 'studio_reaction'}.xlsx`,
+        fileName: hasStudioRun
+          ? `${(state.name || 'studio_reaction').trim() || 'studio_reaction'}.xlsx`
+          : 'demo_6vial_reaction.xlsx',
         sequence: opts.sequence,
-        totalVials: run.rows.length,
+        totalVials,
       });
       syncSimState();
       if (!started.ok) {
         toast(started.error || 'Could not start simulated native reaction.');
         return;
       }
-      toast(`[SIM] Started Native Reaction dry-run (${steps.length} dispenses).`);
+      toast(
+        hasStudioRun
+          ? `[SIM] Started Native Reaction dry-run (${steps.length} dispenses).`
+          : `[SIM] No Studio recipe loaded — running 6-vial demo reaction (${steps.length} dispenses).`
+      );
       const rxnHooks = makeSimMotionHooks(() => sim.isNativeReactionStopRequested());
       void (async () => {
         for (let idx = 0; idx < steps.length; idx += 1) {
@@ -2432,16 +2939,6 @@ export const RobotView: React.FC = () => {
             </>
           )}
 
-          {simMode && robotSubTab !== 'manual' && (
-            <button
-              type="button"
-              className="btn sm"
-              onClick={() => setRobotSubTab('manual')}
-              style={{ whiteSpace: 'nowrap' }}
-            >
-              Open Virtual Deck
-            </button>
-          )}
         </div>
 
         {isConnected && (
@@ -2527,6 +3024,29 @@ export const RobotView: React.FC = () => {
         </div>
       </div>
 
+      {/* Keep the live 1-to-1 Virtual Deck visible side-by-side on EVERY workflow tab when Simulation Mode is ON */}
+      <div className={simMode ? 'robot-sim-split' : undefined}>
+        {simMode && (
+          <div className="robot-sim-stage-sticky">
+            <RobotSimulatorStage
+              snapshot={simSnapshot}
+              speed={simSpeed}
+              onChangeSpeed={setSimSpeed}
+              hasPlannedRun={Boolean(run && run.rows && run.rows.length > 0)}
+              replayingPlan={replayingPlan}
+              replayProgress={replayProgress}
+              onStartPlanReplay={handleStartPlanReplay}
+              onStopPlanReplay={handleStopPlanReplay}
+              onResetDeck={handleResetSimDeck}
+              onClearLog={handleClearSimLog}
+              onSelectDeckSlot={(pl, sl) => {
+                setTargetPlate(pl);
+                setTargetSlot(sl);
+              }}
+            />
+          </div>
+        )}
+        <div className={simMode ? 'robot-sim-tools-col' : undefined}>
       {/* =================================================================== */}
       {/* TAB 1: REACTION (Checklist + main.py Runner + Live Progress + Tips) */}
       {/* =================================================================== */}
@@ -4971,27 +5491,7 @@ export const RobotView: React.FC = () => {
         );
 
         return simMode ? (
-          <div className="robot-sim-split">
-            <div className="robot-sim-stage-sticky">
-              <RobotSimulatorStage
-                snapshot={simSnapshot}
-                speed={simSpeed}
-                onChangeSpeed={setSimSpeed}
-                hasPlannedRun={Boolean(run && run.rows && run.rows.length > 0)}
-                replayingPlan={replayingPlan}
-                replayProgress={replayProgress}
-                onStartPlanReplay={handleStartPlanReplay}
-                onStopPlanReplay={handleStopPlanReplay}
-                onResetDeck={handleResetSimDeck}
-                onClearLog={handleClearSimLog}
-                onSelectDeckSlot={(pl, sl) => {
-                  setTargetPlate(pl);
-                  setTargetSlot(sl);
-                }}
-              />
-            </div>
-            <div className="robot-sim-tools-col">{manualWorkspaceCard}</div>
-          </div>
+          manualWorkspaceCard
         ) : (
           <>
             <div
@@ -5028,6 +5528,8 @@ export const RobotView: React.FC = () => {
           </>
         );
       })()}
+        </div>
+      </div>
 
       {/* Mobile-only sticky benchside quick-dock (hidden on desktop PC) */}
       <div className="robot-mobile-dock" aria-label="Quick benchside mobile controls">

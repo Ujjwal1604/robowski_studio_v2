@@ -2331,6 +2331,7 @@ def _active_command_snapshot_locked() -> Optional[Dict[str, Any]]:
 class RelayPushPayload(BaseModel):
     status: Dict[str, Any]
     waitSec: float = Field(default=0.0, ge=0.0, le=20.0)
+    statusOnly: bool = False
 
 
 class RelayAckPayload(BaseModel):
@@ -2356,10 +2357,18 @@ def api_robot_relay_push(payload: RelayPushPayload, request: Request) -> Dict[st
     Receives live status snapshots pushed by robot_pc_agent.py on the robot PC.
     When waitSec > 0, holds the HTTP connection open (long-polling) and wakes up in
     < 1 ms the instant a browser button queues a command or Software Stop.
+    When statusOnly=True, updates live status without disturbing an active long-poll
+    or popping queued commands.
     """
     _verify_relay_token(request)
-    wait_sec = max(0.0, min(20.0, float(payload.waitSec or 0.0)))
     now = datetime.now(timezone.utc).timestamp()
+    if payload.statusOnly:
+        with _RELAY_LOCK:
+            _RELAY_STATE["status"] = payload.status
+            _RELAY_STATE["pushedAt"] = now
+        return {"ok": True, "longPollSupported": True, "statusOnly": True}
+
+    wait_sec = max(0.0, min(20.0, float(payload.waitSec or 0.0)))
     pending_out = None
     stop_out = None
     with _RELAY_LOCK:

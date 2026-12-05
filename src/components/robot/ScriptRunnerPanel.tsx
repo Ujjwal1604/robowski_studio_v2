@@ -355,7 +355,7 @@ export const ScriptRunnerPanel: React.FC<ScriptRunnerPanelProps> = ({
   const [specBlankConfirmed, setSpecBlankConfirmed] = useState<boolean>(false);
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
-  const rawScriptRun = simMode ? localSimRun : hw?.scriptRun || null;
+  const rawScriptRun = hw?.scriptRun || (simMode ? localSimRun : null);
   const scriptRun = rawScriptRun && matchesScriptMode(mode, rawScriptRun.script) ? rawScriptRun : null;
   const isScriptActive = Boolean(rawScriptRun?.active);
 
@@ -372,10 +372,16 @@ export const ScriptRunnerPanel: React.FC<ScriptRunnerPanelProps> = ({
     const saveDirTrimmed = customSaveDir.trim();
     if (excelSource === 'upload') {
       if (!run) {
+        if (simMode) {
+          return {
+            excel_source: 'sim_virtual',
+            excel_filename: 'simulated_run.xlsx',
+          };
+        }
         onToast('No reaction plan is loaded in the app yet. Browse a local .xlsx, paste a Robot PC path, or build a plan first.');
         return null;
       }
-      if (run.blockingIssues > 0) {
+      if (!simMode && run.blockingIssues > 0) {
         onToast(`Fix ${run.blockingIssues} blocking validation issue(s) in your plan before running it on the robot.`);
         return null;
       }
@@ -399,6 +405,12 @@ export const ScriptRunnerPanel: React.FC<ScriptRunnerPanelProps> = ({
     }
     if (excelSource === 'local_file') {
       if (!localPickedFile) {
+        if (simMode) {
+          return {
+            excel_source: 'sim_virtual',
+            excel_filename: 'simulated_run.xlsx',
+          };
+        }
         onToast('Choose an .xlsx file from your computer first.');
         return null;
       }
@@ -412,6 +424,12 @@ export const ScriptRunnerPanel: React.FC<ScriptRunnerPanelProps> = ({
     if (excelSource === 'robot_path') {
       const cleaned = robotFullPath.trim().replace(/^["']|["']$/g, '');
       if (!cleaned || !cleaned.toLowerCase().endsWith('.xlsx')) {
+        if (simMode) {
+          return {
+            excel_source: 'sim_virtual',
+            excel_filename: 'simulated_run.xlsx',
+          };
+        }
         onToast('Paste the full path to an .xlsx file on the Robot PC (e.g. C:\\Users\\Roboski2\\Desktop\\run1.xlsx).');
         return null;
       }
@@ -421,6 +439,12 @@ export const ScriptRunnerPanel: React.FC<ScriptRunnerPanelProps> = ({
       };
     }
     if (!selectedExistingXlsx) {
+      if (simMode) {
+        return {
+          excel_source: 'sim_virtual',
+          excel_filename: 'simulated_run.xlsx',
+        };
+      }
       onToast('Select an Excel (.xlsx) file from the list, or switch to "Any Path on Robot PC" / "Browse .xlsx".');
       return null;
     }
@@ -434,39 +458,7 @@ export const ScriptRunnerPanel: React.FC<ScriptRunnerPanelProps> = ({
     script: 'main_auto_liquid_height' | 'main' | 'diluter' | 'measure_spectrum',
     params: Record<string, any>
   ) => {
-    if (simMode) {
-      const displayParams = { ...params };
-      if (displayParams.excel_base64) {
-        displayParams.excel_base64 = `<${String(displayParams.excel_base64).length} base64 chars>`;
-      }
-      const nowIso = new Date().toISOString();
-      setLocalSimRun({
-        active: false,
-        state: 'completed',
-        script,
-        scriptFile: `${script}.py`,
-        excelFileName:
-          params.excel_filename ||
-          (params.excel_rel_path ? String(params.excel_rel_path).split('/').pop() : '') ||
-          (params.excel_full_path ? String(params.excel_full_path).split(/[\\/]/).pop() : ''),
-        pid: null,
-        startedAt: nowIso,
-        finishedAt: nowIso,
-        exitCode: 0,
-        message: `Simulation preview only — exit Simulation Mode to launch ${script}.py on the real Robot PC.`,
-        logTail: [
-          `[SIMULATION PREVIEW] Would release helper USB/CAN ports and launch unmodified ${script}.py`,
-          ...(params.update_dilution_sheet
-            ? [`[SIMULATION PREVIEW] Would write stock_solutions_dilution sheet (${dilutionSheetRows.length} rows) into the workbook first`]
-            : []),
-          `[SIMULATION PREVIEW] Auto-answered PySimpleGUI payload:`,
-          JSON.stringify(displayParams, null, 2),
-        ],
-      });
-      onToast(`Simulated ${script}.py launch (Simulation Mode is ON — no hardware touched).`);
-      return;
-    }
-
+    setLocalSimRun(null);
     await onRunCommand('run_robowski_script', { script, ...params });
   };
 
@@ -534,7 +526,7 @@ export const ScriptRunnerPanel: React.FC<ScriptRunnerPanelProps> = ({
   };
 
   const handleRunSpectrum = async () => {
-    if (!specBlankConfirmed) {
+    if (!simMode && !specBlankConfirmed) {
       onToast('Confirm that NanoDrop 2000c software is open on screen and blanking is done first.');
       return;
     }
@@ -553,10 +545,7 @@ export const ScriptRunnerPanel: React.FC<ScriptRunnerPanelProps> = ({
   };
 
   const handleStopScript = async () => {
-    if (simMode) {
-      setLocalSimRun((prev) => (prev ? { ...prev, active: false, state: 'stopped' } : null));
-      return;
-    }
+    setLocalSimRun((prev) => (prev ? { ...prev, active: false, state: 'stopped' } : null));
     await onRunCommand('stop_robowski_script', {});
   };
 

@@ -499,8 +499,19 @@ class RobotPcAgent:
         self._cmd_thread: Optional[threading.Thread] = None
         self._active_cmd_id: Optional[str] = None
         self._cached_deck_layout: Optional[List[Dict[str, Any]]] = None
+        self._cached_deck_layout_brb_id: Optional[int] = None
         self._cached_calibrated_coords: Optional[Dict[str, Any]] = self._load_calibrated_deck_coords()
+        self._presets_cache_key: Optional[Tuple[int, int]] = None
+        self._presets_cache_val: List[Dict[str, Any]] = []
+        self._checkpoints_cache_key: Optional[Tuple[Any, ...]] = None
+        self._checkpoints_cache_val: List[Dict[str, Any]] = []
+        self._xlsx_is_run_cache: Dict[str, Tuple[int, int, bool]] = {}
+        self._logged_xlsx_cache: Optional[Tuple[str, int, int, Optional[Path]]] = None
         self._last_micro_push_mono: float = 0.0
+        self._disk_scan_lock = threading.Lock()
+        self._disk_scan_stop = threading.Event()
+        self._disk_scan_wake = threading.Event()
+        self._disk_scan_thread: Optional[threading.Thread] = None
         self._disk_scan_cache_mono: float = 0.0
         self._disk_scan_cache_req: Optional[str] = None
         self._disk_scan_cache: Optional[Dict[str, Any]] = None
@@ -538,9 +549,13 @@ class RobotPcAgent:
     def _get_deck_layout(self) -> List[Dict[str, Any]]:
         brb = self.hw.get("brb")
         if brb is not None:
+            brb_id = id(brb)
+            if self._cached_deck_layout and self._cached_deck_layout_brb_id == brb_id:
+                return self._cached_deck_layout
             live = _introspect_deck_layout(brb)
             if live:
                 self._cached_deck_layout = live
+                self._cached_deck_layout_brb_id = brb_id
                 return live
         if self._cached_deck_layout:
             return self._cached_deck_layout
@@ -698,8 +713,15 @@ class RobotPcAgent:
 
     def _load_plate_presets(self) -> List[Dict[str, Any]]:
         fp = self._presets_file()
-        if not fp.exists() or not fp.is_file():
+        try:
+            st = fp.stat()
+            cache_key = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._presets_cache_key = None
+            self._presets_cache_val = []
             return []
+        if self._presets_cache_key == cache_key:
+            return self._presets_cache_val
         try:
             raw = json.loads(fp.read_text(encoding="utf-8"))
             items = raw.get("presets", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
@@ -707,6 +729,8 @@ class RobotPcAgent:
             for item in items:
                 if isinstance(item, dict) and item.get("id") and item.get("cornerA1"):
                     out.append(item)
+            self._presets_cache_key = cache_key
+            self._presets_cache_val = out
             return out
         except Exception:
             return []
@@ -715,6 +739,7 @@ class RobotPcAgent:
         fp = self._presets_file()
         payload = {"version": 1, "presets": presets[:_MAX_CUSTOM_PRESETS]}
         fp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._presets_cache_key = None
 
     def _get_preset_by_id(self, preset_id: str) -> Optional[Dict[str, Any]]:
         pid = (preset_id or "").strip()
@@ -973,6 +998,24 @@ class RobotPcAgent:
 
         return _newest(preferred_hits) or _newest(generic_hits) or _newest(other_hits)
 
+    def _is_robowski_run_xlsx_cached(self, fp: Path) -> bool:
+        """mtime/size-cached wrapper around _is_robowski_run_xlsx so unchanged workbooks are never re-opened as ZIPs."""
+        try:
+            st = fp.stat()
+            mtime_ns = st.st_mtime_ns
+            size = st.st_size
+        except OSError:
+            return False
+        key = str(fp).lower()
+        cached = self._xlsx_is_run_cache.get(key)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2]
+        res = self._is_robowski_run_xlsx(fp)
+        if len(self._xlsx_is_run_cache) > 1000:
+            self._xlsx_is_run_cache.clear()
+        self._xlsx_is_run_cache[key] = (mtime_ns, size, res)
+        return res
+
     @staticmethod
     def _is_robowski_run_xlsx(fp: Path) -> bool:
         """Fast (~0.3 ms) check whether an .xlsx workbook contains Robowski reaction run sheets."""
@@ -997,6 +1040,21 @@ class RobotPcAgent:
         Scans up to the last 2 MB of the log file (not just the last 80 lines) so the active
         workbook is still detected hours into a 54-vial run after thousands of pipetting lines.
         """
+        log_key: Optional[Tuple[str, int, int]] = None
+        if log_file is not None:
+            try:
+                st = log_file.stat()
+                log_key = (str(log_file).lower(), st.st_mtime_ns, st.st_size)
+                if (
+                    self._logged_xlsx_cache is not None
+                    and self._logged_xlsx_cache[0] == log_key[0]
+                    and self._logged_xlsx_cache[1] == log_key[1]
+                    and self._logged_xlsx_cache[2] == log_key[2]
+                ):
+                    return self._logged_xlsx_cache[3]
+            except OSError:
+                log_key = None
+
         lines_to_scan: List[str] = list(raw_log_lines)
         if log_file is not None:
             try:
@@ -1013,6 +1071,7 @@ class RobotPcAgent:
             r"Interpretating dataframe_filename from\s+(.+?\.xlsx)",
             r"dataframe_filename\s*[=:]\s*[\"']?(.+?\.xlsx)",
         )
+        found_path: Optional[Path] = None
         for line in reversed(lines_to_scan):
             for pat in patterns:
                 m = re.search(pat, line, re.IGNORECASE)
@@ -1023,10 +1082,15 @@ class RobotPcAgent:
                 try:
                     resolved = cand.resolve()
                     if resolved.exists() and resolved.is_file() and resolved.suffix.lower() == ".xlsx":
-                        return resolved
+                        found_path = resolved
+                        break
                 except OSError:
                     continue
-        return None
+            if found_path is not None:
+                break
+        if log_key is not None:
+            self._logged_xlsx_cache = (log_key[0], log_key[1], log_key[2], found_path)
+        return found_path
 
     def _read_tip_racks(self, data_dir: Optional[Path]) -> List[Dict[str, Any]]:
         path = self._find_tip_rack_json(data_dir)
@@ -1084,7 +1148,16 @@ class RobotPcAgent:
         _try_pin(logged_xlsx, 2.0)
         _try_pin(requested_xlsx, 1.0)
 
-        skip_dirs = {"__pycache__", "node_modules", ".git", ".venv", "venv", "$recycle.bin", "system volume information"}
+        skip_dirs = {
+            "__pycache__",
+            "node_modules",
+            ".git",
+            ".venv",
+            "venv",
+            "backups",
+            "$recycle.bin",
+            "system volume information",
+        }
         for root_dir in roots:
             root_depth = len(root_dir.parts)
             for root, dirs, files in os.walk(root_dir):
@@ -1112,7 +1185,7 @@ class RobotPcAgent:
         robowski_runs: List[tuple[float, Path, Optional[Path]]] = []
         other_xlsx: List[tuple[float, Path, Optional[Path]]] = []
         for mtime, fp, base in found[:200]:
-            if self._is_robowski_run_xlsx(fp):
+            if self._is_robowski_run_xlsx_cached(fp):
                 robowski_runs.append((mtime, fp, base))
                 if len(robowski_runs) >= limit:
                     break
@@ -1724,52 +1797,13 @@ class RobotPcAgent:
             "calibratedDeckCoords": self._get_calibrated_deck_coords(),
         }
 
-    def collect_status(self) -> Dict[str, Any]:
-        self._check_idle_auto_release()
-        data_dir = self._data_dir()
-        now_mono = time.monotonic()
-        sr_job_cur = self.hw.get("scriptRun")
-        is_actively_running = bool(
-            self._is_worker_busy()
-            or (isinstance(sr_job_cur, dict) and sr_job_cur.get("active"))
-        )
-        cache_ttl = 0.4 if is_actively_running else 2.0
-        cache_valid = (
-            self._disk_scan_cache is not None
-            and self._disk_scan_cache_req == self.requested_run_path
-            and (now_mono - self._disk_scan_cache_mono) < cache_ttl
-        )
-        # Immediately invalidate cache if the watched .xlsx or .log file changed on disk!
-        if cache_valid and self._disk_scan_cache is not None:
-            cached_t = self._disk_scan_cache.get("target_path")
-            cached_tm = self._disk_scan_cache.get("target_mtime")
-            if isinstance(cached_t, Path):
-                try:
-                    if cached_t.stat().st_mtime != cached_tm:
-                        cache_valid = False
-                except OSError:
-                    cache_valid = False
-            cached_lf = self._disk_scan_cache.get("log_file")
-            cached_lm = self._disk_scan_cache.get("log_mtime")
-            if cache_valid and isinstance(cached_lf, Path):
-                try:
-                    if cached_lf.stat().st_mtime != cached_lm:
-                        cache_valid = False
-                except OSError:
-                    cache_valid = False
-
-        if cache_valid and self._disk_scan_cache is not None:
-            cached = self._disk_scan_cache
-            log_file = cached["log_file"]
-            tip_racks = cached["tip_racks"]
-            available_runs = cached["available_runs"]
-            active_run = cached["active_run"]
-            recent_activity = cached["recent_activity"]
-            raw_tail = cached["raw_tail"]
-            last_updated_iso = cached["last_updated_iso"]
-            seconds_ago = cached["seconds_ago"]
-            watched_folders = cached["watched_folders"]
-        else:
+    def _refresh_disk_scan_cache(self, data_dir: Optional[Path] = None) -> Dict[str, Any]:
+        """Refreshes watched-folder, log, tip-rack, and active Excel workbook snapshot (safe to run off the command poller thread)."""
+        with self._disk_scan_lock:
+            if data_dir is None:
+                data_dir = self._data_dir()
+            now_mono = time.monotonic()
+            req_path = self.requested_run_path
             prev_cached = self._disk_scan_cache
             roots = self._watch_roots()
             watched_folders = [str(r) for r in roots]
@@ -1798,9 +1832,9 @@ class RobotPcAgent:
                     pass
 
             requested_xlsx: Optional[Path] = None
-            if self.requested_run_path:
+            if req_path:
                 requested_xlsx = self._resolve_allowed_xlsx(
-                    roots, logged_xlsx, self.requested_run_path, script_xlsx=script_xlsx
+                    roots, logged_xlsx, req_path, script_xlsx=script_xlsx
                 )
 
             available_runs = self._list_recent_runs(
@@ -1815,7 +1849,6 @@ class RobotPcAgent:
             ):
                 target = script_xlsx
 
-            # Helper to check if Robowski's log was written very recently (meaning logged_xlsx is actively running right now)
             log_is_live = False
             if log_file is not None:
                 try:
@@ -1832,7 +1865,6 @@ class RobotPcAgent:
                 except OSError:
                     return -1.0
 
-            # Resolve newest Robowski run workbook overall and inside the user's most recently added watch folder
             newest_overall: Optional[Path] = None
             newest_in_preferred: Optional[Path] = None
             pref_root = self._preferred_watch_dir
@@ -1846,7 +1878,7 @@ class RobotPcAgent:
                     )
                     if cand_p is None:
                         continue
-                    is_run = self._is_robowski_run_xlsx(cand_p)
+                    is_run = self._is_robowski_run_xlsx_cached(cand_p)
                     if is_run and (newest_overall is None or _safe_mtime(cand_p) > _safe_mtime(newest_overall)):
                         newest_overall = cand_p
                     if pref_root is not None:
@@ -1860,7 +1892,6 @@ class RobotPcAgent:
             if target is None and log_is_live and logged_xlsx is not None:
                 target = logged_xlsx
             if target is None and newest_in_preferred is not None:
-                # Honor the folder the user most recently added unless a log-tracked run was modified more recently
                 if logged_xlsx is not None and _safe_mtime(logged_xlsx) > _safe_mtime(newest_in_preferred):
                     target = logged_xlsx
                 else:
@@ -1879,13 +1910,26 @@ class RobotPcAgent:
                     script_xlsx=script_xlsx,
                 )
             target_mtime: Optional[float] = None
+            target_size: Optional[int] = None
             if target is not None:
                 try:
-                    target_mtime = target.stat().st_mtime
+                    t_st = target.stat()
+                    target_mtime = t_st.st_mtime
+                    target_size = t_st.st_size
                 except OSError:
                     target_mtime = None
-                active_run = self._parse_run_xlsx(target, data_dir)
-                # Keep last good snapshot if Windows had a transient mid-save read error
+                    target_size = None
+                # Reuse previously parsed openpyxl workbook when neither mtime nor size changed
+                if (
+                    isinstance(prev_cached, dict)
+                    and prev_cached.get("target_path") == target
+                    and prev_cached.get("target_mtime") == target_mtime
+                    and prev_cached.get("target_size") == target_size
+                    and prev_cached.get("active_run") is not None
+                ):
+                    active_run = prev_cached["active_run"]
+                else:
+                    active_run = self._parse_run_xlsx(target, data_dir)
                 if (
                     active_run is None
                     and isinstance(prev_cached, dict)
@@ -1893,7 +1937,6 @@ class RobotPcAgent:
                     and prev_cached.get("active_run") is not None
                 ):
                     active_run = prev_cached["active_run"]
-                # Refine runStartedIso from Robowski's active log if the log references this workbook
                 if isinstance(active_run, dict) and raw_tail:
                     log_start_iso = self._extract_log_run_start_iso(raw_tail, target.name)
                     if log_start_iso:
@@ -1912,11 +1955,12 @@ class RobotPcAgent:
                 except OSError:
                     pass
 
-            self._disk_scan_cache = {
+            snap = {
                 "log_file": log_file,
                 "log_mtime": log_mtime,
                 "target_path": target,
                 "target_mtime": target_mtime,
+                "target_size": target_size,
                 "tip_racks": tip_racks,
                 "available_runs": available_runs,
                 "active_run": active_run,
@@ -1926,8 +1970,83 @@ class RobotPcAgent:
                 "seconds_ago": seconds_ago,
                 "watched_folders": watched_folders,
             }
-            self._disk_scan_cache_req = self.requested_run_path
+            self._disk_scan_cache = snap
+            self._disk_scan_cache_req = req_path
             self._disk_scan_cache_mono = now_mono
+            return snap
+
+    def _disk_scan_loop(self) -> None:
+        """Background daemon that keeps _disk_scan_cache fresh without ever blocking the instant command long-poll."""
+        while not self._disk_scan_stop.is_set():
+            try:
+                self._refresh_disk_scan_cache()
+            except Exception:
+                pass
+            sr_job_cur = self.hw.get("scriptRun")
+            busy = bool(self._is_worker_busy() or (isinstance(sr_job_cur, dict) and sr_job_cur.get("active")))
+            wait_sec = 0.6 if busy else 2.5
+            self._disk_scan_wake.wait(timeout=wait_sec)
+            self._disk_scan_wake.clear()
+
+    def collect_status(self, allow_disk_scan: bool = True) -> Dict[str, Any]:
+        self._check_idle_auto_release()
+        data_dir = self._data_dir()
+        now_mono = time.monotonic()
+        sr_job_cur = self.hw.get("scriptRun")
+        is_actively_running = bool(
+            self._is_worker_busy()
+            or (isinstance(sr_job_cur, dict) and sr_job_cur.get("active"))
+        )
+        cached = self._disk_scan_cache
+        if allow_disk_scan:
+            cache_ttl = 0.4 if is_actively_running else 2.0
+            cache_valid = (
+                cached is not None
+                and self._disk_scan_cache_req == self.requested_run_path
+                and (now_mono - self._disk_scan_cache_mono) < cache_ttl
+            )
+            if cache_valid and cached is not None:
+                cached_t = cached.get("target_path")
+                cached_tm = cached.get("target_mtime")
+                if isinstance(cached_t, Path):
+                    try:
+                        if cached_t.stat().st_mtime != cached_tm:
+                            cache_valid = False
+                    except OSError:
+                        cache_valid = False
+                cached_lf = cached.get("log_file")
+                cached_lm = cached.get("log_mtime")
+                if cache_valid and isinstance(cached_lf, Path):
+                    try:
+                        if cached_lf.stat().st_mtime != cached_lm:
+                            cache_valid = False
+                    except OSError:
+                        cache_valid = False
+            if not cache_valid or cached is None:
+                cached = self._refresh_disk_scan_cache(data_dir)
+        elif cached is None:
+            # Non-blocking fast path before the background scanner completes its first pass
+            cached = {
+                "log_file": None,
+                "tip_racks": [],
+                "available_runs": [],
+                "active_run": None,
+                "recent_activity": [],
+                "raw_tail": [],
+                "last_updated_iso": None,
+                "seconds_ago": None,
+                "watched_folders": [str(r) for r in self._watch_roots()],
+            }
+
+        log_file = cached["log_file"]
+        tip_racks = cached["tip_racks"]
+        available_runs = cached["available_runs"]
+        active_run = cached["active_run"]
+        recent_activity = cached["recent_activity"]
+        raw_tail = cached["raw_tail"]
+        last_updated_iso = cached["last_updated_iso"]
+        seconds_ago = cached["seconds_ago"]
+        watched_folders = cached["watched_folders"]
 
         state = "idle"
         headline = f"{self.robot_name} is idle and ready"
@@ -2738,13 +2857,25 @@ class RobotPcAgent:
             return None
 
     def _load_recoverable_checkpoints(self) -> List[Dict[str, Any]]:
-        out: List[Dict[str, Any]] = []
         active_map = {
             "reaction": self._is_native_reaction_active(),
             "native_dilution": self._is_native_dilution_active(),
             "plate_transfer": isinstance(self.hw.get("plateTransfer"), dict)
             and bool(self.hw["plateTransfer"].get("active")),
         }
+        sig_parts: List[Any] = [active_map["reaction"], active_map["native_dilution"], active_map["plate_transfer"]]
+        for jt in ("reaction", "native_dilution", "plate_transfer"):
+            p = self._checkpoint_path(jt)
+            try:
+                st = p.stat()
+                sig_parts.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                sig_parts.append(None)
+        cache_key = tuple(sig_parts)
+        if self._checkpoints_cache_key == cache_key:
+            return self._checkpoints_cache_val
+
+        out: List[Dict[str, Any]] = []
         cur_pid = os.getpid()
         for jt in ("reaction", "native_dilution", "plate_transfer"):
             if active_map.get(jt):
@@ -2757,7 +2888,6 @@ class RobotPcAgent:
             tot = int(cp.get("totalSteps") or 0)
             if st == "completed" or (tot > 0 and comp >= tot and st not in {"error", "error_paused"}):
                 continue
-            # If the process crashed or power failed while state == "running", mark it clearly as interrupted
             effective_state = "interrupted" if (st == "running" and cp.get("pid") != cur_pid) else st
             out.append(
                 {
@@ -2775,6 +2905,8 @@ class RobotPcAgent:
                     "nextStepLabel": str(cp.get("nextStepLabel") or ""),
                 }
             )
+        self._checkpoints_cache_key = cache_key
+        self._checkpoints_cache_val = out
         return out
 
     @staticmethod
@@ -6431,13 +6563,13 @@ class RobotPcAgent:
                 self._active_cmd_id = None
 
     def _push_status_now(self) -> None:
-        """Immediately push fresh status (waitSec=0) when a background job finishes so the UI updates without waiting for the next long-poll."""
+        """Immediately push fresh status (statusOnly=True) when a micro-step or background job updates, without disturbing the parked command long-poll or consuming queued commands."""
         if not self.server_url or not self.relay_token:
             return
         try:
             self._post_json(
                 "/api/robot/relay/push",
-                {"status": self.collect_status(), "waitSec": 0.0},
+                {"status": self.collect_status(allow_disk_scan=False), "waitSec": 0.0, "statusOnly": True},
                 timeout=6.0,
                 channel="result",
             )
@@ -6597,15 +6729,19 @@ class RobotPcAgent:
 
         was_offline = False
         ever_connected = False
+        self._disk_scan_stop.clear()
+        self._disk_scan_thread = threading.Thread(target=self._disk_scan_loop, daemon=True)
+        self._disk_scan_thread.start()
         try:
             while True:
                 if stop_flag.exists():
                     print("[Robowski Helper] Stop requested — shutting down cleanly.")
                     break
                 try:
-                    status = self.collect_status()
+                    # Non-blocking status snapshot (< 0.5 ms) so disk/Excel scanning NEVER delays command delivery!
+                    status = self.collect_status(allow_disk_scan=False)
                     busy_now = self._is_worker_busy() or status.get("state") == "running"
-                    lp_wait = 1.5 if busy_now else 6.0
+                    lp_wait = 1.5 if busy_now else 15.0
                     reply = self._post_json(
                         "/api/robot/relay/push",
                         {"status": status, "waitSec": lp_wait},
@@ -6635,13 +6771,16 @@ class RobotPcAgent:
                         new_req = req_path.strip() if isinstance(req_path, str) and req_path.strip() else None
                         if new_req != self.requested_run_path:
                             self.requested_run_path = new_req
-                            self._disk_scan_cache = None
+                            self._disk_scan_wake.set()
                     if "watchFolders" in reply and isinstance(reply.get("watchFolders"), list):
+                        prev_seq = self._watch_folders_seq
                         self._sync_extra_watch_folders(
                             reply.get("watchFolders"),
                             seq=reply.get("watchFoldersSeq"),
                             preferred_raw=reply.get("preferredWatchFolder"),
                         )
+                        if self._watch_folders_seq != prev_seq:
+                            self._disk_scan_wake.set()
 
                     # Priority 1: Handle stop signals immediately on the main polling thread
                     stop_sig = reply.get("stopSignal")
@@ -6748,6 +6887,8 @@ class RobotPcAgent:
                     print(f"[Robowski Helper] Temporary issue: {exc}")
                     time.sleep(max(10.0, self.interval_sec))
         finally:
+            self._disk_scan_stop.set()
+            self._disk_scan_wake.set()
             self._emergency_stop_flag.set()
             self._plate_transfer_stop.set()
             self._native_dilution_stop.set()
@@ -6759,6 +6900,8 @@ class RobotPcAgent:
                 self._native_dilution_thread.join(timeout=8.0)
             if self._cmd_thread is not None and self._cmd_thread.is_alive():
                 self._cmd_thread.join(timeout=5.0)
+            if self._disk_scan_thread is not None and self._disk_scan_thread.is_alive():
+                self._disk_scan_thread.join(timeout=2.0)
             if self.hw.get("connected") or self.hw.get("nanodropConnected"):
                 self._disconnect_hardware("Stopped cleanly (USB free)")
             self._close_all_http_channels()

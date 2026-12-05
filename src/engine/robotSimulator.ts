@@ -20,6 +20,7 @@ import type {
   RobotPlatePreset,
   RobotPlateTransferState,
   RobotRecoverableCheckpoint,
+  RobotScriptRunState,
   RobotTipRackSummary,
 } from './predictor/backendClient';
 
@@ -119,6 +120,7 @@ export interface SimPlannedStep {
   substance: string;
   pickTip: boolean;
   dropTip: boolean;
+  prewet?: boolean;
 }
 
 export interface SimSnapshot {
@@ -193,6 +195,8 @@ const COMMANDS_ALLOWED_WITHOUT_HOMING = new Set([
   'native_reaction_retry_failed',
   'native_reaction_skip_delay',
   'discard_checkpoint',
+  'resume_checkpoint',
+  'stop_robowski_script',
   'nanodrop_connect',
   'nanodrop_disconnect',
   'nanodrop_lid_open',
@@ -402,7 +406,24 @@ export class RobotSimulator {
   private nativeReactionStopRequested = false;
   private nativeReactionPaused = false;
   private nativeReactionSkipDelayRequested = false;
+  private scriptRun: RobotScriptRunState | null = null;
+  private scriptStopRequested = false;
   private simCheckpoints: Record<string, RobotRecoverableCheckpoint> = {};
+  private lastReactionResume: {
+    steps: SimPlannedStep[];
+    fileName: string;
+    sequence: 'by_solvent' | 'by_vial';
+    totalVials: number;
+    nextIndex: number;
+  } | null = null;
+  private lastDilutionResume: {
+    params: Record<string, any>;
+    resumePoint: { stage_index: number; phase: string; well_offset: number };
+  } | null = null;
+  private lastPlateTransferResume: {
+    params: Record<string, any>;
+    remainingPairs: Array<[number, number]>;
+  } | null = null;
 
   private trail: SimTrailPoint[] = [];
   private accidents: SimAccident[] = [];
@@ -412,7 +433,29 @@ export class RobotSimulator {
   private calibratedCoords: RobotCalibratedDeckCoords | null = null;
 
   constructor(run: RunResult | null = null, hood: 'left' | 'right' = 'left') {
-    this.reset(run, hood);
+    this.platePresets = this.loadLocalSimPresets();
+    this.reset(run, hood, true);
+  }
+
+  private loadLocalSimPresets(): RobotPlatePreset[] {
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return [];
+      const raw = window.localStorage.getItem('robowski_sim_plate_presets_v1');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter((p) => p && typeof p.id === 'string' && Array.isArray(p.cornerA1)) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private saveLocalSimPresets(): void {
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return;
+      window.localStorage.setItem('robowski_sim_plate_presets_v1', JSON.stringify(this.platePresets));
+    } catch {
+      // Ignore storage quota errors
+    }
   }
 
   private cmdRes(
@@ -468,7 +511,12 @@ export class RobotSimulator {
     this.nativeReactionStopRequested = false;
     this.nativeReactionPaused = false;
     this.nativeReactionSkipDelayRequested = false;
+    this.scriptRun = null;
+    this.scriptStopRequested = false;
     this.simCheckpoints = {};
+    this.lastReactionResume = null;
+    this.lastDilutionResume = null;
+    this.lastPlateTransferResume = null;
     this.trail = [];
     this.accidents = [];
     this.log = [];
@@ -758,6 +806,7 @@ export class RobotSimulator {
     this.nativeReactionStopRequested = true;
     this.nativeReactionPaused = false;
     this.nativeReactionSkipDelayRequested = true;
+    this.scriptStopRequested = true;
     this.activeLiquidPhase = 'idle';
     this.busy = false;
     if (this.plateTransfer && this.plateTransfer.active) {
@@ -782,6 +831,17 @@ export class RobotSimulator {
         active: false,
         state: 'stopped',
         message: 'Software Stop triggered — virtual native reaction halted immediately.',
+      };
+    }
+    if (this.scriptRun && this.scriptRun.active) {
+      this.scriptRun = {
+        ...this.scriptRun,
+        active: false,
+        state: 'stopped',
+        finishedAt: new Date().toISOString(),
+        exitCode: 1,
+        message: 'Software Stop triggered — simulated script halted immediately.',
+        logTail: [...this.scriptRun.logTail, '[SIM] Software Stop triggered — halted immediately.'].slice(-160),
       };
     }
     this.lastCommand = 'emergency_stop';
@@ -838,6 +898,12 @@ export class RobotSimulator {
             logTail: [...this.nativeReaction.logTail],
           }
         : null,
+      scriptRun: this.scriptRun
+        ? {
+            ...this.scriptRun,
+            logTail: [...this.scriptRun.logTail],
+          }
+        : null,
       recoverableCheckpoints: Object.values(this.simCheckpoints).filter((cp) => {
         if (cp.jobType === 'reaction' && this.nativeReaction?.active) return false;
         if (cp.jobType === 'native_dilution' && this.nativeDilution?.active) return false;
@@ -880,7 +946,11 @@ export class RobotSimulator {
   public toLiveStatus(): RobotLiveStatus {
     const hw = this.getHardwareSnapshot();
     const isWorking = Boolean(
-      hw.busy || hw.plateTransfer?.active || hw.nativeDilution?.active || hw.nativeReaction?.active
+      hw.busy ||
+        hw.plateTransfer?.active ||
+        hw.nativeDilution?.active ||
+        hw.nativeReaction?.active ||
+        hw.scriptRun?.active
     );
     const hasCrash = this.accidents.some((a) => a.severity === 'crash');
     return {
@@ -1906,12 +1976,28 @@ export class RobotSimulator {
       const jt = String(params.job_type || 'reaction');
       const existed = Boolean(this.simCheckpoints[jt]);
       delete this.simCheckpoints[jt];
+      if (jt === 'reaction') this.lastReactionResume = null;
+      if (jt === 'native_dilution') this.lastDilutionResume = null;
+      if (jt === 'plate_transfer') this.lastPlateTransferResume = null;
       return this.cmdRes(
         true,
         true,
         command,
         existed ? `[SIM] Discarded saved ${jt.replace('_', ' ')} checkpoint.` : `[SIM] No saved ${jt} checkpoint.`
       );
+    }
+
+    if (command === 'stop_robowski_script') {
+      if (this.scriptRun && this.scriptRun.active) {
+        this.scriptStopRequested = true;
+        this.scriptRun = {
+          ...this.scriptRun,
+          message: '[SIM] Stop requested — halting simulated script cleanly…',
+          logTail: [...this.scriptRun.logTail, '[SIM] Stop requested by user…'].slice(-160),
+        };
+        return this.cmdRes(true, true, command, '[SIM] Stopping simulated script cleanly.');
+      }
+      return this.cmdRes(true, true, command, '[SIM] No simulated script is currently running.');
     }
 
     if (command === 'kill_alarm') {
@@ -1921,6 +2007,7 @@ export class RobotSimulator {
       this.nativeDilutionPaused = false;
       this.nativeReactionStopRequested = false;
       this.nativeReactionPaused = false;
+      this.scriptStopRequested = false;
       this.pushLog('ok', command, 'Cleared virtual alarm / Software Stop state.');
       return this.cmdRes(true, true, command, '[SIM] Virtual alarm cleared — ready for motion.');
     }
@@ -1992,13 +2079,14 @@ export class RobotSimulator {
         cornerA1: [Number(a1[0]), Number(a1[1])],
         cornerTopRight: [Number(tr[0]), Number(tr[1])],
         cornerBottomLeft: [Number(bl[0]), Number(bl[1])],
-        defaultZ: Math.max(880, Math.min(2190, Number(params.default_z) || 1900)),
+        defaultZ: Math.max(880, Math.min(2200, Number(params.default_z) || 1900)),
         colPitchMm: Number(colPitch.toFixed(2)),
         rowPitchMm: Number(rowPitch.toFixed(2)),
         angleDeg: 0,
         updatedAt: new Date().toISOString(),
       };
       this.platePresets = [...this.platePresets.filter((p) => p.id !== id), preset];
+      this.saveLocalSimPresets();
       this.pushLog('ok', command, `Saved virtual plate preset '${name}' (${rows}×${cols}) on plate${slot}.`);
       return this.cmdRes(true, true, command, `[SIM] Saved plate preset '${name}' on plate${slot}.`, {
         data: { preset, platePresets: [...this.platePresets] },
@@ -2008,6 +2096,7 @@ export class RobotSimulator {
     if (command === 'delete_plate_preset') {
       const id = String(params.id || '').trim();
       this.platePresets = this.platePresets.filter((p) => p.id !== id);
+      this.saveLocalSimPresets();
       this.pushLog('info', command, `Deleted virtual plate preset '${id}'.`);
       return this.cmdRes(true, true, command, `[SIM] Deleted plate preset '${id}'.`, {
         data: { platePresets: [...this.platePresets] },
@@ -2348,6 +2437,14 @@ export class RobotSimulator {
       'native_dilute_pause',
       'native_dilute_resume',
       'native_dilute_stop',
+      'native_reaction_pause',
+      'native_reaction_resume',
+      'native_reaction_stop',
+      'native_reaction_skip_delay',
+      'native_reaction_retry_failed',
+      'native_reaction_skip_failed',
+      'discard_checkpoint',
+      'stop_robowski_script',
       'kill_alarm',
       'disconnect_hardware',
       'reload_tip_rack',
@@ -2852,6 +2949,22 @@ export class RobotSimulator {
       this.plateTransfer.completedWells += 1;
       this.plateTransfer.completedList.push(sw);
       this.plateTransfer.completedPairs = [...(this.plateTransfer.completedPairs || []), [sw, dw]];
+      if (this.lastPlateTransferResume) {
+        this.lastPlateTransferResume.remainingPairs = this.lastPlateTransferResume.remainingPairs.filter(
+          ([ps, pd]) => !(ps === sw && pd === dw)
+        );
+      }
+      this.simCheckpoints.plate_transfer = {
+        jobType: 'plate_transfer',
+        title: `plate${config.srcPlate} → plate${config.dstPlate}`,
+        state: 'running',
+        completedSteps: this.plateTransfer.completedWells,
+        totalSteps: this.plateTransfer.totalWells,
+        skippedSteps: 0,
+        updatedAt: new Date().toISOString(),
+        summary: `${config.volumeUl} µL ${config.solvent} (${this.plateTransfer.completedWells}/${this.plateTransfer.totalWells} wells)`,
+        nextStepLabel: idx + 1 < total ? `Well #${idx + 2}/${total}` : '',
+      };
       hooks?.onFrame();
       return { continueJob: true };
     } else {
@@ -2877,6 +2990,16 @@ export class RobotSimulator {
         finishedAt: new Date().toISOString(),
         message,
       };
+      if (state === 'completed') {
+        delete this.simCheckpoints.plate_transfer;
+        this.lastPlateTransferResume = null;
+      } else if (this.simCheckpoints.plate_transfer) {
+        this.simCheckpoints.plate_transfer = {
+          ...this.simCheckpoints.plate_transfer,
+          state: state === 'error' ? 'error' : state === 'stopped' ? 'stopped' : 'interrupted',
+          updatedAt: new Date().toISOString(),
+        };
+      }
     }
     this.pushLog(state === 'completed' ? 'ok' : state === 'stopped' ? 'warning' : 'crash', 'plate_transfer_start', message);
   }
@@ -3069,6 +3192,14 @@ export class RobotSimulator {
       finishedAt: null,
       message: `[SIM] Starting ${stagesRaw.length}-stage native dilution (${wells.length} wells)…`,
       error: null,
+    };
+    this.lastDilutionResume = {
+      params: { ...params },
+      resumePoint: {
+        stage_index: ops[0]?.stageIndex ?? 0,
+        phase: ops[0]?.phase ?? 'solvent',
+        well_offset: ops[0]?.wellOffset ?? 0,
+      },
     };
     this.pushLog('info', 'native_dilute_start', this.nativeDilution.message);
     return { ok: true, ops };
@@ -3273,6 +3404,24 @@ export class RobotSimulator {
     }
 
     this.nativeDilution.completedOps += 1;
+    if (this.lastDilutionResume) {
+      this.lastDilutionResume.resumePoint = {
+        stage_index: op.stageIndex,
+        phase: op.phase,
+        well_offset: op.wellOffset + 1,
+      };
+    }
+    this.simCheckpoints.native_dilution = {
+      jobType: 'native_dilution',
+      title: `${this.nativeDilution.totalStages}-Stage Native Dilution`,
+      state: 'running',
+      completedSteps: this.nativeDilution.completedOps,
+      totalSteps: this.nativeDilution.totalOps,
+      skippedSteps: 0,
+      updatedAt: new Date().toISOString(),
+      summary: `Stage ${op.stageIndex + 1}/${this.nativeDilution.totalStages} · ${this.nativeDilution.wells.length} wells`,
+      nextStepLabel: `Stage ${op.stageIndex + 1} · well #${op.well}`,
+    };
     if (op.isLastPhaseOfStage) {
       if (this.nativeDilution.wellStatuses) {
         this.nativeDilution.wellStatuses[op.well] = 'done';
@@ -3300,6 +3449,23 @@ export class RobotSimulator {
           s.phase = 'done';
           s.completedWells = s.totalWells;
         });
+        delete this.simCheckpoints.native_dilution;
+        this.lastDilutionResume = null;
+      } else {
+        if (this.nativeDilution.resumePoint && this.lastDilutionResume) {
+          this.lastDilutionResume.resumePoint = {
+            stage_index: this.nativeDilution.resumePoint.stageIndex,
+            phase: this.nativeDilution.resumePoint.phase,
+            well_offset: this.nativeDilution.resumePoint.wellOffset,
+          };
+        }
+        if (this.simCheckpoints.native_dilution) {
+          this.simCheckpoints.native_dilution = {
+            ...this.simCheckpoints.native_dilution,
+            state: state === 'error' ? 'error' : state === 'paused' ? 'paused' : state === 'stopped' ? 'stopped' : 'interrupted',
+            updatedAt: new Date().toISOString(),
+          };
+        }
       }
       this.nativeDilution = {
         ...this.nativeDilution,
@@ -3373,6 +3539,13 @@ export class RobotSimulator {
       message: `[SIM] Starting Native Reaction (${steps.length - startIdx} dispenses)…`,
       error: null,
     };
+    this.lastReactionResume = {
+      steps: [...steps],
+      fileName: meta.fileName,
+      sequence: meta.sequence,
+      totalVials: meta.totalVials,
+      nextIndex: startIdx,
+    };
     this.pushLog('info', 'native_reaction_start', this.nativeReaction.message);
     return { ok: true };
   }
@@ -3405,7 +3578,7 @@ export class RobotSimulator {
     }
 
     const res = await this.executeCommandAsync(
-      'transfer_once',
+      'single_transfer',
       {
         src_plate: step.srcPlate,
         src_slot: step.srcSlot,
@@ -3416,6 +3589,8 @@ export class RobotSimulator {
         tip_type: step.tipType,
         src_z: step.srcZ,
         dst_z: step.dstZ,
+        pick_tip: false,
+        prewet: Boolean(step.prewet),
         drop_tip: false,
       },
       hooks
@@ -3429,6 +3604,13 @@ export class RobotSimulator {
     }
 
     this.nativeReaction.completedEvents = idx + 1;
+    if (this.lastReactionResume) {
+      this.lastReactionResume.nextIndex = idx + 1;
+      const doneVials = new Set(
+        this.lastReactionResume.steps.slice(0, idx + 1).map((s) => `${s.dstPlate}:${s.dstSlot}`)
+      );
+      this.nativeReaction.completedVials = Math.min(this.nativeReaction.totalVials, doneVials.size);
+    }
     this.nativeReaction.logTail = [
       ...this.nativeReaction.logTail,
       `  ✓ plate${step.dstPlate} ${wellLbl}: ${step.volumeUl.toFixed(1)} µL ${step.substance}`,
@@ -3467,6 +3649,7 @@ export class RobotSimulator {
       };
       if (state === 'completed') {
         delete this.simCheckpoints.reaction;
+        this.lastReactionResume = null;
       } else if (this.simCheckpoints.reaction) {
         this.simCheckpoints.reaction = {
           ...this.simCheckpoints.reaction,
@@ -3476,6 +3659,149 @@ export class RobotSimulator {
       }
     }
     this.pushLog(state === 'completed' ? 'ok' : state === 'stopped' ? 'warning' : 'crash', 'native_reaction_start', message);
+  }
+
+  public setPlateTransferResumeParams(params: Record<string, any>, pairs: Array<[number, number]>): void {
+    this.lastPlateTransferResume = {
+      params: { ...params },
+      remainingPairs: pairs.map(([s, d]) => [s, d]),
+    };
+  }
+
+  public getReactionResumePayload() {
+    return this.lastReactionResume ? { ...this.lastReactionResume } : null;
+  }
+
+  public getDilutionResumePayload() {
+    return this.lastDilutionResume ? { ...this.lastDilutionResume } : null;
+  }
+
+  public getPlateTransferResumePayload() {
+    return this.lastPlateTransferResume ? { ...this.lastPlateTransferResume } : null;
+  }
+
+  public isScriptStopRequested(): boolean {
+    return this.scriptStopRequested || this.emergencyStopped;
+  }
+
+  public startScriptRun(
+    script: RobotScriptRunState['script'],
+    excelFileName: string,
+    message: string,
+    initialLogs: string[] = []
+  ): void {
+    this.scriptStopRequested = false;
+    this.busy = true;
+    this.scriptRun = {
+      active: true,
+      state: 'running',
+      script,
+      scriptFile: `${script}.py`,
+      excelFileName,
+      pid: null,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      exitCode: null,
+      message,
+      error: null,
+      logTail: initialLogs.slice(-160),
+    };
+    this.pushLog('info', 'run_robowski_script', `[SIM] Started ${script}.py`);
+  }
+
+  public appendScriptLog(line: string, message?: string): void {
+    if (!this.scriptRun) return;
+    this.scriptRun = {
+      ...this.scriptRun,
+      message: message ?? this.scriptRun.message,
+      logTail: [...this.scriptRun.logTail, line].slice(-160),
+    };
+  }
+
+  public finishScriptRun(state: RobotScriptRunState['state'], message: string, error?: string | null): void {
+    this.busy = false;
+    this.activeLiquidPhase = 'idle';
+    if (this.scriptRun) {
+      this.scriptRun = {
+        ...this.scriptRun,
+        active: false,
+        state,
+        finishedAt: new Date().toISOString(),
+        exitCode: state === 'completed' ? 0 : 1,
+        message,
+        error: error ?? null,
+        logTail: [...this.scriptRun.logTail, `[SIM ${this.scriptRun.scriptFile}] ${message}`].slice(-160),
+      };
+    }
+    this.pushLog(state === 'completed' ? 'ok' : state === 'stopped' ? 'warning' : 'crash', 'run_robowski_script', message);
+  }
+
+  /**
+   * Simulates one NanoDrop 2000c spectrum measurement cycle from measure_spectrum.py:
+   * pick 50 µL tip -> aspirate 2 µL from vial -> open lid -> dispense on pedestal -> close lid & measure -> optional wash -> eject tip.
+   */
+  public async runSimulatedSpectrumWellAsync(
+    plateId: number,
+    wellId: number,
+    opts: { washPedestal: boolean },
+    hooks?: SimMotionHooks
+  ): Promise<{ ok: boolean; peakNm: number; peakAbs: number; error?: string }> {
+    if (this.isScriptStopRequested() || hooks?.isAborted?.()) {
+      return { ok: false, peakNm: 0, peakAbs: 0, error: 'Stopped' };
+    }
+    const tipRes = await this.executeCommandAsync(this.currentTip ? 'change_tip' : 'pick_tip', { tip_type: '50ul' }, hooks);
+    if (!tipRes.ok) {
+      return { ok: false, peakNm: 0, peakAbs: 0, error: tipRes.error || tipRes.humanMessage };
+    }
+
+    const mvVial = await this.executeCommandAsync('move_to_container', { plate_id: plateId, container_id: wellId }, hooks);
+    if (!mvVial.ok) {
+      return { ok: false, peakNm: 0, peakAbs: 0, error: mvVial.error || mvVial.humanMessage };
+    }
+
+    // Dip into vial & aspirate 2 µL sample
+    const vial = this.ensureContainer(plateId, wellId);
+    const sampleZ = Math.min(vial.bottomZ - 20, Math.max(1500, surfaceHeightExact(vial.kind, Math.max(200, vial.volumeUl))));
+    await this.animateZTo(sampleZ, hooks);
+    this.activeLiquidPhase = 'aspirating';
+    this.tipLiquidUl = 2;
+    vial.volumeUl = Math.max(0, vial.volumeUl - 2);
+    hooks?.onFrame();
+    await this.animateZTo(robotProfileForHood(this.hood).traverseZ, hooks);
+
+    if (this.isScriptStopRequested() || hooks?.isAborted?.()) {
+      return { ok: false, peakNm: 0, peakAbs: 0, error: 'Stopped' };
+    }
+
+    // Connect NanoDrop, open lid, move arm to pedestal, dispense 2 µL drop
+    this.nanodropConnected = true;
+    this.nanodropLidClosed = false;
+    hooks?.onFrame();
+    const mvNd = await this.executeCommandAsync('move_to_nanodrop', {}, hooks);
+    if (!mvNd.ok) {
+      return { ok: false, peakNm: 0, peakAbs: 0, error: mvNd.error || mvNd.humanMessage };
+    }
+    await this.animateZTo(1750, hooks);
+    this.activeLiquidPhase = 'dispensing';
+    this.tipLiquidUl = 0;
+    hooks?.onFrame();
+    await this.animateZTo(robotProfileForHood(this.hood).traverseZ, hooks);
+
+    // Move clear, close lid & acquire UV-Vis spectrum
+    await this.executeCommandAsync('move_to_trash', {}, hooks);
+    this.nanodropLidClosed = true;
+    hooks?.onFrame();
+
+    if (opts.washPedestal) {
+      this.nanodropLidClosed = false;
+      hooks?.onFrame();
+    }
+    await this.executeCommandAsync('discard_tip', {}, hooks);
+
+    // Deterministic realistic synthetic UV-Vis peak for live log feedback
+    const peakNm = 265 + ((wellId * 17) % 140);
+    const peakAbs = Number((0.28 + ((wellId * 13) % 95) / 100).toFixed(3));
+    return { ok: true, peakNm, peakAbs };
   }
 }
 

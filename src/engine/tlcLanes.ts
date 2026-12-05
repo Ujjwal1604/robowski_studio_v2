@@ -943,6 +943,7 @@ export function getChannelHistogram(
   if ((set as any)._autoCacheSig !== sig) {
     set.frontAuto = {};
     set.frontAutoByLane = {};
+    set.pencilAutoByLane = {};
     set.originAuto = {};
     set.originAutoByLane = {};
     set.autoConf = {};
@@ -3660,6 +3661,7 @@ export function tlcFront(
   if ((set as any)._autoCacheSig !== sig) {
     set.frontAuto = {};
     set.frontAutoByLane = {};
+    set.pencilAutoByLane = {};
     set.originAuto = {};
     set.originAutoByLane = {};
     set.autoConf = {};
@@ -3670,6 +3672,7 @@ export function tlcFront(
 
   set.frontAuto = set.frontAuto || {};
   set.frontAutoByLane = set.frontAutoByLane || {};
+  set.pencilAutoByLane = set.pencilAutoByLane || {};
   if (set.frontAuto[h] == null && set.cfg) {
     const halfLanes = set.cfg.lanes.filter((l) => tlcHalf(l) === h).sort((a, b) => a.id - b.id);
     const halfLaneIds = halfLanes.map((l) => l.id);
@@ -3679,6 +3682,31 @@ export function tlcFront(
     let bestFlat: FrontDetectionResult = { pos: 0, score: 0 };
     let bestSeam: CurvedFrontSeamResult = { medianPos: 0, byLane: {}, score: 0, isCurved: false };
     const suppressedPencilPositions: number[] = [];
+    const collectedPencilLines: Array<Record<number, number>> = [];
+
+    const preChannels =
+      set.preRunEnabled !== false
+        ? (['UV254', 'UV366', 'White'] as TlcChannelKey[]).filter((k) => !!set.preRunImgs?.[k])
+        : [];
+    let preProbeSet: TlcSet | null = null;
+    if (preChannels.length > 0) {
+      preProbeSet = {
+        ...set,
+        imgs: (set.preRunImgs || {}) as Record<string, TlcImageEntry>,
+        preRunImgs: undefined,
+        preRunEnabled: false,
+        prof: {},
+        frontAuto: {},
+        frontAutoByLane: {},
+        pencilAutoByLane: {},
+        originAuto: {},
+        originAutoByLane: {},
+        autoConf: {},
+      };
+      (preProbeSet as any)._isPreRunProbe = true;
+      (preProbeSet as any)._prof2d = {};
+      (preProbeSet as any)._histCache = {};
+    }
 
     // Strips of bare silica between the lanes carry no spots or smears, so a front or meniscus
     // is far cleaner there than down the lanes; sample them first at their exact midpoint
@@ -3859,10 +3887,52 @@ export function tlcFront(
         }
         return cand.score > cur.score;
       };
+      // Build pre-run channel inputs (if undeveloped plate photos are loaded) for ground-truth pencil detection
+      const preSeamInputs: CurvedFrontChannelInput[] = [];
+      if (preProbeSet && preChannels.length > 0) {
+        for (const pch of preChannels) {
+          const pSign = TLC_SIGNAL[pch]?.sign ?? 1;
+          if (pSign >= 0) continue; // pencil lines are dark troughs in White/UV254
+          const pProfiles: number[][] = [];
+          const pColPositions: number[] = [];
+          for (let i = 0; i < lanesToUse.length; i++) {
+            const l = lanesToUse[i];
+            const p = getProfile(preProbeSet, pch, l);
+            if (!p || !p.length) continue;
+            pProfiles.push(p);
+            if (isGutterSet) {
+              const leftIdx = laneIndexById.get(l.id - 1000);
+              pColPositions.push(leftIdx != null ? leftIdx + 0.5 : i + 0.5);
+            } else {
+              const idx = laneIndexById.get(l.id);
+              pColPositions.push(idx != null ? idx : i);
+            }
+          }
+          if (pProfiles.length >= 4) {
+            preSeamInputs.push({
+              profiles: pProfiles,
+              sign: pSign,
+              channel: pch,
+              colPositions: pColPositions,
+            });
+          }
+        }
+      }
+      const seamOptsForSet: CurvedFrontSeamOptions | undefined =
+        seamOpts || preSeamInputs.length > 0
+          ? {
+              ...(seamOpts ?? {}),
+              ...(preSeamInputs.length > 0 ? { preRunChannels: preSeamInputs } : {}),
+            }
+          : undefined;
+
       if (seamInputs.length > 0 && halfLaneIds.length >= 4) {
-        const fused = detectCurvedFrontSeam(seamInputs, halfLaneIds, lane.length, seamOpts);
+        const fused = detectCurvedFrontSeam(seamInputs, halfLaneIds, lane.length, seamOptsForSet);
         if (fused.suppressedPencilPositions?.length) {
           suppressedPencilPositions.push(...fused.suppressedPencilPositions);
+        }
+        if (fused.suppressedPencilLines?.length) {
+          collectedPencilLines.push(...fused.suppressedPencilLines);
         }
         const fusedIsWhiteOnly = seamInputs.length === 1 && seamInputs[0].channel === 'White';
         if (shouldPreferSeam(fused, bestSeam, fusedIsWhiteOnly, bestSeamIsWhiteOnly)) {
@@ -3874,13 +3944,16 @@ export function tlcFront(
             (s) => s.channel === 'UV254' || s.channel === 'UV366'
           );
           const singleOpts: CurvedFrontSeamOptions = {
-            ...(seamOpts ?? {}),
+            ...(seamOptsForSet ?? {}),
             referenceChannels: seamInputs,
           };
           for (const single of seamInputs) {
             const singleRes = detectCurvedFrontSeam([single], halfLaneIds, lane.length, singleOpts);
             if (singleRes.suppressedPencilPositions?.length) {
               suppressedPencilPositions.push(...singleRes.suppressedPencilPositions);
+            }
+            if (singleRes.suppressedPencilLines?.length) {
+              collectedPencilLines.push(...singleRes.suppressedPencilLines);
             }
             // When UV channels are loaded, never let a White-only ridge-only hit (typically graphite
             // pencil lines or plate marks) override a UV-backed seam.
@@ -3952,6 +4025,31 @@ export function tlcFront(
         set.frontAutoByLane[l.id] = medianFront;
       }
     }
+
+    // Store the primary ignored ruler pencil line for this half so the plate view can show a subtle guide
+    for (const l of halfLanes) {
+      delete set.pencilAutoByLane[l.id];
+    }
+    const candidatePencilLines =
+      bestSeam.suppressedPencilLines && bestSeam.suppressedPencilLines.length > 0
+        ? bestSeam.suppressedPencilLines
+        : collectedPencilLines;
+    if (candidatePencilLines.length > 0) {
+      let chosenPencilLine = candidatePencilLines[0];
+      let bestDist = Infinity;
+      for (const pl of candidatePencilLines) {
+        const vals = Object.values(pl).sort((a, b) => a - b);
+        if (!vals.length) continue;
+        const medP = vals[vals.length >> 1];
+        const dist = Math.abs(medP - medianFront);
+        if (dist < bestDist) {
+          bestDist = dist;
+          chosenPencilLine = pl;
+        }
+      }
+      Object.assign(set.pencilAutoByLane, chosenPencilLine);
+    }
+
     set.autoConf = set.autoConf || {};
     set.autoConf[`front${h}`] = { detected, score: chosenScore };
   }
@@ -5318,6 +5416,7 @@ export function tlcOrigin(
   if ((set as any)._autoCacheSig !== sig) {
     set.frontAuto = {};
     set.frontAutoByLane = {};
+    set.pencilAutoByLane = {};
     set.originAuto = {};
     set.originAutoByLane = {};
     set.preRunAlignment = {};

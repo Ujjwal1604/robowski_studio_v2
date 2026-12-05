@@ -11,10 +11,12 @@ from __future__ import annotations
 import copy
 import os
 import sys
+import tempfile
 import threading
 import time
 import types
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -557,6 +559,57 @@ class TestBackendRelayHardening(unittest.TestCase):
             mod._RELAY_STATE["commands"].clear()
             mod._RELAY_STATE["waiters"].clear()
         mod._PIN_RATE_LIMITER = robot_safety.PinRateLimiter(max_attempts=5, lockout_sec=300.0)
+
+    def test_status_only_push_never_steals_commands_or_interrupts_long_poll(self) -> None:
+        mod = self.app_mod
+        assert mod is not None and self.client is not None
+
+        with mock.patch.object(mod, "_get_relay_token", return_value="top-secret-relay"):
+            # Seed online status
+            r0 = self.client.post(
+                "/api/robot/relay/push",
+                headers={"X-Robowski-Agent-Token": "top-secret-relay"},
+                json={"status": {"state": "idle", "hardware": {"controlEnabled": True, "connected": True, "homed": True}}, "waitSec": 0.0},
+            )
+            self.assertEqual(r0.status_code, 200)
+            with mod._RELAY_LOCK:
+                gen_before = mod._RELAY_STATE["pollGen"]
+                mod._RELAY_STATE["pendingCommand"] = {
+                    "id": "cmd-keep-me",
+                    "command": "move_idle",
+                    "params": {},
+                    "issuedAt": time.time(),
+                    "signature": "sig",
+                    "createdAt": time.time(),
+                }
+
+            # A fire-and-forget statusOnly push MUST update status without bumping pollGen or popping pendingCommand
+            r_so = self.client.post(
+                "/api/robot/relay/push",
+                headers={"X-Robowski-Agent-Token": "top-secret-relay"},
+                json={
+                    "status": {"state": "running", "headline": "Micro-step update"},
+                    "waitSec": 0.0,
+                    "statusOnly": True,
+                },
+            )
+            self.assertEqual(r_so.status_code, 200)
+            self.assertTrue(r_so.json().get("statusOnly"))
+            self.assertNotIn("pendingCommand", r_so.json())
+            with mod._RELAY_LOCK:
+                self.assertEqual(mod._RELAY_STATE["pollGen"], gen_before)
+                self.assertIsNotNone(mod._RELAY_STATE["pendingCommand"])
+                self.assertEqual(mod._RELAY_STATE["pendingCommand"]["id"], "cmd-keep-me")
+                self.assertEqual(mod._RELAY_STATE["status"]["headline"], "Micro-step update")
+
+            # Now a real poller push DOES pop the pending command cleanly
+            r_poll = self.client.post(
+                "/api/robot/relay/push",
+                headers={"X-Robowski-Agent-Token": "top-secret-relay"},
+                json={"status": {"state": "idle"}, "waitSec": 0.0},
+            )
+            self.assertEqual(r_poll.status_code, 200)
+            self.assertEqual((r_poll.json().get("pendingCommand") or {}).get("id"), "cmd-keep-me")
 
     def test_relay_requires_token_and_never_exposes_pin(self) -> None:
         mod = self.app_mod
@@ -1752,6 +1805,26 @@ with open({str(out_json)!r}, 'w') as f:
         self.assertEqual(strict_gt.xy, [-101.5, -99.5])
         self.assertEqual(agent.hw["currentZ"], 1650)
         self.assertIn("dipped back to z = 1650", res_auto["humanMessage"])
+
+    def test_non_blocking_collect_status_and_xlsx_cache(self) -> None:
+        agent = robot_pc_agent.RobotPcAgent(server_url="http://127.0.0.1:8787", relay_token="tok", simulate=True)
+        # Non-blocking collect_status(allow_disk_scan=False) must NEVER invoke _refresh_disk_scan_cache
+        with mock.patch.object(agent, "_refresh_disk_scan_cache", side_effect=AssertionError("should not scan disk")):
+            st = agent.collect_status(allow_disk_scan=False)
+            self.assertIn("hardware", st)
+            self.assertIn("state", st)
+
+        # _is_robowski_run_xlsx_cached must cache unchanged files by (mtime_ns, size)
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "sample_run.xlsx"
+            with zipfile.ZipFile(fp, "w") as zf:
+                zf.writestr("xl/workbook.xml", '<workbook><sheets><sheet name="reactions"/></sheets></workbook>')
+            with mock.patch.object(
+                robot_pc_agent.RobotPcAgent, "_is_robowski_run_xlsx", wraps=robot_pc_agent.RobotPcAgent._is_robowski_run_xlsx
+            ) as spy:
+                self.assertTrue(agent._is_robowski_run_xlsx_cached(fp))
+                self.assertTrue(agent._is_robowski_run_xlsx_cached(fp))
+                self.assertEqual(spy.call_count, 1)
 
 
 if __name__ == "__main__":

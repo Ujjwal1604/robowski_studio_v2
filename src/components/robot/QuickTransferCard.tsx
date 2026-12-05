@@ -432,7 +432,7 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
         label: `Solvent (${run.reactionSolvent || 'solvent'})`,
         plateId: run.deck.solvent_plate,
         slotId: run.deck.solvent_container,
-        z: Math.max(880, Math.min(2190, z)),
+        z: Math.max(880, Math.min(2200, z)),
         measured: typeof saved === 'number' && Number.isFinite(saved),
         solvent: matchedSolvent,
       });
@@ -455,7 +455,7 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
         label: s.substance || key,
         plateId,
         slotId,
-        z: Math.max(880, Math.min(2190, z)),
+        z: Math.max(880, Math.min(2200, z)),
         measured: typeof saved === 'number' && Number.isFinite(saved),
         solvent: matchedSolvent,
       });
@@ -753,8 +753,8 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
       volume_ul: Math.max(1, Math.min(2000, Number(volumeUl) || 100)),
       solvent,
       tip_type: tipType,
-      src_z: Math.max(880, Math.min(2190, Math.round(srcZ))),
-      dst_z: Math.max(880, Math.min(2190, Math.round(dstZ))),
+      src_z: Math.max(880, Math.min(2200, Math.round(srcZ))),
+      dst_z: Math.max(880, Math.min(2200, Math.round(dstZ))),
       pick_tip: pickTip,
       prewet,
       mix_after: mixAfter,
@@ -775,8 +775,8 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
       volume_ul: Math.max(1, Math.min(2000, Number(ptVolumeUl) || 50)),
       solvent: ptSolvent,
       tip_type: ptTipType,
-      src_z: Math.max(880, Math.min(2190, Math.round(ptSrcZ))),
-      dst_z: Math.max(880, Math.min(2190, Math.round(ptDstZ))),
+      src_z: Math.max(880, Math.min(2200, Math.round(ptSrcZ))),
+      dst_z: Math.max(880, Math.min(2200, Math.round(ptDstZ))),
       change_tip_each_vial: ptChangeTipEach,
       prewet: ptPrewet,
       mix_after: ptMixAfter,
@@ -1060,7 +1060,7 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                 <NumericInput
                   id="qt-src-z"
                   min={880}
-                  max={2190}
+                  max={2200}
                   step={10}
                   value={srcZ}
                   onChange={(v) => setSrcZ(v)}
@@ -1204,7 +1204,7 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                 <NumericInput
                   id="qt-dst-z"
                   min={880}
-                  max={2190}
+                  max={2200}
                   step={10}
                   value={dstZ}
                   onChange={(v) => setDstZ(v)}
@@ -1620,7 +1620,7 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                         type="button"
                         className="btn sm"
                         disabled={ptActive}
-                        onClick={() => setPtSrcZ(Math.max(880, Math.min(2190, Math.round(liveZ))))}
+                        onClick={() => setPtSrcZ(Math.max(880, Math.min(2200, Math.round(liveZ))))}
                         title="Copy robot's current Z height into Source Aspirate Z"
                         style={{ fontSize: '10px', padding: '2px 6px', whiteSpace: 'nowrap' }}
                       >
@@ -1629,7 +1629,7 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                     )}
                     <NumericInput
                       min={880}
-                      max={2190}
+                      max={2200}
                       step={10}
                       disabled={ptActive}
                       value={ptSrcZ}
@@ -1741,7 +1741,7 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                         type="button"
                         className="btn sm"
                         disabled={ptActive}
-                        onClick={() => setPtDstZ(Math.max(880, Math.min(2190, Math.round(liveZ))))}
+                        onClick={() => setPtDstZ(Math.max(880, Math.min(2200, Math.round(liveZ))))}
                         title="Copy robot's current Z height into Destination Dispense Z"
                         style={{ fontSize: '10px', padding: '2px 6px', whiteSpace: 'nowrap' }}
                       >
@@ -1750,7 +1750,7 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                     )}
                     <NumericInput
                       min={880}
-                      max={2190}
+                      max={2200}
                       step={10}
                       disabled={ptActive}
                       value={ptDstZ}

@@ -49,6 +49,8 @@ interface NativeReactionPanelProps {
     sequence: 'by_solvent' | 'by_vial';
     prewetTips: boolean;
     changeTipEveryDispense: boolean;
+    dropTipAtEnd?: boolean;
+    selectedWells?: number[] | null;
   }) => void;
   onToast: (msg: string) => void;
 }
@@ -420,12 +422,19 @@ export const NativeReactionPanel: React.FC<NativeReactionPanelProps> = ({
   };
 
   const handleRunPreflightCheck = async () => {
-    const src = buildSourcePayload();
-    if (!src) return;
     if (simMode) {
-      onToast('Pre-flight workbook audit on Robot PC files runs when connected to the Robot PC.');
+      if (localStudioPreflight) {
+        setRemotePreflight(localStudioPreflight);
+        onToast(
+          `[SIM] Pre-flight check complete: ${localStudioPreflight.remainingEvents} dispenses across ${localStudioPreflight.totalVials} vials.`
+        );
+      } else {
+        onToast('[SIM] No Studio recipe loaded — Simulation Mode will run a 6-vial demo reaction.');
+      }
       return;
     }
+    const src = buildSourcePayload();
+    if (!src) return;
     setInspectBusy(true);
     try {
       const res = await onRunCommand('inspect_reaction_xlsx', {
@@ -450,6 +459,8 @@ export const NativeReactionPanel: React.FC<NativeReactionPanelProps> = ({
           sequence,
           prewetTips,
           changeTipEveryDispense,
+          dropTipAtEnd,
+          selectedWells: parsedSelectedWells,
         });
       } else {
         onToast('Switch to Simulation Mode or connect to the Robot PC.');
@@ -1277,7 +1288,7 @@ export const NativeReactionPanel: React.FC<NativeReactionPanelProps> = ({
                 nrActive ||
                 cmdBusy ||
                 (!simMode && !isHomed) ||
-                (sourceMode === 'studio' && !hasStudioRecipe)
+                (!simMode && sourceMode === 'studio' && !hasStudioRecipe)
               }
               onClick={() => void handleStartNativeReaction()}
               style={{
@@ -1297,7 +1308,7 @@ export const NativeReactionPanel: React.FC<NativeReactionPanelProps> = ({
                 : 'Start Native Reaction'}
             </button>
 
-            {!simMode && onDryRunInSimulator && hasStudioRecipe && (
+            {!simMode && onDryRunInSimulator && (
               <button
                 type="button"
                 className="btn"
@@ -1307,6 +1318,8 @@ export const NativeReactionPanel: React.FC<NativeReactionPanelProps> = ({
                     sequence,
                     prewetTips,
                     changeTipEveryDispense,
+                    dropTipAtEnd,
+                    selectedWells: parsedSelectedWells,
                   })
                 }
                 style={{

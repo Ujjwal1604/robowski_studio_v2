@@ -583,6 +583,8 @@ export interface TlcPlateData {
   frontHalfPx?: Record<number, number>; // side 0 (Lanes 0-26) and side 1 (Lanes 27-53)
   frontAuto?: Record<number, number>;
   frontAutoByLane?: Record<number, number>;
+  /** Per-lane coordinates of straight graphite ruler pencil lines detected and excluded from front tracking */
+  pencilAutoByLane?: Record<number, number>;
   /** per half: whether auto front/origin was genuinely detected (vs default guess) and signal strength */
   autoConf?: Record<string, { detected: boolean; score: number }>;
   originPx?: number | null;

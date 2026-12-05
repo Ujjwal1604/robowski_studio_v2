@@ -924,6 +924,13 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
         );
       }
       const frontDist = frontPxForLane * imgScale;
+      const pencilPxForLane = currentSet.pencilAutoByLane?.[l.id];
+      const showPencilGuide =
+        pencilPxForLane != null &&
+        pencilPxForLane > 0 &&
+        pencilPxForLane < l.length &&
+        Math.abs(pencilPxForLane - frontPxForLane) >= 3;
+      const pencilDist = showPencilGuide ? pencilPxForLane * imgScale : 0;
 
       if (isSelected) {
         // Prominent glowing bounding box for active editing
@@ -998,6 +1005,18 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
         ctx.arc(w / 2, -originDist, 4 / scale, 0, Math.PI * 2);
         ctx.fill();
 
+        // Ignored graphite pencil ruler line (subtle dashed slate guide)
+        if (showPencilGuide) {
+          ctx.beginPath();
+          ctx.setLineDash([4 / scale, 4 / scale]);
+          ctx.strokeStyle = 'rgba(203, 213, 225, 0.72)';
+          ctx.lineWidth = 1.2 / scale;
+          ctx.moveTo(-w / 2, -pencilDist);
+          ctx.lineTo(w / 2, -pencilDist);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
         // Solvent front marker (cyan line)
         ctx.beginPath();
         ctx.strokeStyle = '#38bdf8';
@@ -1048,6 +1067,18 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
         ctx.moveTo(-w / 2, -originDist);
         ctx.lineTo(w / 2, -originDist);
         ctx.stroke();
+
+        // Ignored graphite pencil ruler line (subtle dashed slate guide)
+        if (showPencilGuide) {
+          ctx.beginPath();
+          ctx.setLineDash([4 / scale, 4 / scale]);
+          ctx.strokeStyle = 'rgba(203, 213, 225, 0.70)';
+          ctx.lineWidth = 1.1 / scale;
+          ctx.moveTo(-w / 2, -pencilDist);
+          ctx.lineTo(w / 2, -pencilDist);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
 
         // Front marker
         ctx.beginPath();

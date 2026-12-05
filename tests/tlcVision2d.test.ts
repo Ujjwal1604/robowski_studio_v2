@@ -1146,6 +1146,293 @@ describe('tlcVision2d: 2D smooth curved solvent-front seam tracking', () => {
       }
     }
   }, 15000);
+
+  it('distinguishes and erases a close-proximity pencil line only 1–1.5 mm (8–12 px) ahead of a dark solvent front using White/UV366 optics and records pencilAutoByLane', () => {
+    const L = 1120;
+    const nLanes = 27;
+    const lanes: TlcLane[] = Array.from({ length: nLanes }, (_, i) => ({
+      id: i,
+      x0: 120 + i * 85,
+      y0: L + 120,
+      length: L,
+      width: 50,
+      angle: 0,
+      zeroRf: 0,
+    }));
+
+    for (const channels of [
+      ['UV254', 'UV366', 'White'],
+      ['UV254', 'White'],
+    ] as Array<Array<'UV254' | 'UV366' | 'White'>>) {
+      const rand = rng(4455);
+      const profs: Record<string, Record<number, number[]>> = {};
+      const build = (ch: string, colIdx: number): number[] => {
+        // Real dark solvent front outer dry edge around y=1030, narrow 10-px bright gap, straight tilted pencil line at y=1044..1034
+        const pencilY = 1044 - 0.38 * colIdx;
+        const frontOuterY = 1029 + Math.round(3 * Math.sin((colIdx / 26) * Math.PI));
+        return Array.from({ length: L }, (_, y) => {
+          if (ch === 'White') {
+            // Colorless EtOAc:Hex solvent front is invisible in White; graphite pencil line is razor-sharp dark
+            let v = 220 + rand() * 1.1;
+            v -= 75 * Math.exp(-0.5 * ((y - pencilY) / 2.6) ** 2);
+            return Math.max(5, Math.min(250, v));
+          }
+          if (ch === 'UV366') {
+            // Graphite does not glow (slight negative dip); faint fluorescence on real front band
+            let v = 24 + rand() * 1.0;
+            if (y >= frontOuterY - 26 && y <= frontOuterY) {
+              v += 5 * Math.min(1, (frontOuterY - y + 1) / 8);
+            }
+            v -= 2.2 * Math.exp(-0.5 * ((y - pencilY) / 2.6) ** 2);
+            return Math.max(2, Math.min(250, v));
+          }
+          // UV254: dark solvent front band 1003..1029, narrow bright gap 1031..1036, deep dark pencil line 1044..1034, dry silica 240
+          let v = (y > frontOuterY ? 238 : 225) + rand() * 1.2;
+          if (y >= frontOuterY - 28 && y <= frontOuterY + 2) {
+            const ramp =
+              y <= frontOuterY
+                ? Math.min(1, (frontOuterY - y + 1) / 6)
+                : Math.exp(-0.5 * ((y - frontOuterY) / 1.6) ** 2);
+            const tail = y < frontOuterY - 18 ? Math.exp(-0.5 * ((frontOuterY - 18 - y) / 6) ** 2) : 1;
+            v -= 95 * ramp * tail;
+          }
+          v -= 85 * Math.exp(-0.5 * ((y - pencilY) / 2.6) ** 2);
+          return Math.max(5, Math.min(250, v));
+        });
+      };
+
+      for (const ch of channels) {
+        profs[ch] = {};
+        for (let i = 0; i < nLanes; i++) {
+          profs[ch][lanes[i].id] = build(ch, i);
+          if (i < nLanes - 1) profs[ch][lanes[i].id + 1000] = build(ch, i + 0.5);
+        }
+      }
+
+      const set: TlcSet = {
+        uid: `close-pencil-${channels.join('-')}`,
+        name: 'close-pencil',
+        frameW: 3280,
+        frontPx: null,
+        frontAuto: {},
+        frontAutoByLane: {},
+        pencilAutoByLane: {},
+        originPx: null,
+        originAuto: {},
+        imgs: Object.fromEntries(channels.map((ch) => [ch, { name: `${ch}.png`, url: '', bmp: {} as any }])),
+        cfg: { lanes, hasZeroRf: false, warnings: [] },
+      };
+
+      const midFront = tlcFront(set, lanes[13], (_s, ch, l) => profs[ch]?.[l.id] ?? []);
+      // Must lock onto the real front outer edge (~1032) and NOT the pencil line (~1039)
+      expect(midFront).toBeGreaterThanOrEqual(1020);
+      expect(midFront).toBeLessThanOrEqual(1035);
+      // Must record the suppressed tilted pencil line in pencilAutoByLane
+      expect(Math.abs((set.pencilAutoByLane?.[0] ?? 0) - 1044)).toBeLessThanOrEqual(3);
+      expect(Math.abs((set.pencilAutoByLane?.[13] ?? 0) - 1039)).toBeLessThanOrEqual(3);
+      expect(Math.abs((set.pencilAutoByLane?.[26] ?? 0) - 1034)).toBeLessThanOrEqual(3);
+    }
+  });
+
+  it('never misclassifies a crisp, ruler-straight colorless or UV366-fluorescent solvent front as a pencil line when White shows no graphite', () => {
+    const L = 1080;
+    const nLanes = 27;
+    const lanes: TlcLane[] = Array.from({ length: nLanes }, (_, i) => ({
+      id: i,
+      x0: 120 + i * 85,
+      y0: L + 120,
+      length: L,
+      width: 50,
+      angle: 0,
+      zeroRf: 0,
+    }));
+    const rand = rng(7788);
+    const trueFrontY = 985;
+    const profs: Record<string, Record<number, number[]>> = { UV254: {}, UV366: {}, White: {} };
+
+    const build = (ch: string): number[] =>
+      Array.from({ length: L }, (_, y) => {
+        const g = Math.exp(-0.5 * ((y - trueFrontY) / 2.8) ** 2);
+        if (ch === 'White') {
+          // Clean blank silica in White — zero graphite pencil line!
+          return 215 + rand() * 1.2;
+        }
+        if (ch === 'UV366') {
+          // Crisp straight fluorescent solvent front glowing brightly under UV366
+          return 26 + 38 * g + rand() * 1.2;
+        }
+        // Crisp narrow dark solvent front in UV254 (no broad tail, ruler-straight)
+        return 205 - 70 * g + (y > trueFrontY ? 6 : 0) + rand() * 1.2;
+      });
+
+    for (const ch of ['UV254', 'UV366', 'White']) {
+      for (let i = 0; i < nLanes; i++) {
+        profs[ch][lanes[i].id] = build(ch);
+        if (i < nLanes - 1) profs[ch][lanes[i].id + 1000] = build(ch);
+      }
+    }
+
+    const set: TlcSet = {
+      uid: 'crisp-real-front-no-pencil',
+      name: 'crisp-front',
+      frameW: 3280,
+      frontPx: null,
+      frontAuto: {},
+      frontAutoByLane: {},
+      pencilAutoByLane: {},
+      originPx: null,
+      originAuto: {},
+      imgs: {
+        UV254: { name: 'uv254.png', url: '', bmp: {} as any },
+        UV366: { name: 'uv366.png', url: '', bmp: {} as any },
+        White: { name: 'white.png', url: '', bmp: {} as any },
+      },
+      cfg: { lanes, hasZeroRf: false, warnings: [] },
+    };
+
+    const detectedFront = tlcFront(set, lanes[13], (_s, ch, l) => profs[ch]?.[l.id] ?? []);
+    expect(Math.abs(detectedFront - trueFrontY)).toBeLessThanOrEqual(5);
+    expect(Object.keys(set.pencilAutoByLane || {}).length).toBe(0);
+  });
+
+  it('uses pre-run undeveloped plate photos (preRunImgs) as ground-truth graphite confirmation to erase a blunt pencil line', () => {
+    const L = 1080;
+    const nLanes = 27;
+    const lanes: TlcLane[] = Array.from({ length: nLanes }, (_, i) => ({
+      id: i,
+      x0: 120 + i * 85,
+      y0: L + 120,
+      length: L,
+      width: 50,
+      angle: 0,
+      zeroRf: 0,
+    }));
+    const rand = rng(9911);
+    const pencilY = 1005;
+    const frontY = 955;
+    const devProfs: Record<number, number[]> = {};
+    const preProfs: Record<number, number[]> = {};
+
+    const buildDev = (colIdx: number): number[] => {
+      const fY = frontY + Math.round(4 * Math.sin((colIdx / 26) * Math.PI));
+      return Array.from({ length: L }, (_, y) => {
+        let v = (y > fY ? 205 : 195) + rand() * 1.2;
+        if (y >= fY - 30 && y <= fY + 3) {
+          const ramp = y <= fY ? Math.min(1, (fY - y + 1) / 8) : Math.exp(-0.5 * ((y - fY) / 2) ** 2);
+          v -= 18 * ramp;
+        }
+        // Slightly blunt pencil line (FWHM ~12.5 px — above unconfirmed single-channel FWHM threshold)
+        v -= 70 * Math.exp(-0.5 * ((y - pencilY) / 5.1) ** 2);
+        return Math.max(5, Math.min(250, v));
+      });
+    };
+    const buildPre = (): number[] =>
+      Array.from({ length: L }, (_, y) => {
+        let v = 210 + rand() * 1.1;
+        // Exact same ruler pencil line was already on the undeveloped plate (shifted by 2 px registration tolerance)
+        v -= 72 * Math.exp(-0.5 * ((y - (pencilY + 2)) / 5.1) ** 2);
+        return Math.max(5, Math.min(250, v));
+      });
+
+    for (let i = 0; i < nLanes; i++) {
+      devProfs[lanes[i].id] = buildDev(i);
+      preProfs[lanes[i].id] = buildPre();
+      if (i < nLanes - 1) {
+        devProfs[lanes[i].id + 1000] = buildDev(i + 0.5);
+        preProfs[lanes[i].id + 1000] = buildPre();
+      }
+    }
+
+    const set: TlcSet = {
+      uid: 'prerun-pencil-proof',
+      name: 'prerun-pencil',
+      frameW: 3280,
+      frontPx: null,
+      frontAuto: {},
+      frontAutoByLane: {},
+      pencilAutoByLane: {},
+      originPx: null,
+      originAuto: {},
+      imgs: { UV254: { name: 'dev_uv254.png', url: '', bmp: {} as any } },
+      preRunImgs: { UV254: { name: 'pre_uv254.png', url: '', bmp: {} as any } },
+      preRunEnabled: true,
+      cfg: { lanes, hasZeroRf: false, warnings: [] },
+    };
+
+    const detectedFront = tlcFront(set, lanes[13], (s, _ch, l) =>
+      (s as any)._isPreRunProbe ? preProfs[l.id] ?? [] : devProfs[l.id] ?? []
+    );
+    expect(Math.abs(detectedFront - (frontY + 4))).toBeLessThanOrEqual(8);
+    expect(Math.abs((set.pencilAutoByLane?.[13] ?? 0) - pencilY)).toBeLessThanOrEqual(4);
+  });
+
+  it('preserves the true wet-to-dry solvent front when elution stopped directly on top of a graphite pencil line (0 gap)', () => {
+    const L = 1080;
+    const nLanes = 27;
+    const lanes: TlcLane[] = Array.from({ length: nLanes }, (_, i) => ({
+      id: i,
+      x0: 120 + i * 85,
+      y0: L + 120,
+      length: L,
+      width: 50,
+      angle: 0,
+      zeroRf: 0,
+    }));
+    const rand = rng(3141);
+    const stopY = 990;
+    const profs: Record<string, Record<number, number[]>> = { UV254: {}, UV366: {}, White: {} };
+
+    const build = (ch: string): number[] =>
+      Array.from({ length: L }, (_, y) => {
+        const gP = Math.exp(-0.5 * ((y - stopY) / 2.8) ** 2);
+        if (ch === 'White') {
+          return 220 - 75 * gP + rand() * 1.1;
+        }
+        if (ch === 'UV366') {
+          let v = 25 + rand() * 1.0;
+          if (y >= stopY - 28 && y <= stopY) {
+            v += 10 * Math.min(1, (stopY - y + 1) / 8);
+          }
+          return v;
+        }
+        // UV254: dark solvent front band stops right at stopY (0 bright gap before pencil line at stopY)
+        let v = (y > stopY ? 225 : 210) + rand() * 1.2;
+        if (y >= stopY - 32 && y <= stopY + 2) {
+          const ramp = y <= stopY ? Math.min(1, (stopY - y + 1) / 8) : Math.exp(-0.5 * ((y - stopY) / 2) ** 2);
+          v -= 55 * ramp;
+        }
+        v -= 60 * gP;
+        return Math.max(5, Math.min(250, v));
+      });
+
+    for (const ch of ['UV254', 'UV366', 'White']) {
+      for (let i = 0; i < nLanes; i++) {
+        profs[ch][lanes[i].id] = build(ch);
+        if (i < nLanes - 1) profs[ch][lanes[i].id + 1000] = build(ch);
+      }
+    }
+
+    const set: TlcSet = {
+      uid: 'zero-gap-stop-on-pencil',
+      name: 'zero-gap',
+      frameW: 3280,
+      frontPx: null,
+      frontAuto: {},
+      frontAutoByLane: {},
+      pencilAutoByLane: {},
+      originPx: null,
+      originAuto: {},
+      imgs: {
+        UV254: { name: 'uv254.png', url: '', bmp: {} as any },
+        UV366: { name: 'uv366.png', url: '', bmp: {} as any },
+        White: { name: 'white.png', url: '', bmp: {} as any },
+      },
+      cfg: { lanes, hasZeroRf: false, warnings: [] },
+    };
+
+    const detectedFront = tlcFront(set, lanes[13], (_s, ch, l) => profs[ch]?.[l.id] ?? []);
+    expect(Math.abs(detectedFront - stopY)).toBeLessThanOrEqual(8);
+  });
 });
 
 describe('tlcVision2d: multi-channel joint origin & smear-proof snapping', () => {

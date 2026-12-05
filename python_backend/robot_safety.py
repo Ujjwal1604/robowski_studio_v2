@@ -437,8 +437,8 @@ def normalize_plate_preset(raw: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("plate_slot must be 0, 1, or 2 (plate0, plate1, or plate2).")
     if not (1 <= rows <= 16 and 1 <= cols <= 24) or (rows * cols > 384):
         raise ValueError("Grid dimensions must be 1–16 rows × 1–24 columns (max 384 wells).")
-    if not (880 <= default_z <= 2190):
-        raise ValueError("default_z must be between 880 and 2190.")
+    if not (880 <= default_z <= 2200):
+        raise ValueError("default_z must be between 880 and 2200.")
     a1 = parse_xy_pair(raw.get("corner_a1", raw.get("cornerA1")), "Corner A1")
     tr = parse_xy_pair(raw.get("corner_top_right", raw.get("cornerTopRight")), "Top-Right corner")
     bl = parse_xy_pair(raw.get("corner_bottom_left", raw.get("cornerBottomLeft")), "Bottom-Left corner")
@@ -786,8 +786,8 @@ def validate_robot_command_params(
         dst_max = 383 if (dst_plate in vial_plates and dst_preset_id != "default_54") else _max_slot_for_plate(dst_plate, deck_layout)
         if not (0 <= src_slot <= src_max and 0 <= dst_slot <= dst_max):
             raise ValueError("Source or destination slot is out of range for that plate.")
-        if not (880 <= src_z <= 2190 and 880 <= dst_z <= 2190):
-            raise ValueError("Liquid surface Z heights must be between 880 and 2190.")
+        if not (880 <= src_z <= 2200 and 880 <= dst_z <= 2200):
+            raise ValueError("Liquid surface Z heights must be between 880 and 2200.")
         solvent = validate_solvent(p.get("solvent", "ethanol"))
         vol_ul, tip_setting, _resolved = resolve_and_validate_tip_and_volume(
             p.get("volume_ul", 100.0), p.get("tip_type", "auto")
@@ -829,8 +829,8 @@ def validate_robot_command_params(
         dst_preset_id = str(p.get("dst_preset_id", "default_54")).strip() or "default_54"
         if not _PRESET_ID_RE.match(src_preset_id) or not _PRESET_ID_RE.match(dst_preset_id):
             raise ValueError("Invalid plate preset ID.")
-        if not (880 <= src_z <= 2190 and 880 <= dst_z <= 2190):
-            raise ValueError("Liquid surface Z heights must be between 880 and 2190.")
+        if not (880 <= src_z <= 2200 and 880 <= dst_z <= 2200):
+            raise ValueError("Liquid surface Z heights must be between 880 and 2200.")
         solvent = validate_solvent(p.get("solvent", "ethanol"))
         vol_ul, tip_setting, _resolved = resolve_and_validate_tip_and_volume(
             p.get("volume_ul", 50.0), p.get("tip_type", "auto")

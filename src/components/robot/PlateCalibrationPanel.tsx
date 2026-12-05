@@ -57,7 +57,70 @@ const Z_STEPS = [
   { dz: 20, label: '2 mm' },
   { dz: 50, label: '5 mm' },
   { dz: 100, label: '10 mm' },
+  { dz: 200, label: '20 mm' },
+  { dz: 300, label: '30 mm' },
 ] as const;
+
+const Z_QUICK_PRESETS = [
+  { z: 880, label: 'Safe 880', title: 'Lift tip to safe travel height (Z = 880 / 88 mm)' },
+  { z: 1500, label: '1500', title: 'Lower tip to Z = 1500 (150 mm) — high hover above plate' },
+  { z: 1850, label: '1850', title: 'Lower tip to Z = 1850 (185 mm) — mid hover' },
+  { z: 2050, label: '2050', title: 'Lower tip to Z = 2050 (205 mm) — near plate rim' },
+  { z: 2150, label: '2150', title: 'Lower tip to Z = 2150 (215 mm) — near plate bottom' },
+] as const;
+
+const PLATE_SETUP_DRAFT_KEY = 'robowski_plate_setup_draft_v1';
+
+interface PlateSetupDraft {
+  editingId: string;
+  name: string;
+  plateSlot: 0 | 1 | 2;
+  rows: number;
+  cols: number;
+  defaultZ: number;
+  a1X: number;
+  a1Y: number;
+  trX: number;
+  trY: number;
+  blX: number;
+  blY: number;
+  capturedFlags: { a1: boolean; tr: boolean; bl: boolean };
+  activeCorner: CornerKey;
+  jogStepMm: number;
+  jogStepZ: number;
+  targetZInput: number;
+  flipDeckAxes: boolean;
+  showManualCoords: boolean;
+  importedRck: HamiltonRckData | null;
+  swapRckPitch: boolean;
+}
+
+function loadPlateSetupDraft(): Partial<PlateSetupDraft> | null {
+  try {
+    const raw = window.localStorage.getItem(PLATE_SETUP_DRAFT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Partial<PlateSetupDraft>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePlateSetupDraft(draft: PlateSetupDraft): void {
+  try {
+    window.localStorage.setItem(PLATE_SETUP_DRAFT_KEY, JSON.stringify(draft));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+function clearPlateSetupDraft(): void {
+  try {
+    window.localStorage.removeItem(PLATE_SETUP_DRAFT_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function clamp(n: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, n));
@@ -88,41 +151,119 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
   const isHomed = Boolean(hw?.homed);
   const hardwareReady = isConnected && isHomed;
 
-  const [editingId, setEditingId] = useState<string>('');
+  const initialDraft = useMemo(() => loadPlateSetupDraft(), []);
+
+  const [editingId, setEditingId] = useState<string>(() =>
+    typeof initialDraft?.editingId === 'string' ? initialDraft.editingId : ''
+  );
   const [lastSaved, setLastSaved] = useState<{ id: string; name: string; slot: 0 | 1 | 2; defaultZ: number } | null>(null);
-  const [name, setName] = useState<string>('96-well microplate');
-  const [plateSlot, setPlateSlot] = useState<0 | 1 | 2>(initialSlot);
-  const [rows, setRows] = useState<number>(8);
-  const [cols, setCols] = useState<number>(12);
-  const [defaultZ, setDefaultZ] = useState<number>(1850);
-
-  const [a1X, setA1X] = useState<number>(0);
-  const [a1Y, setA1Y] = useState<number>(0);
-  const [trX, setTrX] = useState<number>(0);
-  const [trY, setTrY] = useState<number>(0);
-  const [blX, setBlX] = useState<number>(0);
-  const [blY, setBlY] = useState<number>(0);
-  const [capturedFlags, setCapturedFlags] = useState<{ a1: boolean; tr: boolean; bl: boolean }>({
-    a1: false,
-    tr: false,
-    bl: false,
+  const [name, setName] = useState<string>(() =>
+    typeof initialDraft?.name === 'string' && initialDraft.name ? initialDraft.name : '96-well microplate'
+  );
+  const [plateSlot, setPlateSlot] = useState<0 | 1 | 2>(() => {
+    const s = initialDraft?.plateSlot;
+    return s === 0 || s === 1 || s === 2 ? s : initialSlot;
   });
+  const [rows, setRows] = useState<number>(() =>
+    typeof initialDraft?.rows === 'number' && initialDraft.rows >= 1 ? clamp(Math.round(initialDraft.rows), 1, 16) : 8
+  );
+  const [cols, setCols] = useState<number>(() =>
+    typeof initialDraft?.cols === 'number' && initialDraft.cols >= 1 ? clamp(Math.round(initialDraft.cols), 1, 24) : 12
+  );
+  const [defaultZ, setDefaultZ] = useState<number>(() =>
+    typeof initialDraft?.defaultZ === 'number' ? clamp(Math.round(initialDraft.defaultZ), 880, 2200) : 1850
+  );
 
-  const [activeCorner, setActiveCorner] = useState<CornerKey>('a1');
-  const [jogStepMm, setJogStepMm] = useState<number>(2);
-  const [jogStepZ, setJogStepZ] = useState<number>(20);
-  const [flipDeckAxes, setFlipDeckAxes] = useState<boolean>(false);
+  const [a1X, setA1X] = useState<number>(() => (typeof initialDraft?.a1X === 'number' ? initialDraft.a1X : 0));
+  const [a1Y, setA1Y] = useState<number>(() => (typeof initialDraft?.a1Y === 'number' ? initialDraft.a1Y : 0));
+  const [trX, setTrX] = useState<number>(() => (typeof initialDraft?.trX === 'number' ? initialDraft.trX : 0));
+  const [trY, setTrY] = useState<number>(() => (typeof initialDraft?.trY === 'number' ? initialDraft.trY : 0));
+  const [blX, setBlX] = useState<number>(() => (typeof initialDraft?.blX === 'number' ? initialDraft.blX : 0));
+  const [blY, setBlY] = useState<number>(() => (typeof initialDraft?.blY === 'number' ? initialDraft.blY : 0));
+  const [capturedFlags, setCapturedFlags] = useState<{ a1: boolean; tr: boolean; bl: boolean }>(() => ({
+    a1: Boolean(initialDraft?.capturedFlags?.a1),
+    tr: Boolean(initialDraft?.capturedFlags?.tr),
+    bl: Boolean(initialDraft?.capturedFlags?.bl),
+  }));
+
+  const [activeCorner, setActiveCorner] = useState<CornerKey>(() =>
+    initialDraft?.activeCorner === 'tr' || initialDraft?.activeCorner === 'bl' ? initialDraft.activeCorner : 'a1'
+  );
+  const [jogStepMm, setJogStepMm] = useState<number>(() =>
+    typeof initialDraft?.jogStepMm === 'number' ? initialDraft.jogStepMm : 2
+  );
+  const [jogStepZ, setJogStepZ] = useState<number>(() =>
+    typeof initialDraft?.jogStepZ === 'number' ? initialDraft.jogStepZ : 50
+  );
+  const [targetZInput, setTargetZInput] = useState<number>(() =>
+    typeof initialDraft?.targetZInput === 'number' ? clamp(Math.round(initialDraft.targetZInput), 500, 2200) : 2050
+  );
+  const [flipDeckAxes, setFlipDeckAxes] = useState<boolean>(() => Boolean(initialDraft?.flipDeckAxes));
   const [keyboardNudge, setKeyboardNudge] = useState<boolean>(false);
   const [localHint, setLocalHint] = useState<string>('');
-  const [showManualCoords, setShowManualCoords] = useState<boolean>(false);
-  const [importedRck, setImportedRck] = useState<HamiltonRckData | null>(null);
-  const [swapRckPitch, setSwapRckPitch] = useState<boolean>(false);
+  const [showManualCoords, setShowManualCoords] = useState<boolean>(() => Boolean(initialDraft?.showManualCoords));
+  const [importedRck, setImportedRck] = useState<HamiltonRckData | null>(() => initialDraft?.importedRck || null);
+  const [swapRckPitch, setSwapRckPitch] = useState<boolean>(() => Boolean(initialDraft?.swapRckPitch));
   const [rckError, setRckError] = useState<string>('');
   const rckFileInputRef = useRef<HTMLInputElement | null>(null);
+  const prevInitialSlotRef = useRef<0 | 1 | 2>(initialSlot);
 
+  // Only override plateSlot when caller explicitly changes initialSlot after mount
   useEffect(() => {
-    setPlateSlot(initialSlot);
+    if (prevInitialSlotRef.current !== initialSlot) {
+      prevInitialSlotRef.current = initialSlot;
+      setPlateSlot(initialSlot);
+    }
   }, [initialSlot]);
+
+  // Persist working calibration draft across tab switches (e.g., Jog & Controls <-> Plate Setup)
+  useEffect(() => {
+    savePlateSetupDraft({
+      editingId,
+      name,
+      plateSlot,
+      rows,
+      cols,
+      defaultZ,
+      a1X,
+      a1Y,
+      trX,
+      trY,
+      blX,
+      blY,
+      capturedFlags,
+      activeCorner,
+      jogStepMm,
+      jogStepZ,
+      targetZInput,
+      flipDeckAxes,
+      showManualCoords,
+      importedRck,
+      swapRckPitch,
+    });
+  }, [
+    editingId,
+    name,
+    plateSlot,
+    rows,
+    cols,
+    defaultZ,
+    a1X,
+    a1Y,
+    trX,
+    trY,
+    blX,
+    blY,
+    capturedFlags,
+    activeCorner,
+    jogStepMm,
+    jogStepZ,
+    targetZInput,
+    flipDeckAxes,
+    showManualCoords,
+    importedRck,
+    swapRckPitch,
+  ]);
 
   const topRightLabel = `A${cols}`;
   const bottomLeftLabel = `${rowLetter(rows - 1)}1`;
@@ -172,6 +313,7 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
   const isLowZ = liveZ !== null && liveZ > 950;
 
   const resetForNewPlate = () => {
+    clearPlateSetupDraft();
     setEditingId('');
     setLastSaved(null);
     setImportedRck(null);
@@ -336,10 +478,25 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
     (dz: number) => {
       if (motionDisabled) return;
       const baseZ = liveZ ?? 880;
-      const targetZ = clamp(Math.round(baseZ + dz), 880, 2190);
+      const targetZ = clamp(Math.round(baseZ + dz), 500, 2200);
+      setTargetZInput(targetZ);
       onRunCommand('move_z', { z: targetZ });
     },
     [motionDisabled, liveZ, onRunCommand]
+  );
+
+  const jumpToZ = useCallback(
+    (zVal: number) => {
+      if (motionDisabled) return;
+      const safeZ = clamp(Math.round(zVal), 500, 2200);
+      setTargetZInput(safeZ);
+      if (safeZ === 880) {
+        onRunCommand('move_z_traverse');
+      } else {
+        onRunCommand('move_z', { z: safeZ });
+      }
+    },
+    [motionDisabled, onRunCommand]
   );
 
   // Deck-aligned D-pad vectors:
@@ -459,7 +616,7 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
         : typeof res?.hardware?.currentZ === 'number'
         ? res.hardware.currentZ
         : liveZ;
-    if (typeof zVal === 'number' && zVal >= 880 && zVal <= 2190) {
+    if (typeof zVal === 'number' && zVal >= 880 && zVal <= 2200) {
       setDefaultZ(Math.round(zVal));
       setLocalHint(`Set Safe Bottom Z to ${Math.round(zVal)} (${(zVal / 10).toFixed(1)} mm).`);
     } else {
@@ -470,6 +627,7 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
   const handleSavePreset = async () => {
     const cleanName = name.trim();
     if (!cleanName || !allCornersCaptured || !geometry.valid) return;
+    const clampedZ = clamp(Math.round(defaultZ), 880, 2200);
     const res = await onRunCommand('save_plate_preset', {
       ...(editingId ? { id: editingId } : {}),
       name: cleanName,
@@ -479,15 +637,14 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
       corner_a1: [a1X, a1Y],
       corner_top_right: [trX, trY],
       corner_bottom_left: [blX, blY],
-      default_z: clamp(Math.round(defaultZ), 880, 2190),
+      default_z: clampedZ,
     });
     if (res?.ok && res?.data?.preset?.id) {
       const savedId = res.data.preset.id as string;
-      const savedZ = clamp(Math.round(defaultZ), 880, 2190);
       setEditingId(savedId);
-      setLastSaved({ id: savedId, name: cleanName, slot: plateSlot, defaultZ: savedZ });
-      setLocalHint(`Saved "${cleanName}" on plate${plateSlot}.`);
-      onPresetSaved?.(savedId, plateSlot, savedZ);
+      setLastSaved({ id: savedId, name: cleanName, slot: plateSlot, defaultZ: clampedZ });
+      setLocalHint(`Saved "${cleanName}" on plate${plateSlot} permanently in custom_plates.json.`);
+      onPresetSaved?.(savedId, plateSlot, clampedZ);
     }
   };
 
@@ -498,8 +655,8 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
     }
   };
 
-  // Z gauge percentage (880 top -> 2190 bottom)
-  const zGaugePct = (z: number) => clamp(((z - 880) / (2190 - 880)) * 100, 0, 100);
+  // Z gauge percentage (880 top -> 2200 bottom)
+  const zGaugePct = (z: number) => clamp(((z - 880) / (2200 - 880)) * 100, 0, 100);
 
   const cornerRows: Array<{
     key: CornerKey;
@@ -1810,26 +1967,67 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
                 </div>
 
                 {/* Quick Z Jump Presets */}
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '4px' }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
+                  {Z_QUICK_PRESETS.map((qp) => (
+                    <button
+                      key={qp.z}
+                      type="button"
+                      className="btn sm"
+                      disabled={motionDisabled}
+                      onClick={() => jumpToZ(qp.z)}
+                      title={qp.title}
+                      style={{
+                        flex: '1 1 auto',
+                        fontSize: '10.5px',
+                        padding: '4px 6px',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {qp.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Direct Go-to-Z Input (jump directly to any Z up to 2200 without leaving Plate Setup) */}
+                <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+                  <NumericInput
+                    aria-label="Go directly to Z height"
+                    min={500}
+                    max={2200}
+                    step={10}
+                    value={targetZInput}
+                    onChange={(v) => setTargetZInput(v)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !motionDisabled) {
+                        e.preventDefault();
+                        const typed = Number((e.target as HTMLInputElement).value);
+                        jumpToZ(Number.isFinite(typed) ? typed : targetZInput);
+                      }
+                    }}
+                    className="mono"
+                    title="Type any target Z (880 = safe travel, 2200 = max bottom) and click Go"
+                    style={{
+                      flex: 1,
+                      minWidth: '64px',
+                      height: '28px',
+                      padding: '2px 7px',
+                      borderRadius: '6px',
+                      border: '1px solid var(--line)',
+                      background: 'var(--bg)',
+                      color: 'var(--fg)',
+                      fontSize: '11.5px',
+                      fontWeight: 600,
+                    }}
+                  />
                   <button
                     type="button"
-                    className="btn sm"
+                    className="btn sm pri"
                     disabled={motionDisabled}
-                    onClick={() => onRunCommand('move_z_traverse')}
-                    title="Lift tip to safe travel height (Z = 880)"
-                    style={{ fontSize: '10.5px', padding: '4px 6px', whiteSpace: 'nowrap' }}
+                    onClick={() => jumpToZ(targetZInput)}
+                    title={`Move tip directly to Z = ${clamp(Math.round(targetZInput), 500, 2200)}`}
+                    style={{ height: '28px', fontSize: '11px', padding: '0 9px', whiteSpace: 'nowrap' }}
                   >
-                    Safe 880
-                  </button>
-                  <button
-                    type="button"
-                    className="btn sm"
-                    disabled={motionDisabled}
-                    onClick={() => onRunCommand('move_z', { z: 1500 })}
-                    title="Lower tip to Z = 1500 (150 mm) — hover near plate rim for easy visual alignment"
-                    style={{ fontSize: '10.5px', padding: '4px 6px', whiteSpace: 'nowrap' }}
-                  >
-                    Hover 1500
+                    Go Z
                   </button>
                 </div>
 
@@ -1961,7 +2159,7 @@ export const PlateCalibrationPanel: React.FC<PlateCalibrationPanelProps> = ({
               <span style={{ fontSize: '12px', fontWeight: 700 }}>Safe Bottom Z</span>
               <NumericInput
                 min={880}
-                max={2190}
+                max={2200}
                 step={5}
                 value={defaultZ}
                 onChange={(v) => setDefaultZ(v)}

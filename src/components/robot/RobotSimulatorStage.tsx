@@ -221,9 +221,22 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
           cy: toSvgY(trashBox.y + trashBox.h / 2),
         };
 
+    // Keep Tip Trash clear of any calibrated plate directly below it (e.g. plate5)
+    for (let pid = 0; pid <= 7; pid += 1) {
+      const p = plates[pid];
+      if (!p) continue;
+      const overlapsX = !(trash.x + trash.w < p.x - 2 || trash.x > p.x + p.w + 2);
+      if (overlapsX && p.y > trash.cy && trash.y + trash.h > p.y - 6) {
+        trash.h = Math.max(42, p.y - 6 - trash.y);
+      }
+    }
+
     const balBox = SIM_DECK_LAYOUT.balance;
     const balCal = calCoords?.balance;
-    const balance = isSaneDeckXY(balCal)
+    const hasCalBalance = isSaneDeckXY(balCal);
+
+    // If Balance has calibrated XY, resolve it before bed so trash can trim if tightly adjacent
+    const calBalance = hasCalBalance
       ? (() => {
           const panCx = toSvgX(balCal[0]);
           const panCy = toSvgY(balCal[1]);
@@ -233,7 +246,6 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
           let top = panCy - 35;
           let bottom = panCy + 26;
 
-          // Prevent overlap with Tip Trash on the left while keeping exact calibrated centers
           const overlapsTrashY = !(bottom < trash.y - 2 || top > trash.y + trash.h + 2);
           if (overlapsTrashY && left < trash.x + trash.w + 6) {
             const desiredLeft = Math.min(panCx - panR - 5, trash.x + trash.w + 6);
@@ -244,7 +256,6 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
             }
           }
 
-          // Prevent overlap with any adjacent calibrated plate (e.g. plate5 directly below)
           for (let pid = 0; pid <= 7; pid += 1) {
             const p = plates[pid];
             if (!p) continue;
@@ -261,16 +272,6 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
             }
           }
 
-          // Also keep trash clear of plate below it (e.g. plate5)
-          for (let pid = 0; pid <= 7; pid += 1) {
-            const p = plates[pid];
-            if (!p) continue;
-            const overlapsX = !(trash.x + trash.w < p.x - 2 || trash.x > p.x + p.w + 2);
-            if (overlapsX && p.y > trash.cy && trash.y + trash.h > p.y - 6) {
-              trash.h = Math.max(42, p.y - 6 - trash.y);
-            }
-          }
-
           return {
             w: Math.max(46, right - left),
             h: Math.max(48, bottom - top),
@@ -281,24 +282,12 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
             panR,
           };
         })()
-      : (() => {
-          const bx = toSvgX(balBox.x + balBox.w);
-          const by = toSvgY(balBox.y + balBox.h);
-          return {
-            w: balBox.w,
-            h: balBox.h,
-            x: bx,
-            y: by,
-            panCx: bx + balBox.w / 2,
-            panCy: by + balBox.h / 2 + 4,
-            panR: 17,
-          };
-        })();
+      : null;
 
     includeRect(trash.x, trash.y, trash.w, trash.h);
-    includeRect(balance.x, balance.y, balance.w, balance.h);
 
     // Compute dynamic black anodized breadboard bed bounding all 8 plates + Tip Trash
+    // Keep a clean gap below the 3 red tip rack towers (bottom at SVG y=136)
     let bedMinX = Infinity;
     let bedMinY = Infinity;
     let bedMaxX = -Infinity;
@@ -315,17 +304,20 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
     bedMinY = Math.min(bedMinY, trash.y);
     bedMaxX = Math.max(bedMaxX, trash.x + trash.w);
     bedMaxY = Math.max(bedMaxY, trash.y + trash.h);
+    const bedTop = bedMinY >= 141 ? Math.max(141, Math.floor(bedMinY - 6)) : Math.floor(bedMinY - 6);
+    const bedBottom = Math.ceil(bedMaxY + 8);
     const bed = {
       x: Math.floor(bedMinX - 8),
-      y: Math.floor(bedMinY - 8),
+      y: bedTop,
       w: Math.ceil(bedMaxX - bedMinX + 16),
-      h: Math.ceil(bedMaxY - bedMinY + 16),
+      h: Math.max(60, bedBottom - bedTop),
     };
     includeRect(bed.x, bed.y, bed.w, bed.h);
 
     const ndBox = SIM_DECK_LAYOUT.nanodrop;
     const ndCal = calCoords?.nanodrop;
-    const nanodrop = isSaneDeckXY(ndCal)
+    const hasCalNanoDrop = isSaneDeckXY(ndCal);
+    const nanodrop = hasCalNanoDrop
       ? (() => {
           const nw = 78;
           const nh = 104;
@@ -341,7 +333,7 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
           };
         })()
       : (() => {
-          const nx = toSvgX(ndBox.x + ndBox.w);
+          const nx = Math.max(toSvgX(ndBox.x + ndBox.w), bed.x + bed.w + 14);
           const ny = toSvgY(ndBox.y + ndBox.h);
           return {
             w: ndBox.w,
@@ -353,6 +345,35 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
           };
         })();
     includeRect(nanodrop.x, nanodrop.y, nanodrop.w, nanodrop.h);
+
+    // When Balance has no calibrated coordinate, park it cleanly in the right-side instrument column
+    // outside the black breadboard bed (aligned with NanoDrop) so it never overlaps Tip Trash or plate5
+    const balance =
+      calBalance ||
+      (() => {
+        const bw = hasCalNanoDrop ? nanodrop.w : balBox.w;
+        const bh = hasCalNanoDrop ? 100 : balBox.h;
+        const minRightOfBed = bed.x + bed.w + 14;
+        const bx =
+          nanodrop.x >= minRightOfBed - 4
+            ? nanodrop.x
+            : Math.max(toSvgX(balBox.x + balBox.w), minRightOfBed);
+        const preferredY = Math.max(bed.y, toSvgY(balBox.y + balBox.h));
+        const by =
+          nanodrop.y > preferredY + bh + 12
+            ? preferredY
+            : Math.max(bed.y, nanodrop.y - bh - 12);
+        return {
+          w: bw,
+          h: bh,
+          x: bx,
+          y: by,
+          panCx: bx + bw / 2,
+          panCy: by + bh / 2 + 3,
+          panR: hasCalNanoDrop ? 14 : 17,
+        };
+      })();
+    includeRect(balance.x, balance.y, balance.w, balance.h);
 
     includeRect(headX - 12, headY - 12, 24, 24);
 

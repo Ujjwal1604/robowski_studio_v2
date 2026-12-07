@@ -133,15 +133,15 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
   // Compute exact 1:1 SVG positions & holder frames matching calibratedCoords / custom presets
   const deckGeom = useMemo(() => {
     const plates: Record<number, PlateVisualGeom> = {};
-    let minViewX = 0;
-    let minViewY = 0;
-    let maxViewX = SVG_W;
-    let maxViewY = SVG_H;
+    let minViewX = 8;
+    let minViewY = 10;
+    let maxViewX = SVG_W - 8;
+    let maxViewY = SVG_H - 10;
     const includeRect = (rx: number, ry: number, rw: number, rh: number) => {
-      minViewX = Math.min(minViewX, rx - 14);
-      minViewY = Math.min(minViewY, ry - 14);
-      maxViewX = Math.max(maxViewX, rx + rw + 14);
-      maxViewY = Math.max(maxViewY, ry + rh + 14);
+      minViewX = Math.min(minViewX, rx - 8);
+      minViewY = Math.min(minViewY, ry - 8);
+      maxViewX = Math.max(maxViewX, rx + rw + 8);
+      maxViewY = Math.max(maxViewY, ry + rh + 8);
     };
 
     for (let pid = 0; pid <= 7; pid += 1) {
@@ -377,11 +377,11 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
 
     includeRect(headX - 12, headY - 12, 24, 24);
 
-    // Ensure stainless optical table, gantry rails & front guide bar wrap the entire dynamic deck cleanly
-    const tableW = Math.max(SVG_W, Math.ceil(maxViewX + 8));
+    // Ensure stainless optical table, gantry rails & front guide bar wrap the entire dynamic deck tightly
+    const tableW = Math.max(SVG_W, Math.ceil(maxViewX + 10));
     const tableH = Math.max(SVG_H, Math.ceil(maxViewY + 18));
-    const viewMinX = Math.min(0, Math.floor(minViewX));
-    const viewMinY = Math.min(0, Math.floor(minViewY));
+    const viewMinX = Math.min(6, Math.floor(minViewX));
+    const viewMinY = Math.min(8, Math.floor(minViewY));
 
     return {
       plates,
@@ -389,6 +389,8 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
       trash,
       balance,
       nanodrop,
+      hasCalBalance,
+      hasCalNanoDrop,
       tableW,
       tableH,
       viewBox: `${viewMinX} ${viewMinY} ${tableW - viewMinX} ${tableH - viewMinY}`,
@@ -624,15 +626,8 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
         </div>
       )}
 
-      {/* Dual Visual Stage: Top-Down 1-to-1 Breadboard + Side Z-Axis Cross-Section */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'minmax(0, 2fr) minmax(240px, 1fr)',
-          gap: '16px',
-          alignItems: 'start',
-        }}
-      >
+      {/* Dual Visual Stage: Full-Width Top-Down 1-to-1 Breadboard + Side Z-Axis Cross-Section */}
+      <div className="robot-sim-visual-grid">
         {/* Left: Top-Down 1-to-1 Robowski Breadboard */}
         <div style={{ minWidth: 0 }}>
           <div
@@ -713,20 +708,20 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
               {/* Back X-axis aluminum gantry rail + left stepper motor */}
               <rect x="18" y="21" width={deckGeom.tableW - 36} height="9" rx="2" fill="var(--soft)" stroke="var(--line)" strokeWidth="0.9" />
               <rect x="14" y="18" width="16" height="15" rx="2" fill="#334155" opacity="0.85" />
-              <text x={deckGeom.tableW - 20} y="18" textAnchor="end" fontSize="7.5" fontFamily="monospace" fill="var(--mut)">
+              <text x={deckGeom.tableW - 20} y="18" textAnchor="end" fontSize="8.5" fontFamily="monospace" fill="var(--mut)">
                 BACK GANTRY RAIL (Y=0)
               </text>
 
-              {/* Front guide bar + pneumatic manifold accent */}
+              {/* Front guide bar */}
               <rect x="18" y={deckGeom.tableH - 26} width={deckGeom.tableW - 36} height="5" rx="2" fill="var(--soft)" stroke="var(--line)" strokeWidth="0.8" />
-              <text x={deckGeom.tableW / 2} y={deckGeom.tableH - 8} textAnchor="middle" fontSize="7.5" fontFamily="monospace" fill="var(--mut)">
+              <text x={deckGeom.tableW / 2} y={deckGeom.tableH - 8} textAnchor="middle" fontSize="8.5" fontFamily="monospace" fill="var(--mut)">
                 FRONT OF HOOD (TMC CleanTop)
               </text>
 
               {/* Home marker (0, 0) at back-left */}
               <g transform={`translate(${toSvgX(0)}, ${toSvgY(0)})`}>
                 <circle r="4" fill="none" stroke="var(--acc)" strokeWidth="1.2" />
-                <text x="7" y="9" textAnchor="start" fontSize="7.5" fontFamily="monospace" fill="var(--mut)">
+                <text x="7" y="9" textAnchor="start" fontSize="8.5" fontFamily="monospace" fill="var(--mut)">
                   Home (0,0)
                 </text>
               </g>
@@ -764,18 +759,18 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                     />
                     <rect
                       x={x + 5}
-                      y={y + 3.5}
-                      width="36"
-                      height="11"
+                      y={y + 3}
+                      width="40"
+                      height="12"
                       rx="2"
                       fill="#facc15"
                       opacity="0.92"
                     />
                     <text
-                      x={x + 23}
-                      y={y + 11.5}
+                      x={x + 25}
+                      y={y + 12}
                       textAnchor="middle"
-                      fontSize="7.5"
+                      fontSize="8.5"
                       fontWeight="800"
                       fontFamily="monospace"
                       fill="#1e293b"
@@ -784,9 +779,9 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                     </text>
                     <text
                       x={x + box.w - 6}
-                      y={y + 12}
+                      y={y + 12.5}
                       textAnchor="end"
-                      fontSize="8.5"
+                      fontSize="9.5"
                       fontWeight="700"
                       fontFamily="monospace"
                       fill={rem <= 10 ? 'var(--bad)' : 'var(--fg)'}
@@ -889,14 +884,14 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                       stroke="#334155"
                       strokeWidth="0.9"
                     />
-                    <text x={x + 7} y={y + 13} fontSize="8" fontWeight="700" fill="#e2e8f0">
+                    <text x={x + 7} y={y + 13.5} fontSize="9.2" fontWeight="700" fill="#e2e8f0">
                       Tip Trash
                     </text>
                     <text
                       x={x + w / 2}
                       y={y + h / 2 + 8}
                       textAnchor="middle"
-                      fontSize="7.2"
+                      fontSize="7.8"
                       fontFamily="monospace"
                       fill="#94a3b8"
                     >
@@ -916,7 +911,12 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                     {(() => {
                       const showDraftLabel = by + bh - (panCy + panR) >= 12;
                       return (
-                        <>
+                        <g>
+                          <title>
+                            {deckGeom.hasCalBalance && calCoords?.balance
+                              ? `Analytical Balance · Calibrated (${calCoords.balance[0].toFixed(1)}, ${calCoords.balance[1].toFixed(1)} mm)`
+                              : 'Analytical Balance · Estimated position (connect Robot PC with updated agent to sync balance_location)'}
+                          </title>
                           <rect
                             x={bx}
                             y={by}
@@ -931,7 +931,7 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                             x={bx + 5}
                             y={by + 16}
                             width={Math.max(12, bw - 10)}
-                            height={Math.max(12, bh - (showDraftLabel ? 26 : 20))}
+                            height={Math.max(12, bh - (showDraftLabel ? 27 : 20))}
                             rx="4"
                             fill="#e0f2fe"
                             fillOpacity="0.22"
@@ -955,60 +955,67 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                             stroke="var(--mut)"
                             strokeWidth="0.7"
                           />
-                          <text x={bx + bw / 2} y={by + 11.5} textAnchor="middle" fontSize="8" fontWeight="700" fill="var(--fg2)">
+                          <text x={bx + bw / 2} y={by + 12} textAnchor="middle" fontSize="9.2" fontWeight="700" fill="var(--fg2)">
                             Balance
                           </text>
                           {showDraftLabel && (
-                            <text x={bx + bw / 2} y={by + bh - 3} textAnchor="middle" fontSize="6.2" fontFamily="monospace" fill="var(--mut)">
+                            <text x={bx + bw / 2} y={by + bh - 3} textAnchor="middle" fontSize="7" fontFamily="monospace" fill="var(--mut)">
                               DRAFT SHIELD
                             </text>
                           )}
-                        </>
+                        </g>
                       );
                     })()}
 
                     {/* NanoDrop 2000c (white instrument + pedestal + pneumatic arm) */}
-                    <rect
-                      x={nx}
-                      y={ny}
-                      width={nw}
-                      height={nh}
-                      rx="7"
-                      fill="var(--panel)"
-                      stroke="var(--line)"
-                      strokeWidth="1.3"
-                    />
-                    <rect
-                      x={nx + 7}
-                      y={ny + 18}
-                      width={nw - 14}
-                      height="24"
-                      rx="4"
-                      fill="var(--soft)"
-                      stroke="var(--line)"
-                      strokeWidth="0.9"
-                    />
-                    <circle
-                      cx={pedCx}
-                      cy={pedCy}
-                      r="11"
-                      fill="var(--soft)"
-                      stroke="#38bdf8"
-                      strokeWidth="1.4"
-                    />
-                    <circle cx={pedCx} cy={pedCy} r="3.2" fill="#0ea5e9" />
-                    <text x={nx + nw / 2} y={ny + 12} textAnchor="middle" fontSize="8" fontWeight="700" fill="var(--fg)">
-                      NanoDrop
-                    </text>
-                    <text x={nx + nw / 2} y={ny + 33} textAnchor="middle" fontSize="6.8" fontFamily="monospace" fill="var(--mut)">
-                      ARM LID
-                    </text>
-                    <text x={nx + nw / 2} y={pedCy + 22} textAnchor="middle" fontSize="6.8" fontFamily="monospace" fill="var(--mut)">
-                      PEDESTAL
-                    </text>
-                    <text x={nx + nw / 2} y={ny + nh - 6} textAnchor="middle" fontSize="6.5" fontFamily="monospace" fill="#0284c7">
-                      2000c · UV-Vis
-                    </text>
+                    <g>
+                      <title>
+                        {deckGeom.hasCalNanoDrop && calCoords?.nanodrop
+                          ? `NanoDrop 2000c · Calibrated pedestal (${calCoords.nanodrop[0].toFixed(1)}, ${calCoords.nanodrop[1].toFixed(1)} mm)`
+                          : 'NanoDrop 2000c · Default position'}
+                      </title>
+                      <rect
+                        x={nx}
+                        y={ny}
+                        width={nw}
+                        height={nh}
+                        rx="7"
+                        fill="var(--panel)"
+                        stroke="var(--line)"
+                        strokeWidth="1.3"
+                      />
+                      <rect
+                        x={nx + 7}
+                        y={ny + 18}
+                        width={nw - 14}
+                        height="24"
+                        rx="4"
+                        fill="var(--soft)"
+                        stroke="var(--line)"
+                        strokeWidth="0.9"
+                      />
+                      <circle
+                        cx={pedCx}
+                        cy={pedCy}
+                        r="11"
+                        fill="var(--soft)"
+                        stroke="#38bdf8"
+                        strokeWidth="1.4"
+                      />
+                      <circle cx={pedCx} cy={pedCy} r="3.2" fill="#0ea5e9" />
+                      <text x={nx + nw / 2} y={ny + 12.5} textAnchor="middle" fontSize="9.2" fontWeight="700" fill="var(--fg)">
+                        NanoDrop
+                      </text>
+                      <text x={nx + nw / 2} y={ny + 33} textAnchor="middle" fontSize="7.4" fontFamily="monospace" fill="var(--mut)">
+                        ARM LID
+                      </text>
+                      <text x={nx + nw / 2} y={pedCy + 22} textAnchor="middle" fontSize="7.4" fontFamily="monospace" fill="var(--mut)">
+                        PEDESTAL
+                      </text>
+                      <text x={nx + nw / 2} y={ny + nh - 5} textAnchor="middle" fontSize="7.2" fontFamily="monospace" fill="#0284c7">
+                        2000c · UV-Vis
+                      </text>
+                    </g>
                   </g>
                 );
               })()}
@@ -1038,7 +1045,7 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                       rx="4"
                       fill={pal.headerBg}
                     />
-                    <text x={x + 6} y={y + 12} fontSize="8.3" fontWeight="700" fill={pal.headerText}>
+                    <text x={x + 6} y={y + 12.5} fontSize="9.5" fontWeight="700" fill={pal.headerText}>
                       plate{pid} · Jars
                     </text>
                     {svgPts.map(([cx, cy], slot) => {
@@ -1071,9 +1078,9 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                           )}
                           <text
                             x={cx}
-                            y={cy + 3}
+                            y={cy + 3.2}
                             textAnchor="middle"
-                            fontSize="8"
+                            fontSize="9"
                             fontFamily="monospace"
                             fontWeight="600"
                             fill="var(--fg)"
@@ -1112,7 +1119,7 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                       rx="4"
                       fill={pal.headerBg}
                     />
-                    <text x={x + 6} y={y + 12} fontSize="8.3" fontWeight="700" fill={pal.headerText}>
+                    <text x={x + 6} y={y + 12.5} fontSize="9.5" fontWeight="700" fill={pal.headerText}>
                       plate{pid} · Bottles
                     </text>
                     {svgPts.map(([cx, cy], slot) => {
@@ -1146,9 +1153,9 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                           )}
                           <text
                             x={cx}
-                            y={cy + 3}
+                            y={cy + 3.2}
                             textAnchor="middle"
-                            fontSize="7.2"
+                            fontSize="8.5"
                             fontFamily="monospace"
                             fontWeight="600"
                             fill="var(--fg)"
@@ -1196,12 +1203,12 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                     {/* Yellow plate number sticker (0, 1, 2) matching physical holders */}
                     {pal.badge && (
                       <>
-                        <rect x={x + 4} y={y + 3} width="11" height="10.5" rx="2" fill="#facc15" />
+                        <rect x={x + 4} y={y + 2.5} width="12" height="11.5" rx="2" fill="#facc15" />
                         <text
-                          x={x + 9.5}
-                          y={y + 11}
+                          x={x + 10}
+                          y={y + 11.5}
                           textAnchor="middle"
-                          fontSize="7.5"
+                          fontSize="8.5"
                           fontWeight="800"
                           fontFamily="monospace"
                           fill="#1e293b"
@@ -1210,7 +1217,7 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                         </text>
                       </>
                     )}
-                    <text x={x + 19} y={y + 11.5} fontSize="8" fontWeight="700" fill={pal.headerText}>
+                    <text x={x + 20} y={y + 12} fontSize="9.3" fontWeight="700" fill={pal.headerText}>
                       plate{pid} · {preset ? `${rows}×${cols}` : `${total} vials`}
                     </text>
                     {svgPts.map(([wx, wy], idx) => {
@@ -1376,26 +1383,27 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
           </div>
         </div>
 
-        {/* Right: Side-View Z-Axis Column & Active Vessel Inspector */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', minWidth: 0 }}>
-          <div style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--fg)' }}>
-            Side-View Z-Axis &amp; Liquid Level
-          </div>
+        {/* Right / Bottom: Side-View Z-Axis Column & Active Vessel Inspector */}
+        <div className="robot-sim-side-col">
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', minWidth: 0 }}>
+            <div style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--fg)' }}>
+              Side-View Z-Axis &amp; Liquid Level
+            </div>
 
-          <div
-            style={{
-              borderRadius: '8px',
-              border: '1px solid var(--line)',
-              background: 'var(--bg)',
-              padding: '10px',
-            }}
-          >
-            <svg
-              viewBox="0 0 220 245"
-              style={{ width: '100%', height: 'auto', display: 'block' }}
-              role="img"
-              aria-label="Side-view Z height and vessel liquid level"
+            <div
+              style={{
+                borderRadius: '8px',
+                border: '1px solid var(--line)',
+                background: 'var(--bg)',
+                padding: '8px 10px',
+              }}
             >
+              <svg
+                viewBox="0 0 220 245"
+                className="robot-sim-side-z-svg"
+                role="img"
+                aria-label="Side-view Z height and vessel liquid level"
+              >
               {/* Z scale labels */}
               <text x="8" y={traverseY + 3} fontSize="9" fontFamily="monospace" fill="var(--ok)">
                 Z=880
@@ -1505,22 +1513,28 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
               </g>
             </svg>
           </div>
+          </div>
 
           {/* Inspected Vessel Details */}
           {activeVessel && (
-            <div
-              style={{
-                padding: '10px 12px',
-                borderRadius: '8px',
-                background: 'var(--soft)',
-                border: '1px solid var(--line)',
-                fontSize: '12px',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '4px',
-              }}
-            >
-              <div style={{ fontWeight: 700, color: 'var(--fg)' }}>{activeVessel.label}</div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', minWidth: 0 }}>
+              <div style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--fg)' }}>
+                Selected Vessel
+              </div>
+              <div
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: '8px',
+                  background: 'var(--soft)',
+                  border: '1px solid var(--line)',
+                  fontSize: '12px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '4px',
+                  flex: 1,
+                }}
+              >
+                <div style={{ fontWeight: 700, color: 'var(--fg)' }}>{activeVessel.label}</div>
               <div className="mono" style={{ fontSize: '11.5px', color: 'var(--fg2)' }}>
                 Volume: <strong>{Math.round(activeVessel.volumeUl)} µL</strong> / {activeVessel.capacityUl} µL
               </div>
@@ -1535,6 +1549,7 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                   Contains: {activeVessel.contaminants.join(', ')}
                 </div>
               )}
+              </div>
             </div>
           )}
         </div>

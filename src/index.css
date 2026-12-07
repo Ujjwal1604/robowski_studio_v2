@@ -2706,7 +2706,7 @@
     /* Asymmetric Split-Console for Simulation Mode */
     .robot-sim-split {
       display: grid;
-      grid-template-columns: minmax(440px, 1.08fr) minmax(380px, 1fr);
+      grid-template-columns: minmax(520px, 1.24fr) minmax(360px, 1fr);
       gap: 16px;
       align-items: start;
     }
@@ -2715,10 +2715,51 @@
       position: sticky;
       top: calc(174px + env(safe-area-inset-top, 0px));
       min-width: 0;
+      container-type: inline-size;
     }
 
     .robot-sim-tools-col {
       min-width: 0;
+    }
+
+    /* Full-width Top-Down Map when inside split-pane (<860px), with Z-axis + Inspector neatly underneath */
+    .robot-sim-visual-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 12px;
+      align-items: start;
+    }
+
+    .robot-sim-side-col {
+      display: grid;
+      grid-template-columns: minmax(195px, 240px) minmax(0, 1fr);
+      gap: 10px;
+      align-items: stretch;
+      min-width: 0;
+    }
+
+    .robot-sim-side-z-svg {
+      width: 100%;
+      max-height: 195px;
+      height: auto;
+      display: block;
+    }
+
+    @container (min-width: 860px) {
+      .robot-sim-visual-grid {
+        grid-template-columns: minmax(0, 2.5fr) minmax(230px, 1fr);
+        gap: 16px;
+      }
+
+      .robot-sim-side-col {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .robot-sim-side-z-svg {
+        max-height: none;
+      }
     }
 
     @media (max-width: 1180px) {

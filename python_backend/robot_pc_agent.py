@@ -653,13 +653,18 @@ class RobotPcAgent:
             or self._extract_xy_pair(getattr(brb, "idle_position", None))
         )
         balance_xy = (
-            self._extract_xy_pair(getattr(brb, "balance", None))
+            self._extract_xy_pair(getattr(brb, "balance_location", None))
+            or self._extract_xy_pair(getattr(brb, "balance", None))
             or self._extract_xy_pair(getattr(brb, "balance_cuvette", None))
+            or self._extract_xy_pair(getattr(brb, "balance_position", None))
+            or self._extract_xy_pair(getattr(pt, "balance_location", None))
+            or self._extract_xy_pair(getattr(pt, "balance_position", None))
             or self._extract_xy_pair(getattr(pt, "balance_xy", None))
         )
         nanodrop_xy = (
             self._extract_xy_pair(getattr(brb, "nanodrop_pedestal", None))
             or self._extract_xy_pair(getattr(brb, "nanodrop", None))
+            or self._extract_xy_pair(getattr(brb, "nanodrop_location", None))
         )
 
         payload: Dict[str, Any] = {

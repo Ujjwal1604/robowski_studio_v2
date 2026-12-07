@@ -205,63 +205,172 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
     const trashCal = calCoords?.trash;
     const trash = isSaneDeckXY(trashCal)
       ? {
-          w: 96,
-          h: 72,
-          x: toSvgX(trashCal[0]) - 48,
-          y: toSvgY(trashCal[1]) - 41,
+          w: 72,
+          h: 60,
+          x: toSvgX(trashCal[0]) - 36,
+          y: toSvgY(trashCal[1]) - 32,
+          cx: toSvgX(trashCal[0]),
+          cy: toSvgY(trashCal[1]),
         }
       : {
           w: trashBox.w,
           h: trashBox.h,
           x: toSvgX(trashBox.x + trashBox.w),
           y: toSvgY(trashBox.y + trashBox.h),
+          cx: toSvgX(trashBox.x + trashBox.w / 2),
+          cy: toSvgY(trashBox.y + trashBox.h / 2),
         };
-    includeRect(trash.x, trash.y, trash.w, trash.h);
 
     const balBox = SIM_DECK_LAYOUT.balance;
     const balCal = calCoords?.balance;
     const balance = isSaneDeckXY(balCal)
-      ? {
-          w: balBox.w,
-          h: balBox.h,
-          x: toSvgX(balCal[0]) - balBox.w / 2,
-          y: toSvgY(balCal[1]) - (balBox.h / 2 + 4),
-        }
-      : {
-          w: balBox.w,
-          h: balBox.h,
-          x: toSvgX(balBox.x + balBox.w),
-          y: toSvgY(balBox.y + balBox.h),
-        };
+      ? (() => {
+          const panCx = toSvgX(balCal[0]);
+          const panCy = toSvgY(balCal[1]);
+          const panR = 12;
+          let left = panCx - 33;
+          let right = panCx + 33;
+          let top = panCy - 35;
+          let bottom = panCy + 26;
+
+          // Prevent overlap with Tip Trash on the left while keeping exact calibrated centers
+          const overlapsTrashY = !(bottom < trash.y - 2 || top > trash.y + trash.h + 2);
+          if (overlapsTrashY && left < trash.x + trash.w + 6) {
+            const desiredLeft = Math.min(panCx - panR - 5, trash.x + trash.w + 6);
+            left = Math.max(left, desiredLeft);
+            if (trash.x + trash.w + 6 > left) {
+              const maxTrashRight = Math.max(trash.cx + 18, left - 6);
+              trash.w = Math.max(46, maxTrashRight - trash.x);
+            }
+          }
+
+          // Prevent overlap with any adjacent calibrated plate (e.g. plate5 directly below)
+          for (let pid = 0; pid <= 7; pid += 1) {
+            const p = plates[pid];
+            if (!p) continue;
+            const overlapsX = !(right < p.x - 2 || left > p.x + p.w + 2);
+            const overlapsY = !(bottom < p.y - 2 || top > p.y + p.h + 2);
+            if (overlapsX && overlapsY) {
+              if (p.y > panCy) {
+                bottom = Math.min(bottom, Math.max(panCy + panR + 4, p.y - 6));
+              } else if (p.y + p.h < panCy) {
+                top = Math.max(top, Math.min(panCy - panR - 14, p.y + p.h + 6));
+              } else if (p.x + p.w < panCx) {
+                left = Math.max(left, Math.min(panCx - panR - 5, p.x + p.w + 6));
+              }
+            }
+          }
+
+          // Also keep trash clear of plate below it (e.g. plate5)
+          for (let pid = 0; pid <= 7; pid += 1) {
+            const p = plates[pid];
+            if (!p) continue;
+            const overlapsX = !(trash.x + trash.w < p.x - 2 || trash.x > p.x + p.w + 2);
+            if (overlapsX && p.y > trash.cy && trash.y + trash.h > p.y - 6) {
+              trash.h = Math.max(42, p.y - 6 - trash.y);
+            }
+          }
+
+          return {
+            w: Math.max(46, right - left),
+            h: Math.max(48, bottom - top),
+            x: left,
+            y: top,
+            panCx,
+            panCy,
+            panR,
+          };
+        })()
+      : (() => {
+          const bx = toSvgX(balBox.x + balBox.w);
+          const by = toSvgY(balBox.y + balBox.h);
+          return {
+            w: balBox.w,
+            h: balBox.h,
+            x: bx,
+            y: by,
+            panCx: bx + balBox.w / 2,
+            panCy: by + balBox.h / 2 + 4,
+            panR: 17,
+          };
+        })();
+
+    includeRect(trash.x, trash.y, trash.w, trash.h);
     includeRect(balance.x, balance.y, balance.w, balance.h);
+
+    // Compute dynamic black anodized breadboard bed bounding all 8 plates + Tip Trash
+    let bedMinX = Infinity;
+    let bedMinY = Infinity;
+    let bedMaxX = -Infinity;
+    let bedMaxY = -Infinity;
+    for (let pid = 0; pid <= 7; pid += 1) {
+      const p = plates[pid];
+      if (!p) continue;
+      bedMinX = Math.min(bedMinX, p.x);
+      bedMinY = Math.min(bedMinY, p.y);
+      bedMaxX = Math.max(bedMaxX, p.x + p.w);
+      bedMaxY = Math.max(bedMaxY, p.y + p.h);
+    }
+    bedMinX = Math.min(bedMinX, trash.x);
+    bedMinY = Math.min(bedMinY, trash.y);
+    bedMaxX = Math.max(bedMaxX, trash.x + trash.w);
+    bedMaxY = Math.max(bedMaxY, trash.y + trash.h);
+    const bed = {
+      x: Math.floor(bedMinX - 8),
+      y: Math.floor(bedMinY - 8),
+      w: Math.ceil(bedMaxX - bedMinX + 16),
+      h: Math.ceil(bedMaxY - bedMinY + 16),
+    };
+    includeRect(bed.x, bed.y, bed.w, bed.h);
 
     const ndBox = SIM_DECK_LAYOUT.nanodrop;
     const ndCal = calCoords?.nanodrop;
     const nanodrop = isSaneDeckXY(ndCal)
-      ? {
-          w: ndBox.w,
-          h: ndBox.h,
-          x: toSvgX(ndCal[0]) - ndBox.w / 2,
-          y: toSvgY(ndCal[1]) - 74,
-        }
-      : {
-          w: ndBox.w,
-          h: ndBox.h,
-          x: toSvgX(ndBox.x + ndBox.w),
-          y: toSvgY(ndBox.y + ndBox.h),
-        };
+      ? (() => {
+          const nw = 78;
+          const nh = 104;
+          const pedCx = toSvgX(ndCal[0]);
+          const pedCy = toSvgY(ndCal[1]);
+          return {
+            w: nw,
+            h: nh,
+            x: pedCx - nw / 2,
+            y: pedCy - 60,
+            pedCx,
+            pedCy,
+          };
+        })()
+      : (() => {
+          const nx = toSvgX(ndBox.x + ndBox.w);
+          const ny = toSvgY(ndBox.y + ndBox.h);
+          return {
+            w: ndBox.w,
+            h: ndBox.h,
+            x: nx,
+            y: ny,
+            pedCx: nx + ndBox.w / 2,
+            pedCy: ny + 74,
+          };
+        })();
     includeRect(nanodrop.x, nanodrop.y, nanodrop.w, nanodrop.h);
 
     includeRect(headX - 12, headY - 12, 24, 24);
 
+    // Ensure stainless optical table, gantry rails & front guide bar wrap the entire dynamic deck cleanly
+    const tableW = Math.max(SVG_W, Math.ceil(maxViewX + 8));
+    const tableH = Math.max(SVG_H, Math.ceil(maxViewY + 18));
+    const viewMinX = Math.min(0, Math.floor(minViewX));
+    const viewMinY = Math.min(0, Math.floor(minViewY));
+
     return {
       plates,
+      bed,
       trash,
       balance,
       nanodrop,
-      viewBox: `${Math.floor(minViewX)} ${Math.floor(minViewY)} ${Math.ceil(maxViewX - minViewX)} ${Math.ceil(
-        maxViewY - minViewY
-      )}`,
+      tableW,
+      tableH,
+      viewBox: `${viewMinX} ${viewMinY} ${tableW - viewMinX} ${tableH - viewMinY}`,
     };
   }, [calCoords, presetBySlot, headX, headY]);
 
@@ -536,12 +645,12 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
               role="img"
               aria-label="Top-down Robowski#2 breadboard simulation canvas matching physical hood layout"
             >
-              {/* Stainless optical table surface (TMC CleanTop) */}
+              {/* Stainless optical table surface (TMC CleanTop) — dynamically sizes to fit calibrated instruments */}
               <rect
                 x="10"
                 y="14"
-                width={SVG_W - 20}
-                height={SVG_H - 24}
+                width={deckGeom.tableW - 20}
+                height={deckGeom.tableH - 24}
                 rx="8"
                 fill="var(--bg)"
                 stroke="var(--line)"
@@ -549,24 +658,30 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
               />
 
               {/* Subtle 50 mm breadboard grid */}
-              {[0, -50, -100, -150, -200, -250, -300, -350, -400, -450, -500].map((gx) => (
+              {Array.from(
+                { length: Math.max(11, Math.floor((deckGeom.tableW - 36) / 50) + 1) },
+                (_, i) => -i * 50
+              ).map((gx) => (
                 <line
                   key={`gx_${gx}`}
                   x1={toSvgX(gx)}
                   y1={24}
                   x2={toSvgX(gx)}
-                  y2={SVG_H - 18}
+                  y2={deckGeom.tableH - 22}
                   stroke="var(--line)"
                   strokeWidth="0.5"
                   opacity="0.35"
                 />
               ))}
-              {[0, -50, -100, -150, -200, -250, -300, -350, -400].map((gy) => (
+              {Array.from(
+                { length: Math.max(9, Math.floor((deckGeom.tableH - 50) / 50) + 1) },
+                (_, i) => -i * 50
+              ).map((gy) => (
                 <line
                   key={`gy_${gy}`}
                   x1={16}
                   y1={toSvgY(gy)}
-                  x2={SVG_W - 16}
+                  x2={deckGeom.tableW - 16}
                   y2={toSvgY(gy)}
                   stroke="var(--line)"
                   strokeWidth="0.5"
@@ -575,22 +690,15 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
               ))}
 
               {/* Back X-axis aluminum gantry rail + left stepper motor */}
-              <rect x="18" y="21" width={SVG_W - 36} height="9" rx="2" fill="var(--soft)" stroke="var(--line)" strokeWidth="0.9" />
+              <rect x="18" y="21" width={deckGeom.tableW - 36} height="9" rx="2" fill="var(--soft)" stroke="var(--line)" strokeWidth="0.9" />
               <rect x="14" y="18" width="16" height="15" rx="2" fill="#334155" opacity="0.85" />
-              <text x="540" y="18" textAnchor="end" fontSize="7.5" fontFamily="monospace" fill="var(--mut)">
+              <text x={deckGeom.tableW - 20} y="18" textAnchor="end" fontSize="7.5" fontFamily="monospace" fill="var(--mut)">
                 BACK GANTRY RAIL (Y=0)
               </text>
 
               {/* Front guide bar + pneumatic manifold accent */}
-              <rect x="18" y="446" width={SVG_W - 36} height="5" rx="2" fill="var(--soft)" stroke="var(--line)" strokeWidth="0.8" />
-              <path
-                d="M 278 450 Q 345 466 438 408"
-                fill="none"
-                stroke="#38bdf8"
-                strokeWidth="2"
-                opacity="0.5"
-              />
-              <text x="280" y="464" textAnchor="middle" fontSize="7.5" fontFamily="monospace" fill="var(--mut)">
+              <rect x="18" y={deckGeom.tableH - 26} width={deckGeom.tableW - 36} height="5" rx="2" fill="var(--soft)" stroke="var(--line)" strokeWidth="0.8" />
+              <text x={deckGeom.tableW / 2} y={deckGeom.tableH - 8} textAnchor="middle" fontSize="7.5" fontFamily="monospace" fill="var(--mut)">
                 FRONT OF HOOD (TMC CleanTop)
               </text>
 
@@ -704,26 +812,29 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                 );
               })}
 
-              {/* Black Anodized Slotted Breadboard Bed under the 3x3 plate grid */}
+              {/* Black Anodized Slotted Breadboard Bed — dynamically wraps all 8 plates + Tip Trash */}
               <rect
-                x="46"
-                y="144"
-                width="380"
-                height="290"
+                x={deckGeom.bed.x}
+                y={deckGeom.bed.y}
+                width={deckGeom.bed.w}
+                height={deckGeom.bed.h}
                 rx="6"
                 fill="#0f172a"
-                fillOpacity="0.12"
+                fillOpacity="0.11"
                 stroke="#334155"
                 strokeWidth="1.2"
                 strokeOpacity="0.45"
               />
               {/* Subtle horizontal rail slots matching the black anodized deck */}
-              {[170, 200, 230, 265, 295, 325, 360, 390, 420].map((sy) => (
+              {Array.from(
+                { length: Math.max(4, Math.floor((deckGeom.bed.h - 24) / 30)) },
+                (_, i) => deckGeom.bed.y + 22 + i * 30
+              ).map((sy) => (
                 <line
                   key={`slot_${sy}`}
-                  x1="50"
+                  x1={deckGeom.bed.x + 5}
                   y1={sy}
-                  x2="422"
+                  x2={deckGeom.bed.x + deckGeom.bed.w - 5}
                   y2={sy}
                   stroke="#334155"
                   strokeWidth="1"
@@ -748,23 +859,23 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                       strokeWidth="1.2"
                     />
                     <rect
-                      x={x + 10}
-                      y={y + 22}
-                      width={w - 20}
-                      height={h - 34}
+                      x={x + 8}
+                      y={y + 20}
+                      width={w - 16}
+                      height={h - 28}
                       rx="3"
                       fill="#0f172a"
                       stroke="#334155"
                       strokeWidth="0.9"
                     />
-                    <text x={x + 7} y={y + 13} fontSize="8.5" fontWeight="700" fill="#e2e8f0">
+                    <text x={x + 7} y={y + 13} fontSize="8" fontWeight="700" fill="#e2e8f0">
                       Tip Trash
                     </text>
                     <text
                       x={x + w / 2}
                       y={y + h / 2 + 8}
                       textAnchor="middle"
-                      fontSize="8"
+                      fontSize="7.2"
                       fontFamily="monospace"
                       fill="#94a3b8"
                     >
@@ -774,57 +885,66 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                 );
               })()}
 
-              {/* Right-Side Instruments: Analytical Balance (back-right) & NanoDrop 2000c (front-right) */}
+              {/* Right-Side Instruments: Analytical Balance & NanoDrop 2000c */}
               {(() => {
-                const { x: bx, y: by, w: bw, h: bh } = deckGeom.balance;
-                const { x: nx, y: ny, w: nw, h: nh } = deckGeom.nanodrop;
+                const { x: bx, y: by, w: bw, h: bh, panCx, panCy, panR } = deckGeom.balance;
+                const { x: nx, y: ny, w: nw, h: nh, pedCx, pedCy } = deckGeom.nanodrop;
                 return (
                   <g>
                     {/* Analytical Balance (glass draft shield) */}
-                    <rect
-                      x={bx}
-                      y={by}
-                      width={bw}
-                      height={bh}
-                      rx="6"
-                      fill="var(--soft)"
-                      stroke="var(--line)"
-                      strokeWidth="1.2"
-                    />
-                    <rect
-                      x={bx + 8}
-                      y={by + 20}
-                      width={bw - 16}
-                      height={bh - 32}
-                      rx="4"
-                      fill="#e0f2fe"
-                      fillOpacity="0.22"
-                      stroke="#94a3b8"
-                      strokeWidth="1"
-                      strokeDasharray="3 2"
-                    />
-                    <circle
-                      cx={bx + bw / 2}
-                      cy={by + bh / 2 + 4}
-                      r="18"
-                      fill="var(--panel)"
-                      stroke="var(--line)"
-                      strokeWidth="1.2"
-                    />
-                    <circle
-                      cx={bx + bw / 2}
-                      cy={by + bh / 2 + 4}
-                      r="11"
-                      fill="none"
-                      stroke="var(--mut)"
-                      strokeWidth="0.7"
-                    />
-                    <text x={bx + bw / 2} y={by + 13} textAnchor="middle" fontSize="8.5" fontWeight="700" fill="var(--fg2)">
-                      Balance
-                    </text>
-                    <text x={bx + bw / 2} y={by + bh - 4} textAnchor="middle" fontSize="7" fontFamily="monospace" fill="var(--mut)">
-                      DRAFT SHIELD
-                    </text>
+                    {(() => {
+                      const showDraftLabel = by + bh - (panCy + panR) >= 12;
+                      return (
+                        <>
+                          <rect
+                            x={bx}
+                            y={by}
+                            width={bw}
+                            height={bh}
+                            rx="6"
+                            fill="var(--soft)"
+                            stroke="var(--line)"
+                            strokeWidth="1.2"
+                          />
+                          <rect
+                            x={bx + 5}
+                            y={by + 16}
+                            width={Math.max(12, bw - 10)}
+                            height={Math.max(12, bh - (showDraftLabel ? 26 : 20))}
+                            rx="4"
+                            fill="#e0f2fe"
+                            fillOpacity="0.22"
+                            stroke="#94a3b8"
+                            strokeWidth="1"
+                            strokeDasharray="3 2"
+                          />
+                          <circle
+                            cx={panCx}
+                            cy={panCy}
+                            r={panR}
+                            fill="var(--panel)"
+                            stroke="var(--line)"
+                            strokeWidth="1.2"
+                          />
+                          <circle
+                            cx={panCx}
+                            cy={panCy}
+                            r={Math.max(5, panR - 4.5)}
+                            fill="none"
+                            stroke="var(--mut)"
+                            strokeWidth="0.7"
+                          />
+                          <text x={bx + bw / 2} y={by + 11.5} textAnchor="middle" fontSize="8" fontWeight="700" fill="var(--fg2)">
+                            Balance
+                          </text>
+                          {showDraftLabel && (
+                            <text x={bx + bw / 2} y={by + bh - 3} textAnchor="middle" fontSize="6.2" fontFamily="monospace" fill="var(--mut)">
+                              DRAFT SHIELD
+                            </text>
+                          )}
+                        </>
+                      );
+                    })()}
 
                     {/* NanoDrop 2000c (white instrument + pedestal + pneumatic arm) */}
                     <rect
@@ -838,34 +958,34 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                       strokeWidth="1.3"
                     />
                     <rect
-                      x={nx + 8}
-                      y={ny + 22}
-                      width={nw - 16}
-                      height="32"
+                      x={nx + 7}
+                      y={ny + 18}
+                      width={nw - 14}
+                      height="24"
                       rx="4"
                       fill="var(--soft)"
                       stroke="var(--line)"
                       strokeWidth="0.9"
                     />
                     <circle
-                      cx={nx + nw / 2}
-                      cy={ny + 74}
-                      r="12"
+                      cx={pedCx}
+                      cy={pedCy}
+                      r="11"
                       fill="var(--soft)"
                       stroke="#38bdf8"
                       strokeWidth="1.4"
                     />
-                    <circle cx={nx + nw / 2} cy={ny + 74} r="3.5" fill="#0ea5e9" />
-                    <text x={nx + nw / 2} y={ny + 14} textAnchor="middle" fontSize="8.2" fontWeight="700" fill="var(--fg)">
+                    <circle cx={pedCx} cy={pedCy} r="3.2" fill="#0ea5e9" />
+                    <text x={nx + nw / 2} y={ny + 12} textAnchor="middle" fontSize="8" fontWeight="700" fill="var(--fg)">
                       NanoDrop
                     </text>
-                    <text x={nx + nw / 2} y={ny + 41} textAnchor="middle" fontSize="7.2" fontFamily="monospace" fill="var(--mut)">
+                    <text x={nx + nw / 2} y={ny + 33} textAnchor="middle" fontSize="6.8" fontFamily="monospace" fill="var(--mut)">
                       ARM LID
                     </text>
-                    <text x={nx + nw / 2} y={ny + 102} textAnchor="middle" fontSize="7.2" fontFamily="monospace" fill="var(--mut)">
+                    <text x={nx + nw / 2} y={pedCy + 22} textAnchor="middle" fontSize="6.8" fontFamily="monospace" fill="var(--mut)">
                       PEDESTAL
                     </text>
-                    <text x={nx + nw / 2} y={ny + nh - 8} textAnchor="middle" fontSize="7" fontFamily="monospace" fill="#0284c7">
+                    <text x={nx + nw / 2} y={ny + nh - 6} textAnchor="middle" fontSize="6.5" fontFamily="monospace" fill="#0284c7">
                       2000c · UV-Vis
                     </text>
                   </g>
@@ -1136,7 +1256,7 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                   x={-4}
                   y={22}
                   width="8"
-                  height="428"
+                  height={deckGeom.tableH - 46}
                   rx="2"
                   fill="var(--acc)"
                   opacity="0.14"
@@ -1145,19 +1265,19 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                   x1={0}
                   y1={22}
                   x2={0}
-                  y2={450}
+                  y2={deckGeom.tableH - 22}
                   stroke="var(--acc)"
                   strokeWidth="1.25"
                   opacity="0.52"
                 />
                 {/* Top & bottom carriage sliders riding the X rails */}
                 <rect x={-7} y={19} width="14" height="7" rx="2" fill="var(--acc)" opacity="0.65" />
-                <rect x={-7} y={446} width="14" height="7" rx="2" fill="var(--acc)" opacity="0.65" />
+                <rect x={-7} y={deckGeom.tableH - 26} width="14" height="7" rx="2" fill="var(--acc)" opacity="0.65" />
               </g>
               <line
                 x1={16}
                 y1={headY}
-                x2={SVG_W - 16}
+                x2={deckGeom.tableW - 16}
                 y2={headY}
                 stroke="var(--acc)"
                 strokeWidth="0.85"
@@ -1268,7 +1388,7 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                 strokeWidth="1"
                 strokeDasharray="3 3"
               />
-              <text x="210" y={traverseY - 4} textAnchor="end" fontSize="8" fill="var(--ok)">
+              <text x="210" y={traverseY - 11} textAnchor="end" fontSize="8" fill="var(--ok)">
                 Safe Traverse
               </text>
 
@@ -1318,7 +1438,7 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                   <text x="8" y={vesselFloorY + 3} fontSize="9" fontFamily="monospace" fill="var(--bad)">
                     Z={activeVessel.bottomZ}
                   </text>
-                  <text x="210" y={vesselFloorY + 12} textAnchor="end" fontSize="8" fill="var(--bad)">
+                  <text x="210" y={vesselFloorY + 15} textAnchor="end" fontSize="8" fill="var(--bad)">
                     Bottom Floor
                   </text>
                 </g>
@@ -1346,9 +1466,19 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                 ) : (
                   <rect x="103" y={Math.max(14, tipBottomY - 10)} width="14" height="8" rx="1.5" fill="#94a3b8" />
                 )}
-                {/* Current Z readout pointer */}
-                <line x1="118" y1={tipBottomY} x2="146" y2={tipBottomY} stroke="var(--fg)" strokeWidth="1" />
-                <text x="150" y={tipBottomY + 3} fontSize="9.5" fontFamily="monospace" fontWeight="700" fill="var(--fg)">
+                {/* Current Z readout pointer with clean backdrop so dashed lines never strike through text */}
+                <line x1="118" y1={tipBottomY} x2="136" y2={tipBottomY} stroke="var(--fg)" strokeWidth="1" />
+                <rect
+                  x="137"
+                  y={tipBottomY - 7}
+                  width="48"
+                  height="14"
+                  rx="3"
+                  fill="var(--bg)"
+                  stroke="var(--line)"
+                  strokeWidth="0.7"
+                />
+                <text x="161" y={tipBottomY + 3} textAnchor="middle" fontSize="9" fontFamily="monospace" fontWeight="700" fill="var(--fg)">
                   Z={currentZ}
                 </text>
               </g>

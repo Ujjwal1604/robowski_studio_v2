@@ -794,7 +794,7 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
   }, [ptSrcFmt.id, ptSrcFmt.defaultZ, ptSrcZ]);
 
   const singleHighSrcZRisk = useMemo(() => {
-    if (srcPlate > 2) return null;
+    if (srcPlate > 2 || !singleSrcFmt) return null;
     if (singleSrcFmt.id === 'default_54') {
       if (srcZ < 2145) {
         const minVolUl = Math.max(0, Math.round(volumeFromSurfaceHeight('vial', srcZ)));
@@ -818,16 +818,16 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
       };
     }
     return null;
-  }, [srcPlate, singleSrcFmt.id, singleSrcFmt.defaultZ, srcZ]);
+  }, [srcPlate, singleSrcFmt?.id, singleSrcFmt?.defaultZ, srcZ]);
 
   useEffect(() => {
     setPtHighZConfirmed(false);
     setPtConfirmStart(false);
-  }, [ptSrcZ, ptSrcFmt.id, ptSrcPlate]);
+  }, [ptSrcZ, ptSrcFmt?.id, ptSrcPlate]);
 
   useEffect(() => {
     setSingleHighZConfirmed(false);
-  }, [srcZ, singleSrcFmt.id, srcPlate]);
+  }, [srcZ, singleSrcFmt?.id, srcPlate]);
 
   const handleStartPlateTransfer = () => {
     if (ptPairs.length === 0) return;

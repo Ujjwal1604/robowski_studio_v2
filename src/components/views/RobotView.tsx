@@ -197,6 +197,8 @@ function formatCommandLabel(cmd: string): string {
     dispense: 'Dispensing liquid',
     transfer_liquid: 'Transferring liquid',
     plate_transfer_start: 'Starting plate transfer',
+    plate_transfer_pause: 'Pausing plate transfer',
+    plate_transfer_resume: 'Resuming plate transfer',
     plate_transfer_stop: 'Stopping plate transfer',
     native_dilute_start: 'Starting native dilution',
     native_dilute_stop: 'Stopping native dilution',
@@ -849,12 +851,24 @@ export const RobotView: React.FC = () => {
           setLastCmdResult(startRes);
           toast(startRes.humanMessage);
 
-          // Real-time physically animated gantry loop across well pairs
+          // Real-time physically animated gantry loop across well pairs (supports auto-pause on empty tip rack)
           const plateHooks = makeSimMotionHooks(() => sim.isPlateTransferStopRequested());
           void (async () => {
             const pairs = started.pairs!;
-            for (let idx = 0; idx < pairs.length; idx += 1) {
-              const { continueJob } = await sim.advancePlateTransferPairAsync(
+            let idx = 0;
+            while (idx < pairs.length) {
+              while (sim.isPlateTransferPaused() && !sim.isPlateTransferStopRequested() && !plateHooks.isAborted()) {
+                await new Promise((r) => window.setTimeout(r, 140));
+              }
+              if (sim.isPlateTransferStopRequested() || plateHooks.isAborted()) {
+                sim.finishPlateTransfer(
+                  'stopped',
+                  `[SIM] Stopped cleanly after ${sim.getHardwareSnapshot().plateTransfer?.completedWells ?? idx}/${pairs.length} wells.`
+                );
+                syncSimState();
+                return;
+              }
+              const { continueJob, pausedForTipRefill } = await sim.advancePlateTransferPairAsync(
                 pairs[idx],
                 idx,
                 pairs.length,
@@ -863,6 +877,11 @@ export const RobotView: React.FC = () => {
               );
               syncSimState();
               if (!continueJob) return;
+              if (pausedForTipRefill) {
+                // Stay on the exact same well index until user refills & clicks Resume (or stops)
+                continue;
+              }
+              idx += 1;
             }
             sim.finishPlateTransfer(
               'completed',
@@ -1300,6 +1319,8 @@ export const RobotView: React.FC = () => {
 
         const simInstantCmds = new Set([
           'emergency_stop',
+          'plate_transfer_pause',
+          'plate_transfer_resume',
           'plate_transfer_stop',
           'native_dilute_pause',
           'native_dilute_resume',

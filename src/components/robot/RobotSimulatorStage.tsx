@@ -41,6 +41,27 @@ function toSvgY(mmY: number): number {
   return 34 - mmY;
 }
 
+function isSaneDeckXY(xy: unknown): xy is [number, number] {
+  return (
+    Array.isArray(xy) &&
+    xy.length >= 2 &&
+    Number.isFinite(xy[0]) &&
+    Number.isFinite(xy[1]) &&
+    xy[0] >= -650 &&
+    xy[0] <= 60 &&
+    xy[1] >= -550 &&
+    xy[1] <= 60
+  );
+}
+
+interface PlateVisualGeom {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  svgPts: Array<[number, number]>;
+}
+
 function tipColor(tip: string): string {
   if (tip === '50ul') return '#0ea5e9';
   if (tip === '300ul') return '#f59e0b';
@@ -107,6 +128,142 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
 
   const headX = toSvgX(hw.currentXY?.[0] ?? 0);
   const headY = toSvgY(hw.currentXY?.[1] ?? 0);
+  const calCoords = snapshot.calibratedCoords ?? null;
+
+  // Compute exact 1:1 SVG positions & holder frames matching calibratedCoords / custom presets
+  const deckGeom = useMemo(() => {
+    const plates: Record<number, PlateVisualGeom> = {};
+    let minViewX = 0;
+    let minViewY = 0;
+    let maxViewX = SVG_W;
+    let maxViewY = SVG_H;
+    const includeRect = (rx: number, ry: number, rw: number, rh: number) => {
+      minViewX = Math.min(minViewX, rx - 14);
+      minViewY = Math.min(minViewY, ry - 14);
+      maxViewX = Math.max(maxViewX, rx + rw + 14);
+      maxViewY = Math.max(maxViewY, ry + rh + 14);
+    };
+
+    for (let pid = 0; pid <= 7; pid += 1) {
+      const fallbackBox = SIM_DECK_LAYOUT[`plate${pid}`] || SIM_DECK_LAYOUT.plate0;
+      const preset = pid <= 2 ? presetBySlot.get(pid) || null : null;
+      const calSlots = calCoords?.plates?.[String(pid)]?.slots;
+      const total =
+        pid <= 2
+          ? preset
+            ? preset.rows * preset.cols
+            : Array.isArray(calSlots) && calSlots.length > 0
+            ? calSlots.length
+            : 54
+          : pid <= 5
+          ? Array.isArray(calSlots) && calSlots.length > 0
+            ? calSlots.length
+            : 8
+          : Array.isArray(calSlots) && calSlots.length > 0
+          ? calSlots.length
+          : 2;
+
+      const rawPts: Array<[number, number]> = Array.from({ length: total }, (_, idx) =>
+        getDeckSlotXY(pid, idx, preset, calCoords)
+      );
+      const hasDynamicGeom =
+        (Boolean(preset) || Boolean(Array.isArray(calSlots) && calSlots.length > 0)) &&
+        rawPts.length > 0 &&
+        rawPts.every(isSaneDeckXY);
+
+      if (hasDynamicGeom) {
+        const svgPts: Array<[number, number]> = rawPts.map(([mx, my]) => [toSvgX(mx), toSvgY(my)]);
+        let minSx = Infinity;
+        let maxSx = -Infinity;
+        let minSy = Infinity;
+        let maxSy = -Infinity;
+        for (const [sx, sy] of svgPts) {
+          if (sx < minSx) minSx = sx;
+          if (sx > maxSx) maxSx = sx;
+          if (sy < minSy) minSy = sy;
+          if (sy > maxSy) maxSy = sy;
+        }
+        const padX = pid >= 6 ? 24 : pid >= 3 ? 14 : 9;
+        const padTop = pid >= 6 ? 36 : pid >= 3 ? 28 : 21;
+        const padBottom = pid >= 6 ? 22 : pid >= 3 ? 14 : 8;
+        const x = minSx - padX;
+        const y = minSy - padTop;
+        const w = Math.max(pid >= 6 ? 78 : 64, maxSx - minSx + padX * 2);
+        const h = Math.max(46, maxSy - minSy + padTop + padBottom);
+        plates[pid] = { x, y, w, h, svgPts };
+        includeRect(x, y, w, h);
+      } else {
+        const x = toSvgX(fallbackBox.x + fallbackBox.w);
+        const y = toSvgY(fallbackBox.y + fallbackBox.h);
+        const svgPts: Array<[number, number]> = rawPts.map(([mx, my]) => [toSvgX(mx), toSvgY(my)]);
+        plates[pid] = { x, y, w: fallbackBox.w, h: fallbackBox.h, svgPts };
+        includeRect(x, y, fallbackBox.w, fallbackBox.h);
+      }
+    }
+
+    const trashBox = SIM_DECK_LAYOUT.trash;
+    const trashCal = calCoords?.trash;
+    const trash = isSaneDeckXY(trashCal)
+      ? {
+          w: 96,
+          h: 72,
+          x: toSvgX(trashCal[0]) - 48,
+          y: toSvgY(trashCal[1]) - 41,
+        }
+      : {
+          w: trashBox.w,
+          h: trashBox.h,
+          x: toSvgX(trashBox.x + trashBox.w),
+          y: toSvgY(trashBox.y + trashBox.h),
+        };
+    includeRect(trash.x, trash.y, trash.w, trash.h);
+
+    const balBox = SIM_DECK_LAYOUT.balance;
+    const balCal = calCoords?.balance;
+    const balance = isSaneDeckXY(balCal)
+      ? {
+          w: balBox.w,
+          h: balBox.h,
+          x: toSvgX(balCal[0]) - balBox.w / 2,
+          y: toSvgY(balCal[1]) - (balBox.h / 2 + 4),
+        }
+      : {
+          w: balBox.w,
+          h: balBox.h,
+          x: toSvgX(balBox.x + balBox.w),
+          y: toSvgY(balBox.y + balBox.h),
+        };
+    includeRect(balance.x, balance.y, balance.w, balance.h);
+
+    const ndBox = SIM_DECK_LAYOUT.nanodrop;
+    const ndCal = calCoords?.nanodrop;
+    const nanodrop = isSaneDeckXY(ndCal)
+      ? {
+          w: ndBox.w,
+          h: ndBox.h,
+          x: toSvgX(ndCal[0]) - ndBox.w / 2,
+          y: toSvgY(ndCal[1]) - 74,
+        }
+      : {
+          w: ndBox.w,
+          h: ndBox.h,
+          x: toSvgX(ndBox.x + ndBox.w),
+          y: toSvgY(ndBox.y + ndBox.h),
+        };
+    includeRect(nanodrop.x, nanodrop.y, nanodrop.w, nanodrop.h);
+
+    includeRect(headX - 12, headY - 12, 24, 24);
+
+    return {
+      plates,
+      trash,
+      balance,
+      nanodrop,
+      viewBox: `${Math.floor(minViewX)} ${Math.floor(minViewY)} ${Math.ceil(maxViewX - minViewX)} ${Math.ceil(
+        maxViewY - minViewY
+      )}`,
+    };
+  }, [calCoords, presetBySlot, headX, headY]);
 
   // Z-axis cross-section mapping: Z=500 -> y=20, Z=2250 -> y=220
   const zToBarY = (z: number) => {
@@ -374,7 +531,7 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
             }}
           >
             <svg
-              viewBox={`0 0 ${SVG_W} ${SVG_H}`}
+              viewBox={deckGeom.viewBox}
               style={{ width: '100%', height: 'auto', display: 'block' }}
               role="img"
               aria-label="Top-down Robowski#2 breadboard simulation canvas matching physical hood layout"
@@ -576,16 +733,14 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
 
               {/* Tip Trash (Black box in Row 3 Col 3, right in front of 50 µL tips) */}
               {(() => {
-                const box = SIM_DECK_LAYOUT.trash;
-                const x = toSvgX(box.x + box.w);
-                const y = toSvgY(box.y + box.h);
+                const { x, y, w, h } = deckGeom.trash;
                 return (
                   <g>
                     <rect
                       x={x}
                       y={y}
-                      width={box.w}
-                      height={box.h}
+                      width={w}
+                      height={h}
                       rx="5"
                       fill="#1e293b"
                       fillOpacity="0.88"
@@ -595,8 +750,8 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                     <rect
                       x={x + 10}
                       y={y + 22}
-                      width={box.w - 20}
-                      height={box.h - 34}
+                      width={w - 20}
+                      height={h - 34}
                       rx="3"
                       fill="#0f172a"
                       stroke="#334155"
@@ -606,8 +761,8 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                       Tip Trash
                     </text>
                     <text
-                      x={x + box.w / 2}
-                      y={y + box.h / 2 + 8}
+                      x={x + w / 2}
+                      y={y + h / 2 + 8}
                       textAnchor="middle"
                       fontSize="8"
                       fontFamily="monospace"
@@ -621,20 +776,16 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
 
               {/* Right-Side Instruments: Analytical Balance (back-right) & NanoDrop 2000c (front-right) */}
               {(() => {
-                const bal = SIM_DECK_LAYOUT.balance;
-                const bx = toSvgX(bal.x + bal.w);
-                const by = toSvgY(bal.y + bal.h);
-                const nd = SIM_DECK_LAYOUT.nanodrop;
-                const nx = toSvgX(nd.x + nd.w);
-                const ny = toSvgY(nd.y + nd.h);
+                const { x: bx, y: by, w: bw, h: bh } = deckGeom.balance;
+                const { x: nx, y: ny, w: nw, h: nh } = deckGeom.nanodrop;
                 return (
                   <g>
                     {/* Analytical Balance (glass draft shield) */}
                     <rect
                       x={bx}
                       y={by}
-                      width={bal.w}
-                      height={bal.h}
+                      width={bw}
+                      height={bh}
                       rx="6"
                       fill="var(--soft)"
                       stroke="var(--line)"
@@ -643,8 +794,8 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                     <rect
                       x={bx + 8}
                       y={by + 20}
-                      width={bal.w - 16}
-                      height={bal.h - 32}
+                      width={bw - 16}
+                      height={bh - 32}
                       rx="4"
                       fill="#e0f2fe"
                       fillOpacity="0.22"
@@ -653,25 +804,25 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                       strokeDasharray="3 2"
                     />
                     <circle
-                      cx={bx + bal.w / 2}
-                      cy={by + bal.h / 2 + 4}
+                      cx={bx + bw / 2}
+                      cy={by + bh / 2 + 4}
                       r="18"
                       fill="var(--panel)"
                       stroke="var(--line)"
                       strokeWidth="1.2"
                     />
                     <circle
-                      cx={bx + bal.w / 2}
-                      cy={by + bal.h / 2 + 4}
+                      cx={bx + bw / 2}
+                      cy={by + bh / 2 + 4}
                       r="11"
                       fill="none"
                       stroke="var(--mut)"
                       strokeWidth="0.7"
                     />
-                    <text x={bx + bal.w / 2} y={by + 13} textAnchor="middle" fontSize="8.5" fontWeight="700" fill="var(--fg2)">
+                    <text x={bx + bw / 2} y={by + 13} textAnchor="middle" fontSize="8.5" fontWeight="700" fill="var(--fg2)">
                       Balance
                     </text>
-                    <text x={bx + bal.w / 2} y={by + bal.h - 4} textAnchor="middle" fontSize="7" fontFamily="monospace" fill="var(--mut)">
+                    <text x={bx + bw / 2} y={by + bh - 4} textAnchor="middle" fontSize="7" fontFamily="monospace" fill="var(--mut)">
                       DRAFT SHIELD
                     </text>
 
@@ -679,8 +830,8 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                     <rect
                       x={nx}
                       y={ny}
-                      width={nd.w}
-                      height={nd.h}
+                      width={nw}
+                      height={nh}
                       rx="7"
                       fill="var(--panel)"
                       stroke="var(--line)"
@@ -689,7 +840,7 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                     <rect
                       x={nx + 8}
                       y={ny + 22}
-                      width={nd.w - 16}
+                      width={nw - 16}
                       height="32"
                       rx="4"
                       fill="var(--soft)"
@@ -697,24 +848,24 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                       strokeWidth="0.9"
                     />
                     <circle
-                      cx={nx + nd.w / 2}
+                      cx={nx + nw / 2}
                       cy={ny + 74}
                       r="12"
                       fill="var(--soft)"
                       stroke="#38bdf8"
                       strokeWidth="1.4"
                     />
-                    <circle cx={nx + nd.w / 2} cy={ny + 74} r="3.5" fill="#0ea5e9" />
-                    <text x={nx + nd.w / 2} y={ny + 14} textAnchor="middle" fontSize="8.2" fontWeight="700" fill="var(--fg)">
+                    <circle cx={nx + nw / 2} cy={ny + 74} r="3.5" fill="#0ea5e9" />
+                    <text x={nx + nw / 2} y={ny + 14} textAnchor="middle" fontSize="8.2" fontWeight="700" fill="var(--fg)">
                       NanoDrop
                     </text>
-                    <text x={nx + nd.w / 2} y={ny + 41} textAnchor="middle" fontSize="7.2" fontFamily="monospace" fill="var(--mut)">
+                    <text x={nx + nw / 2} y={ny + 41} textAnchor="middle" fontSize="7.2" fontFamily="monospace" fill="var(--mut)">
                       ARM LID
                     </text>
-                    <text x={nx + nd.w / 2} y={ny + 102} textAnchor="middle" fontSize="7.2" fontFamily="monospace" fill="var(--mut)">
+                    <text x={nx + nw / 2} y={ny + 102} textAnchor="middle" fontSize="7.2" fontFamily="monospace" fill="var(--mut)">
                       PEDESTAL
                     </text>
-                    <text x={nx + nd.w / 2} y={ny + nd.h - 8} textAnchor="middle" fontSize="7" fontFamily="monospace" fill="#0284c7">
+                    <text x={nx + nw / 2} y={ny + nh - 8} textAnchor="middle" fontSize="7" fontFamily="monospace" fill="#0284c7">
                       2000c · UV-Vis
                     </text>
                   </g>
@@ -723,17 +874,16 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
 
               {/* Solvent Jars: Plate 6 (white/pink) & Plate 7 (yellow/red) */}
               {[6, 7].map((pid) => {
-                const box = SIM_DECK_LAYOUT[`plate${pid}`];
+                const g = deckGeom.plates[pid];
                 const pal = HOLDER_PALETTE[pid];
-                const x = toSvgX(box.x + box.w);
-                const y = toSvgY(box.y + box.h);
+                const { x, y, w, h, svgPts } = g;
                 return (
                   <g key={pid}>
                     <rect
                       x={x}
                       y={y}
-                      width={box.w}
-                      height={box.h}
+                      width={w}
+                      height={h}
                       rx="5"
                       fill="var(--panel)"
                       stroke={pal.border}
@@ -742,7 +892,7 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                     <rect
                       x={x + 1}
                       y={y + 1}
-                      width={box.w - 2}
+                      width={w - 2}
                       height="16"
                       rx="4"
                       fill={pal.headerBg}
@@ -750,10 +900,7 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                     <text x={x + 6} y={y + 12} fontSize="8.3" fontWeight="700" fill={pal.headerText}>
                       plate{pid} · Jars
                     </text>
-                    {[0, 1].map((slot) => {
-                      const [mx, my] = getDeckSlotXY(pid, slot);
-                      const cx = toSvgX(mx);
-                      const cy = toSvgY(my);
+                    {svgPts.map(([cx, cy], slot) => {
                       const c = snapshot.containers[`${pid}:${slot}`];
                       const vol = c?.volumeUl ?? 0;
                       const pct = c ? Math.min(1, vol / c.capacityUl) : 0;
@@ -801,17 +948,16 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
 
               {/* Stock Bottles: Plate 3 (blue/yellow), Plate 4 (red/green), Plate 5 (black/red) */}
               {[3, 4, 5].map((pid) => {
-                const box = SIM_DECK_LAYOUT[`plate${pid}`];
+                const g = deckGeom.plates[pid];
                 const pal = HOLDER_PALETTE[pid];
-                const x = toSvgX(box.x + box.w);
-                const y = toSvgY(box.y + box.h);
+                const { x, y, w, h, svgPts } = g;
                 return (
                   <g key={pid}>
                     <rect
                       x={x}
                       y={y}
-                      width={box.w}
-                      height={box.h}
+                      width={w}
+                      height={h}
                       rx="5"
                       fill="var(--panel)"
                       stroke={pal.border}
@@ -820,7 +966,7 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                     <rect
                       x={x + 1}
                       y={y + 1}
-                      width={box.w - 2}
+                      width={w - 2}
                       height="16"
                       rx="4"
                       fill={pal.headerBg}
@@ -828,10 +974,7 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                     <text x={x + 6} y={y + 12} fontSize="8.3" fontWeight="700" fill={pal.headerText}>
                       plate{pid} · Bottles
                     </text>
-                    {Array.from({ length: 8 }, (_, slot) => {
-                      const [mx, my] = getDeckSlotXY(pid, slot);
-                      const cx = toSvgX(mx);
-                      const cy = toSvgY(my);
+                    {svgPts.map(([cx, cy], slot) => {
                       const c = snapshot.containers[`${pid}:${slot}`];
                       const vol = c?.volumeUl ?? 0;
                       const pct = c ? Math.min(1, vol / Math.max(1, c.initialVolumeUl || 20000)) : 0;
@@ -880,14 +1023,13 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
 
               {/* Reaction / Custom Plates: Plate 0 (green #0), Plate 1 (red #1), Plate 2 (red #2) */}
               {[0, 1, 2].map((pid) => {
-                const box = SIM_DECK_LAYOUT[`plate${pid}`];
+                const g = deckGeom.plates[pid];
                 const pal = HOLDER_PALETTE[pid];
                 const preset = presetBySlot.get(pid) || null;
                 const rows = preset ? preset.rows : 6;
                 const cols = preset ? preset.cols : 9;
-                const total = rows * cols;
-                const x = toSvgX(box.x + box.w);
-                const y = toSvgY(box.y + box.h);
+                const total = g.svgPts.length;
+                const { x, y, w, h, svgPts } = g;
                 const rWell = total >= 96 ? 2.2 : 3.4;
 
                 return (
@@ -895,8 +1037,8 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                     <rect
                       x={x}
                       y={y}
-                      width={box.w}
-                      height={box.h}
+                      width={w}
+                      height={h}
                       rx="5"
                       fill="var(--panel)"
                       stroke={pal.border}
@@ -905,7 +1047,7 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                     <rect
                       x={x + 1}
                       y={y + 1}
-                      width={box.w - 2}
+                      width={w - 2}
                       height="15"
                       rx="4"
                       fill={pal.headerBg}
@@ -928,25 +1070,14 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                       </>
                     )}
                     <text x={x + 19} y={y + 11.5} fontSize="8" fontWeight="700" fill={pal.headerText}>
-                      plate{pid} · {preset ? `${rows}×${cols}` : '54 vials'}
+                      plate{pid} · {preset ? `${rows}×${cols}` : `${total} vials`}
                     </text>
-                    {Array.from({ length: total }, (_, idx) => {
-                      const [mx, my] = getDeckSlotXY(pid, idx, preset);
-                      // If preset uses custom real-world coords outside the box, fall back cleanly inside box
-                      const inside =
-                        !preset && mx >= box.x - 2 && mx <= box.x + box.w + 2 && my >= box.y - 2 && my <= box.y + box.h + 2;
-                      const r = Math.floor(idx / cols);
-                      const col = idx % cols;
-                      const wx = inside
-                        ? toSvgX(mx)
-                        : x + 10 + (cols > 1 ? (col / (cols - 1)) * (box.w - 20) : 0);
-                      const wy = inside
-                        ? toSvgY(my)
-                        : y + 21 + (rows > 1 ? (r / (rows - 1)) * (box.h - 29) : 0);
+                    {svgPts.map(([wx, wy], idx) => {
                       const c = snapshot.containers[`${pid}:${idx}`];
                       const vol = c?.volumeUl ?? 0;
                       const overflow = c ? vol > c.capacityUl : false;
                       const isSel = activeKey === `${pid}:${idx}`;
+                      const isA1 = idx === 0;
                       return (
                         <circle
                           key={idx}
@@ -963,11 +1094,11 @@ export const RobotSimulatorStage: React.FC<RobotSimulatorStageProps> = ({
                               : 'var(--bg)'
                           }
                           fillOpacity={vol > 0 ? Math.min(0.95, 0.35 + (vol / Math.max(1, c?.capacityUl || 1000)) * 0.65) : 1}
-                          stroke={isSel ? 'var(--acc)' : 'var(--line)'}
-                          strokeWidth={isSel ? '1.5' : '0.6'}
+                          stroke={isSel ? 'var(--acc)' : isA1 ? pal.border : 'var(--line)'}
+                          strokeWidth={isSel ? '1.5' : isA1 ? '1.15' : '0.6'}
                         >
                           <title>
-                            plate{pid} {formatSimWellName(idx, cols)} (#{idx}): {Math.round(vol)} µL
+                            plate{pid} {formatSimWellName(idx, cols)} (#{idx}){isA1 ? ' · Origin A1' : ''}: {Math.round(vol)} µL
                           </title>
                         </circle>
                       );

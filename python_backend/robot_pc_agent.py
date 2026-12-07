@@ -481,6 +481,7 @@ class RobotPcAgent:
         self._hw_lock = threading.Lock()
         self._emergency_stop_flag = threading.Event()
         self._plate_transfer_stop = threading.Event()
+        self._plate_transfer_pause = threading.Event()
         self._plate_transfer_thread: Optional[threading.Thread] = None
         self._native_dilution_stop = threading.Event()
         self._native_dilution_pause = threading.Event()
@@ -3661,6 +3662,7 @@ class RobotPcAgent:
         """
         self._emergency_stop_flag.set()
         self._plate_transfer_stop.set()
+        self._plate_transfer_pause.clear()
         self._native_dilution_stop.set()
         self._native_dilution_pause.clear()
         self._native_reaction_stop.set()
@@ -3885,11 +3887,98 @@ class RobotPcAgent:
         if cmd == "disconnect_hardware":
             return self.force_disconnect_hardware(cmd_id)
 
-        # Handle plate transfer graceful stop immediately even while transfer worker is active
+        # Handle plate transfer pause, resume (with optional atomic tip rack refill), and stop immediately
+        if cmd == "plate_transfer_pause":
+            job = self.hw.get("plateTransfer")
+            if isinstance(job, dict) and job.get("active"):
+                self._plate_transfer_pause.set()
+                job["state"] = "paused"
+                job["pauseReason"] = "user"
+                job["message"] = "Pause requested — pausing safely after current well..."
+                return {
+                    "commandId": cmd_id,
+                    "ok": True,
+                    "executed": True,
+                    "command": cmd,
+                    "humanMessage": "Plate transfer paused — click Resume when ready to continue.",
+                    "data": {"plateTransfer": copy.deepcopy(job)},
+                    "hardware": self._hardware_snapshot(),
+                }
+            return {
+                "commandId": cmd_id,
+                "ok": True,
+                "executed": True,
+                "command": cmd,
+                "humanMessage": "No plate-to-plate transfer is running right now.",
+                "hardware": self._hardware_snapshot(),
+            }
+
+        if cmd == "plate_transfer_resume":
+            job = self.hw.get("plateTransfer")
+            reload_tt = str(params.get("reload_tip_type", "") or "").strip()
+            refilled_msg = ""
+            reloaded_racks: Optional[List[Dict[str, Any]]] = None
+            if reload_tt in {"50ul", "300ul", "1000ul"}:
+                try:
+                    brb_live = self.hw.get("brb")
+                    if brb_live is not None and hasattr(brb_live, "load_new_tip_rack"):
+                        brb_live.load_new_tip_rack(reload_tt)
+                    else:
+                        rack_path = self._find_tip_rack_json(self._data_dir())
+                        if rack_path is not None:
+                            rack_data = json.loads(rack_path.read_text(encoding="utf-8"))
+                            if reload_tt in rack_data:
+                                for tip in rack_data[reload_tt]["tips"]:
+                                    tip["exists"] = True
+                                rack_path.write_text(json.dumps(rack_data, ensure_ascii=False, indent=4), encoding="utf-8")
+                    self._disk_scan_cache_mono = 0.0
+                    reloaded_racks = self._read_tip_racks(self._data_dir())
+                    refilled_msg = f"Refilled {reload_tt.replace('ul', ' µL')} tip rack (96/96) and "
+                except Exception as exc:
+                    return {
+                        "commandId": cmd_id,
+                        "ok": False,
+                        "executed": False,
+                        "command": cmd,
+                        "humanMessage": f"Could not reset {reload_tt.replace('ul', ' µL')} tip rack: {exc}",
+                        "error": str(exc),
+                        "hardware": self._hardware_snapshot(),
+                    }
+            if isinstance(job, dict) and job.get("active"):
+                self._plate_transfer_pause.clear()
+                job["state"] = "running"
+                job["pauseReason"] = None
+                job["waitingTipType"] = None
+                job["message"] = f"{refilled_msg}resuming plate transfer..."
+                data_out: Dict[str, Any] = {"plateTransfer": copy.deepcopy(job)}
+                if reloaded_racks is not None:
+                    data_out["tipRacks"] = reloaded_racks
+                return {
+                    "commandId": cmd_id,
+                    "ok": True,
+                    "executed": True,
+                    "command": cmd,
+                    "humanMessage": f"{refilled_msg}resumed plate-to-plate transfer." if refilled_msg else "Resumed plate-to-plate transfer.",
+                    "data": data_out,
+                    "hardware": self._hardware_snapshot(),
+                }
+            return {
+                "commandId": cmd_id,
+                "ok": True,
+                "executed": True,
+                "command": cmd,
+                "humanMessage": (
+                    f"{refilled_msg}no paused plate transfer to resume." if refilled_msg else "No paused plate-to-plate transfer to resume."
+                ),
+                **({"data": {"tipRacks": reloaded_racks}} if reloaded_racks is not None else {}),
+                "hardware": self._hardware_snapshot(),
+            }
+
         if cmd == "plate_transfer_stop":
             job = self.hw.get("plateTransfer")
             if isinstance(job, dict) and job.get("active"):
                 self._plate_transfer_stop.set()
+                self._plate_transfer_pause.clear()
                 job["message"] = "Stop requested — finishing current vial cleanly before halting..."
                 return {
                     "commandId": cmd_id,
@@ -4965,9 +5054,12 @@ class RobotPcAgent:
 
                     pt_cp_config = {k: v for k, v in params.items() if not k.startswith("_")}
                     self._plate_transfer_stop.clear()
+                    self._plate_transfer_pause.clear()
                     job_state: Dict[str, Any] = {
                         "active": True,
                         "state": "running",
+                        "pauseReason": None,
+                        "waitingTipType": None,
                         "srcPlate": src_plate,
                         "dstPlate": dst_plate,
                         "srcPresetId": src_preset_id,
@@ -5024,10 +5116,68 @@ class RobotPcAgent:
                         lc_idx = self._resolve_liquid_class_index(solvent, tip_type)
                         max_tip_vol = int(tip_type[:-2])
                         mix_vol_01 = min(int(round(vol_ul)), max_tip_vol) * 10 if mix_after else 0
+
+                        def _tip_remaining(tt: str) -> int:
+                            if self.simulate:
+                                return 96
+                            for rk in self._read_tip_racks(data_dir):
+                                if rk.get("tipType") == tt:
+                                    return int(rk.get("remaining", 0))
+                            return 96
+
+                        def _wait_if_paused_or_tips_empty(need_tip: bool, next_lbl: str) -> bool:
+                            """Returns False if stopped/emergency-stopped while paused, True when safe to continue."""
+                            lbl_tip = tip_type.replace("ul", " µL")
+                            while True:
+                                if self._plate_transfer_stop.is_set() or self._emergency_stop_flag.is_set():
+                                    return False
+                                if self._plate_transfer_pause.is_set():
+                                    try:
+                                        zm.move_zeus_to_traverse_height()
+                                    except Exception:
+                                        pass
+                                    job_state["state"] = "paused"
+                                    if not job_state.get("pauseReason"):
+                                        job_state["pauseReason"] = "user"
+                                    _save_pt_cp("paused", next_lbl)
+                                    while self._plate_transfer_pause.is_set():
+                                        if self._plate_transfer_stop.is_set() or self._emergency_stop_flag.is_set():
+                                            return False
+                                        self.hw["lastActivityMono"] = time.monotonic()
+                                        time.sleep(0.15)
+                                    job_state["state"] = "running"
+                                    job_state["pauseReason"] = None
+                                    job_state["waitingTipType"] = None
+                                    _save_pt_cp("running", next_lbl)
+                                    continue
+                                if need_tip and _tip_remaining(tip_type) <= 0:
+                                    try:
+                                        zm.move_zeus_to_traverse_height()
+                                    except Exception:
+                                        pass
+                                    self._plate_transfer_pause.set()
+                                    job_state["state"] = "paused"
+                                    job_state["pauseReason"] = "tip_rack_empty"
+                                    job_state["waitingTipType"] = tip_type
+                                    job_state["message"] = (
+                                        f"Paused safely — {lbl_tip} tip rack is empty "
+                                        f"({job_state['completedWells']} of {len(pairs)} wells done). "
+                                        f"Refill the {lbl_tip} rack and click 'Refill & Resume'."
+                                    )
+                                    _save_pt_cp("paused", next_lbl)
+                                    self._push_micro_step(f"Paused — waiting for {lbl_tip} tip rack refill", force=True)
+                                    continue
+                                return True
+
                         try:
                             if not change_tip_each:
-                                if self._plate_transfer_stop.is_set() or self._emergency_stop_flag.is_set():
+                                first_code = _format_well_name(remaining_pairs[0][0], src_cols)
+                                cur_tip = getattr(zm, "tip_on_zeus", "") or ""
+                                need_init_tip = (not cur_tip and not self._tip_currently_attached(zm)) or (cur_tip != tip_type)
+                                if not _wait_if_paused_or_tips_empty(need_init_tip, first_code):
                                     job_state["state"] = "stopped"
+                                    job_state["pauseReason"] = None
+                                    job_state["waitingTipType"] = None
                                     job_state["message"] = "Stopped before first well."
                                     _save_pt_cp("stopped")
                                     return
@@ -5039,17 +5189,20 @@ class RobotPcAgent:
                                 self.hw["currentTip"] = tip_type
 
                             for idx_i, pair in enumerate(remaining_pairs):
-                                if self._plate_transfer_stop.is_set() or self._emergency_stop_flag.is_set():
-                                    job_state["state"] = "stopped"
-                                    job_state["message"] = (
-                                        f"Stopped after {job_state['completedWells']} of {len(pairs)} wells."
-                                    )
-                                    _save_pt_cp("stopped", _format_well_name(pair[0], src_cols))
-                                    break
-
                                 src_w, dst_w = pair[0], pair[1]
                                 src_code = _format_well_name(src_w, src_cols)
                                 dst_code = _format_well_name(dst_w, dst_cols)
+
+                                if not _wait_if_paused_or_tips_empty(change_tip_each, src_code):
+                                    job_state["state"] = "stopped"
+                                    job_state["pauseReason"] = None
+                                    job_state["waitingTipType"] = None
+                                    job_state["message"] = (
+                                        f"Stopped after {job_state['completedWells']} of {len(pairs)} wells."
+                                    )
+                                    _save_pt_cp("stopped", src_code)
+                                    break
+
                                 job_state["currentWell"] = src_w
                                 job_state["currentPair"] = [src_w, dst_w]
                                 job_state["message"] = (

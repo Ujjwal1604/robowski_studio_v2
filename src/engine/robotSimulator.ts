@@ -142,6 +142,7 @@ export interface SimSnapshot {
   calibratedSyncActive: boolean;
   calibratedSyncRobot?: string | null;
   calibratedSyncSource?: 'live' | 'cached' | null;
+  calibratedCoords?: RobotCalibratedDeckCoords | null;
 }
 
 export const SIM_ALLOWED_SOLVENTS = new Set([
@@ -183,6 +184,8 @@ const COMMANDS_ALLOWED_WITHOUT_HOMING = new Set([
   'mark_tips_used',
   'save_plate_preset',
   'delete_plate_preset',
+  'plate_transfer_pause',
+  'plate_transfer_resume',
   'plate_transfer_stop',
   'native_dilute_pause',
   'native_dilute_resume',
@@ -399,6 +402,7 @@ export class RobotSimulator {
   private platePresets: RobotPlatePreset[] = [];
   private plateTransfer: RobotPlateTransferState | null = null;
   private plateTransferStopRequested = false;
+  private plateTransferPaused = false;
   private nativeDilution: RobotNativeDilutionState | null = null;
   private nativeDilutionStopRequested = false;
   private nativeDilutionPaused = false;
@@ -940,6 +944,7 @@ export class RobotSimulator {
       calibratedSyncActive: Boolean(this.calibratedCoords && Object.keys(this.calibratedCoords.plates || {}).length > 0),
       calibratedSyncRobot: this.calibratedCoords?.robotName ?? null,
       calibratedSyncSource: this.calibratedCoords?.source ?? null,
+      calibratedCoords: this.calibratedCoords,
     };
   }
 
@@ -1888,11 +1893,60 @@ export class RobotSimulator {
       return this.requestEmergencyStop();
     }
 
+    if (command === 'plate_transfer_pause') {
+      if (this.plateTransfer && this.plateTransfer.active) {
+        this.plateTransferPaused = true;
+        this.plateTransfer = {
+          ...this.plateTransfer,
+          state: 'paused',
+          pauseReason: this.plateTransfer.pauseReason || 'user',
+          message: '[SIM] Paused safely — click Resume when ready to continue.',
+        };
+        this.pushLog('warning', command, 'Paused virtual plate transfer.');
+        return this.cmdRes(true, true, command, '[SIM] Plate transfer paused.');
+      }
+      return this.cmdRes(true, true, command, '[SIM] No plate transfer is currently running.');
+    }
+
+    if (command === 'plate_transfer_resume') {
+      const reloadTt = String(params.reload_tip_type || '').trim();
+      let refilledPrefix = '';
+      if (reloadTt === '50ul' || reloadTt === '300ul' || reloadTt === '1000ul') {
+        this.tipRacks[reloadTt] = TIP_RACK_CAPACITY;
+        refilledPrefix = `Refilled ${reloadTt.replace('ul', ' µL')} tip rack (${TIP_RACK_CAPACITY}/${TIP_RACK_CAPACITY}) and `;
+        this.pushLog('ok', 'reload_tip_rack', `Reset ${reloadTt.replace('ul', ' µL')} tip rack to ${TIP_RACK_CAPACITY}/${TIP_RACK_CAPACITY}.`);
+      }
+      if (this.plateTransfer && this.plateTransfer.active) {
+        this.plateTransferPaused = false;
+        this.plateTransfer = {
+          ...this.plateTransfer,
+          state: 'running',
+          pauseReason: null,
+          waitingTipType: null,
+          message: `[SIM] ${refilledPrefix}resuming virtual plate transfer…`,
+        };
+        this.pushLog('ok', command, `${refilledPrefix}resumed virtual plate transfer.`);
+        return this.cmdRes(true, true, command, `[SIM] ${refilledPrefix}resumed plate transfer.`, {
+          data: { tipRacks: this.getTipRackStatuses() },
+        });
+      }
+      return this.cmdRes(
+        true,
+        true,
+        command,
+        refilledPrefix ? `[SIM] ${refilledPrefix}no paused plate transfer to resume.` : '[SIM] No paused plate transfer to resume.',
+        refilledPrefix ? { data: { tipRacks: this.getTipRackStatuses() } } : undefined
+      );
+    }
+
     if (command === 'plate_transfer_stop') {
       if (this.plateTransfer && this.plateTransfer.active) {
         this.plateTransferStopRequested = true;
+        this.plateTransferPaused = false;
         this.plateTransfer = {
           ...this.plateTransfer,
+          pauseReason: null,
+          waitingTipType: null,
           message: 'Stop requested — finishing current virtual well cleanly…',
         };
         this.pushLog('warning', command, 'Graceful stop requested for virtual plate transfer.');
@@ -2433,6 +2487,8 @@ export class RobotSimulator {
     // Non-motion / immediate control commands run synchronously
     const instantCommands = new Set([
       'emergency_stop',
+      'plate_transfer_pause',
+      'plate_transfer_resume',
       'plate_transfer_stop',
       'native_dilute_pause',
       'native_dilute_resume',
@@ -2793,11 +2849,14 @@ export class RobotSimulator {
     }
 
     this.plateTransferStopRequested = false;
+    this.plateTransferPaused = false;
     this.emergencyStopped = false;
     this.busy = true;
     this.plateTransfer = {
       active: true,
       state: 'running',
+      pauseReason: null,
+      waitingTipType: null,
       srcPlate,
       dstPlate,
       srcPresetId: params.src_preset_id || 'default_54',
@@ -2899,13 +2958,17 @@ export class RobotSimulator {
     }
   }
 
+  public isPlateTransferPaused(): boolean {
+    return this.plateTransferPaused;
+  }
+
   public async advancePlateTransferPairAsync(
     pair: [number, number],
     idx: number,
     total: number,
     config: any,
     hooks?: SimMotionHooks
-  ): Promise<{ continueJob: boolean }> {
+  ): Promise<{ continueJob: boolean; pausedForTipRefill?: boolean }> {
     if (!this.plateTransfer) return { continueJob: false };
     if (this.isPlateTransferStopRequested() || this.emergencyStopped) {
       this.finishPlateTransfer('stopped', `Stopped cleanly after ${this.plateTransfer.completedWells}/${total} wells.`);
@@ -2913,8 +2976,51 @@ export class RobotSimulator {
       return { continueJob: false };
     }
     const [sw, dw] = pair;
+    const tipType = config.tipType as '50ul' | '300ul' | '1000ul';
+    const needsNewTip =
+      Boolean(config.changeTipEachVial) ||
+      (idx === 0 && (!this.currentTip || this.currentTip !== tipType)) ||
+      !this.currentTip;
+
+    if (needsNewTip && this.tipRacks[tipType] <= 0) {
+      const prof = robotProfileForHood(this.hood);
+      await this.animateZTo(prof.traverseZ, hooks);
+      this.activeLiquidPhase = 'idle';
+      const tipLbl = tipType.replace('ul', ' µL');
+      this.plateTransferPaused = true;
+      this.plateTransfer = {
+        ...this.plateTransfer,
+        state: 'paused',
+        pauseReason: 'tip_rack_empty',
+        waitingTipType: tipType,
+        currentWell: sw,
+        currentPair: [sw, dw],
+        message: `[SIM] Paused safely — ${tipLbl} tip rack is empty (${this.plateTransfer.completedWells}/${total} wells done). Refill the rack and click 'Refill & Resume'.`,
+      };
+      this.simCheckpoints.plate_transfer = {
+        jobType: 'plate_transfer',
+        title: `plate${config.srcPlate} → plate${config.dstPlate}`,
+        state: 'paused',
+        completedSteps: this.plateTransfer.completedWells,
+        totalSteps: this.plateTransfer.totalWells,
+        skippedSteps: 0,
+        updatedAt: new Date().toISOString(),
+        summary: `Waiting for ${tipLbl} tip rack refill (${this.plateTransfer.completedWells}/${this.plateTransfer.totalWells} wells)`,
+        nextStepLabel: `Well #${idx + 1}/${total}`,
+      };
+      this.pushLog(
+        'warning',
+        'plate_transfer_pause',
+        `Auto-paused after ${this.plateTransfer.completedWells}/${total} wells — ${tipLbl} tip rack empty. Refill and click Refill & Resume.`
+      );
+      hooks?.onFrame();
+      return { continueJob: true, pausedForTipRefill: true };
+    }
+
     this.plateTransfer.currentWell = sw;
     this.plateTransfer.currentPair = [sw, dw];
+    this.plateTransfer.pauseReason = null;
+    this.plateTransfer.waitingTipType = null;
     this.plateTransfer.message = `[SIM] Transferring well ${idx + 1}/${total} (P${config.srcPlate}:#${sw} → P${config.dstPlate}:#${dw})…`;
     hooks?.onFrame();
 

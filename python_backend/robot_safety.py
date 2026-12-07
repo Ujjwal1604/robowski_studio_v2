@@ -48,6 +48,8 @@ ALLOWED_COMMANDS = frozenset(
         "check_liquid_level",
         "single_transfer",
         "plate_transfer_start",
+        "plate_transfer_pause",
+        "plate_transfer_resume",
         "plate_transfer_stop",
         "native_dilute_start",
         "native_dilute_pause",
@@ -105,6 +107,8 @@ COMMANDS_ALLOWED_WITHOUT_HOMING = frozenset(
         "mark_tips_used",
         "save_plate_preset",
         "delete_plate_preset",
+        "plate_transfer_pause",
+        "plate_transfer_resume",
         "plate_transfer_stop",
         "native_dilute_pause",
         "native_dilute_resume",
@@ -895,6 +899,13 @@ def validate_robot_command_params(
                 "drop_tip_at_end": bool(p.get("drop_tip_at_end", True)),
             }
         )
+
+    if cmd == "plate_transfer_resume":
+        reload_tt = str(p.get("reload_tip_type", "") or "").strip()
+        if reload_tt and reload_tt not in ALLOWED_TIP_TYPES:
+            raise ValueError("reload_tip_type must be '50ul', '300ul', or '1000ul'.")
+        if reload_tt:
+            clean["reload_tip_type"] = reload_tt
 
     if cmd == "save_plate_preset":
         norm = normalize_plate_preset(p)
@@ -1729,6 +1740,8 @@ _COMMAND_DISPLAY_NAMES: Dict[str, str] = {
     "read_instrument_status": "Read Zeus Status",
     "single_transfer": "Quick Transfer",
     "plate_transfer_start": "Plate Transfer",
+    "plate_transfer_pause": "Pause Plate Transfer",
+    "plate_transfer_resume": "Resume Plate Transfer",
     "native_dilute_start": "Native Diluter",
     "inspect_reaction_xlsx": "Inspect Reaction Workbook",
     "native_reaction_start": "Native Reaction Runner",

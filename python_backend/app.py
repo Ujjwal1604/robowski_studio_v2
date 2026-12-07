@@ -3009,6 +3009,16 @@ def _command_snippet(cmd: str, p: Dict[str, Any]) -> tuple[str, str]:
             f"Plate-to-plate transfer: {count} wells ({vol:g} µL {solv}) plate{sp} → plate{dp}",
             f"# Plate-to-plate transfer: {count} wells, {vol:g} uL {solv}, plate{sp} -> plate{dp}\n# Supports 54-vial, 96-well, 24-well & custom calibrated formats",
         )
+    if cmd == "plate_transfer_pause":
+        return ("Pause plate-to-plate transfer safely after current well", "# Pause signal sent to active plate-to-plate transfer loop")
+    if cmd == "plate_transfer_resume":
+        rtt = str(p.get("reload_tip_type", "") or "").strip()
+        if rtt:
+            return (
+                f"Refill {rtt.replace('ul', ' µL')} tip rack & resume plate transfer",
+                f"brb.load_new_tip_rack('{rtt}')\n# Resume paused plate-to-plate transfer",
+            )
+        return ("Resume paused plate-to-plate transfer", "# Resume signal sent to paused plate-to-plate transfer loop")
     if cmd == "plate_transfer_stop":
         return ("Stop plate-to-plate transfer cleanly after current vial", "# Stop signal sent to active plate-to-plate transfer loop")
     if cmd == "native_dilute_start":
@@ -3344,6 +3354,8 @@ def api_robot_command(req: RobotCommandRequest, request: Request) -> Dict[str, A
         is_stop_cmd = cmd in {
             "emergency_stop",
             "disconnect_hardware",
+            "plate_transfer_pause",
+            "plate_transfer_resume",
             "plate_transfer_stop",
             "native_dilute_stop",
             "native_dilute_pause",

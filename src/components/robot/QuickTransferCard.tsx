@@ -8,6 +8,7 @@ import {
   Droplets,
   FlaskConical,
   Grid3X3,
+  Pause,
   Play,
   RotateCcw,
   Square,
@@ -1401,12 +1402,16 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                 background:
                   ptJob.state === 'error'
                     ? 'color-mix(in srgb, var(--bad) 10%, var(--panel))'
+                    : ptJob.state === 'paused'
+                    ? 'color-mix(in srgb, var(--warn) 14%, var(--panel))'
                     : ptJob.state === 'completed'
                     ? 'color-mix(in srgb, var(--ok) 10%, var(--panel))'
                     : 'color-mix(in srgb, var(--acc) 10%, var(--panel))',
                 border: `1px solid ${
                   ptJob.state === 'error'
                     ? 'var(--bad)'
+                    : ptJob.state === 'paused'
+                    ? 'var(--warn)'
                     : ptJob.state === 'completed'
                     ? 'var(--ok)'
                     : 'var(--acc)'
@@ -1428,6 +1433,8 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                     <CheckCircle2 size={15} style={{ color: 'var(--ok)' }} />
                   ) : ptJob.state === 'error' ? (
                     <AlertTriangle size={15} style={{ color: 'var(--bad)' }} />
+                  ) : ptJob.state === 'paused' ? (
+                    <AlertTriangle size={15} style={{ color: 'var(--warn)' }} />
                   ) : (
                     <FlaskConical size={15} style={{ color: 'var(--acc)' }} />
                   )}
@@ -1439,23 +1446,104 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                     {ptJob.completedWells} / {ptJob.totalWells} wells
                   </span>
                   {ptActive ? (
-                    <button
-                      type="button"
-                      className="btn sm"
-                      onClick={() => onRunCommand('plate_transfer_stop')}
-                      style={{
-                        background: 'var(--bad)',
-                        color: '#ffffff',
-                        borderColor: 'var(--bad)',
-                        fontWeight: 700,
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '5px',
-                      }}
-                    >
-                      <Square size={12} />
-                      <span>Stop After Current Well</span>
-                    </button>
+                    ptJob.state === 'paused' ? (
+                      <>
+                        {ptJob.pauseReason === 'tip_rack_empty' ? (
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() =>
+                              onRunCommand('plate_transfer_resume', {
+                                reload_tip_type: ptJob.waitingTipType || ptJob.tipType,
+                              })
+                            }
+                            style={{
+                              background: 'var(--ok)',
+                              color: '#ffffff',
+                              borderColor: 'var(--ok)',
+                              fontWeight: 700,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '5px',
+                            }}
+                          >
+                            <Play size={12} />
+                            <span>
+                              Refill {(ptJob.waitingTipType || ptJob.tipType).replace('ul', ' µL')} Rack &amp; Resume
+                            </span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => onRunCommand('plate_transfer_resume', {})}
+                            style={{
+                              background: 'var(--ok)',
+                              color: '#ffffff',
+                              borderColor: 'var(--ok)',
+                              fontWeight: 700,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '5px',
+                            }}
+                          >
+                            <Play size={12} />
+                            <span>Resume Transfer</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => onRunCommand('plate_transfer_stop')}
+                          style={{
+                            background: 'var(--bad)',
+                            color: '#ffffff',
+                            borderColor: 'var(--bad)',
+                            fontWeight: 700,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '5px',
+                          }}
+                        >
+                          <Square size={12} />
+                          <span>Stop</span>
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => onRunCommand('plate_transfer_pause')}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '5px',
+                            fontWeight: 600,
+                          }}
+                        >
+                          <Pause size={12} />
+                          <span>Pause</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => onRunCommand('plate_transfer_stop')}
+                          style={{
+                            background: 'var(--bad)',
+                            color: '#ffffff',
+                            borderColor: 'var(--bad)',
+                            fontWeight: 700,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '5px',
+                          }}
+                        >
+                          <Square size={12} />
+                          <span>Stop After Current Well</span>
+                        </button>
+                      </>
+                    )
                   ) : (
                     ptRemainingUnfinished > 0 && (
                       <button
@@ -1471,6 +1559,33 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                   )}
                 </div>
               </div>
+
+              {/* Explicit Refill Action Prompt when paused for empty tip rack */}
+              {ptActive && ptJob.state === 'paused' && ptJob.pauseReason === 'tip_rack_empty' && (
+                <div
+                  style={{
+                    marginBottom: '8px',
+                    padding: '8px 10px',
+                    borderRadius: '6px',
+                    background: 'var(--panel)',
+                    border: '1px solid var(--warn)',
+                    fontSize: '12px',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: '10px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span>
+                    <strong>Action needed:</strong> The{' '}
+                    <strong>{(ptJob.waitingTipType || ptJob.tipType).replace('ul', ' µL')}</strong> tip rack is empty
+                    (Zeus is safely raised at traverse height). Replace with a full box on the deck, then click{' '}
+                    <strong>Refill &amp; Resume</strong> to finish the remaining{' '}
+                    <strong>{Math.max(1, ptJob.totalWells - ptJob.completedWells)}</strong> well(s).
+                  </span>
+                </div>
+              )}
 
               <div
                 style={{
@@ -1492,6 +1607,8 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                     background:
                       ptJob.state === 'error'
                         ? 'var(--bad)'
+                        : ptJob.state === 'paused'
+                        ? 'var(--warn)'
                         : ptJob.state === 'completed'
                         ? 'var(--ok)'
                         : 'var(--acc)',
@@ -2817,7 +2934,7 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
             )}
           </div>
 
-          {/* Tip rack shortage warning */}
+          {/* Tip rack shortage notice — explains automatic pause & refill prompt + 1-click refill */}
           {ptTipShortage && ptMatchingRack && (
             <div
               style={{
@@ -2829,15 +2946,38 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                 fontSize: '12px',
                 display: 'flex',
                 alignItems: 'center',
-                gap: '8px',
+                justifyContent: 'space-between',
+                gap: '10px',
+                flexWrap: 'wrap',
               }}
             >
-              <AlertTriangle size={15} style={{ color: 'var(--warn)', flexShrink: 0 }} />
-              <span>
-                You selected <strong>{ptPairs.length} wells</strong> with fresh tips, which needs{' '}
-                <strong>{ptTipsNeeded}</strong> {ptEffectiveTip.replace('ul', ' µL')} tips—your rack currently has{' '}
-                <strong>{ptMatchingRack.remaining}</strong> left. Reload the tip rack first, or run in two batches using Stop / Resume.
-              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 260px' }}>
+                <AlertTriangle size={15} style={{ color: 'var(--warn)', flexShrink: 0 }} />
+                <span>
+                  You selected <strong>{ptPairs.length} wells</strong> with fresh tips (needs{' '}
+                  <strong>{ptTipsNeeded}</strong> {ptEffectiveTip.replace('ul', ' µL')} tips), and your rack has{' '}
+                  <strong>{ptMatchingRack.remaining}</strong> left. You can refill now — or start anyway and the robot will{' '}
+                  <strong>automatically pause at safe height</strong> when the rack runs empty and prompt you to refill &amp; resume.
+                </span>
+              </div>
+              {!ptActive && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={cmdBusy}
+                  onClick={() => onRunCommand('reload_tip_rack', { tip_type: ptEffectiveTip })}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    fontWeight: 600,
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  <RotateCcw size={12} />
+                  <span>Refill {ptEffectiveTip.replace('ul', ' µL')} Rack Now (96/96)</span>
+                </button>
+              )}
             </div>
           )}
 
@@ -2895,23 +3035,84 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
             </div>
 
             {ptActive ? (
-              <button
-                type="button"
-                className="btn sm"
-                onClick={() => onRunCommand('plate_transfer_stop')}
-                style={{
-                  background: 'var(--bad)',
-                  color: '#ffffff',
-                  borderColor: 'var(--bad)',
-                  fontWeight: 700,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                }}
-              >
-                <Square size={13} />
-                <span>Stop After Current Well</span>
-              </button>
+              ptJob?.state === 'paused' ? (
+                <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() =>
+                      onRunCommand(
+                        'plate_transfer_resume',
+                        ptJob.pauseReason === 'tip_rack_empty'
+                          ? { reload_tip_type: ptJob.waitingTipType || ptJob.tipType }
+                          : {}
+                      )
+                    }
+                    style={{
+                      background: 'var(--ok)',
+                      color: '#ffffff',
+                      borderColor: 'var(--ok)',
+                      fontWeight: 700,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                    }}
+                  >
+                    <Play size={13} />
+                    <span>
+                      {ptJob.pauseReason === 'tip_rack_empty'
+                        ? `Refill ${(ptJob.waitingTipType || ptJob.tipType).replace('ul', ' µL')} Rack & Resume`
+                        : 'Resume Transfer'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => onRunCommand('plate_transfer_stop')}
+                    style={{
+                      background: 'var(--bad)',
+                      color: '#ffffff',
+                      borderColor: 'var(--bad)',
+                      fontWeight: 700,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                    }}
+                  >
+                    <Square size={13} />
+                    <span>Stop</span>
+                  </button>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => onRunCommand('plate_transfer_pause')}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontWeight: 600 }}
+                  >
+                    <Pause size={13} />
+                    <span>Pause</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => onRunCommand('plate_transfer_stop')}
+                    style={{
+                      background: 'var(--bad)',
+                      color: '#ffffff',
+                      borderColor: 'var(--bad)',
+                      fontWeight: 700,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                    }}
+                  >
+                    <Square size={13} />
+                    <span>Stop After Current Well</span>
+                  </button>
+                </div>
+              )
             ) : !ptConfirmStart ? (
               <button
                 type="button"

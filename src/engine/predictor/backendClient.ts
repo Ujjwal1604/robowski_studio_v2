@@ -640,7 +640,9 @@ export interface RobotPlatePreset {
 
 export interface RobotPlateTransferState {
   active: boolean;
-  state: 'idle' | 'running' | 'completed' | 'stopped' | 'error';
+  state: 'idle' | 'running' | 'paused' | 'completed' | 'stopped' | 'error';
+  pauseReason?: 'tip_rack_empty' | 'user' | null;
+  waitingTipType?: '50ul' | '300ul' | '1000ul' | null;
   srcPlate: number;
   dstPlate: number;
   srcPresetId?: string;

@@ -14,6 +14,7 @@ import {
   Square,
 } from 'lucide-react';
 import { surfaceHeight } from '../../engine';
+import { volumeFromSurfaceHeight } from '../../engine/deckTiming';
 import type {
   RobotDeckPlateInfo,
   RobotHardwareState,
@@ -166,13 +167,15 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
   const [ptVolumeUl, setPtVolumeUl] = useState<number>(50);
   const [ptSolvent, setPtSolvent] = useState<string>('ethanol');
   const [ptTipType, setPtTipType] = useState<'auto' | '50ul' | '300ul' | '1000ul'>('auto');
-  const [ptSrcZ, setPtSrcZ] = useState<number>(2100);
+  const [ptSrcZ, setPtSrcZ] = useState<number>(2160);
   const [ptDstZ, setPtDstZ] = useState<number>(2100);
   const [ptChangeTipEach, setPtChangeTipEach] = useState<boolean>(true);
   const [ptPrewet, setPtPrewet] = useState<boolean>(false);
   const [ptMixAfter, setPtMixAfter] = useState<boolean>(false);
   const [ptDropAtEnd, setPtDropAtEnd] = useState<boolean>(true);
   const [ptConfirmStart, setPtConfirmStart] = useState<boolean>(false);
+  const [ptHighZConfirmed, setPtHighZConfirmed] = useState<boolean>(false);
+  const [singleHighZConfirmed, setSingleHighZConfirmed] = useState<boolean>(false);
 
   // End well-grid brush drag cleanly on pointer release anywhere
   useEffect(() => {
@@ -763,8 +766,72 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
     });
   };
 
+  // Pre-run dry-aspiration Z risk guards (require explicit user confirmation or 1-click safe Z fix)
+  const ptHighSrcZRisk = useMemo(() => {
+    if (ptSrcFmt.id === 'default_54') {
+      if (ptSrcZ < 2145) {
+        const minVolUl = Math.max(0, Math.round(volumeFromSurfaceHeight('vial', ptSrcZ)));
+        const clearanceMm = ((2190 - ptSrcZ) / 10).toFixed(1);
+        return {
+          recommendedZ: 2160,
+          headline: `Dry aspiration risk — Aspirate Z=${ptSrcZ} stops ${clearanceMm} mm above the vial floor`,
+          detail: `Your source vials must hold at least ~${minVolUl} µL each to reach Z=${ptSrcZ}, otherwise the tip will draw air.`,
+          confirmLabel: `I confirm my source vials hold at least ~${minVolUl} µL (meniscus above Z=${ptSrcZ})`,
+        };
+      }
+      return null;
+    }
+    if (ptSrcZ < ptSrcFmt.defaultZ - 35) {
+      const deltaMm = ((ptSrcFmt.defaultZ - ptSrcZ) / 10).toFixed(1);
+      return {
+        recommendedZ: ptSrcFmt.defaultZ,
+        headline: `Dry aspiration risk — Aspirate Z=${ptSrcZ} is ${deltaMm} mm above calibrated plate Z (${ptSrcFmt.defaultZ})`,
+        detail: `Unless your wells are filled high enough to reach Z=${ptSrcZ}, the tip may stop above the liquid surface and draw air.`,
+        confirmLabel: `I confirm my source wells are filled above Z=${ptSrcZ}`,
+      };
+    }
+    return null;
+  }, [ptSrcFmt.id, ptSrcFmt.defaultZ, ptSrcZ]);
+
+  const singleHighSrcZRisk = useMemo(() => {
+    if (srcPlate > 2) return null;
+    if (singleSrcFmt.id === 'default_54') {
+      if (srcZ < 2145) {
+        const minVolUl = Math.max(0, Math.round(volumeFromSurfaceHeight('vial', srcZ)));
+        const clearanceMm = ((2190 - srcZ) / 10).toFixed(1);
+        return {
+          recommendedZ: 2160,
+          headline: `Dry aspiration risk — Source Z=${srcZ} stops ${clearanceMm} mm above the vial floor`,
+          detail: `Your source vial must hold at least ~${minVolUl} µL to reach Z=${srcZ}, otherwise the tip will draw air.`,
+          confirmLabel: `I confirm plate${srcPlate} source vial holds at least ~${minVolUl} µL`,
+        };
+      }
+      return null;
+    }
+    if (srcZ < singleSrcFmt.defaultZ - 35) {
+      const deltaMm = ((singleSrcFmt.defaultZ - srcZ) / 10).toFixed(1);
+      return {
+        recommendedZ: singleSrcFmt.defaultZ,
+        headline: `Dry aspiration risk — Source Z=${srcZ} is ${deltaMm} mm above calibrated plate Z (${singleSrcFmt.defaultZ})`,
+        detail: `Unless your well is filled above Z=${srcZ}, the tip may draw air.`,
+        confirmLabel: `I confirm the source well is filled above Z=${srcZ}`,
+      };
+    }
+    return null;
+  }, [srcPlate, singleSrcFmt.id, singleSrcFmt.defaultZ, srcZ]);
+
+  useEffect(() => {
+    setPtHighZConfirmed(false);
+    setPtConfirmStart(false);
+  }, [ptSrcZ, ptSrcFmt.id, ptSrcPlate]);
+
+  useEffect(() => {
+    setSingleHighZConfirmed(false);
+  }, [srcZ, singleSrcFmt.id, srcPlate]);
+
   const handleStartPlateTransfer = () => {
     if (ptPairs.length === 0) return;
+    if (ptHighSrcZRisk && !ptHighZConfirmed) return;
     setPtConfirmStart(false);
     onRunCommand('plate_transfer_start', {
       src_plate: ptSrcPlate,
@@ -1318,6 +1385,52 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
             </div>
           </div>
 
+          {singleHighSrcZRisk && (
+            <div
+              style={{
+                padding: '9px 11px',
+                borderRadius: '7px',
+                marginBottom: '10px',
+                background: 'color-mix(in srgb, var(--bad) 10%, var(--panel))',
+                border: '1px solid var(--bad)',
+                fontSize: '12px',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '8px',
+                  flexWrap: 'wrap',
+                  marginBottom: '6px',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontWeight: 700, color: 'var(--bad)' }}>
+                  <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+                  <span>{singleHighSrcZRisk.headline}</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => setSrcZ(singleHighSrcZRisk.recommendedZ)}
+                  style={{ fontWeight: 600, whiteSpace: 'nowrap' }}
+                >
+                  Lower Source Z to {singleHighSrcZRisk.recommendedZ}
+                </button>
+              </div>
+              <div style={{ color: 'var(--fg2)', marginBottom: '6px' }}>{singleHighSrcZRisk.detail}</div>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontWeight: 600 }}>
+                <input
+                  type="checkbox"
+                  checked={singleHighZConfirmed}
+                  onChange={(e) => setSingleHighZConfirmed(e.target.checked)}
+                />
+                <span>{singleHighSrcZRisk.confirmLabel}</span>
+              </label>
+            </div>
+          )}
+
           <div
             style={{
               display: 'flex',
@@ -1351,7 +1464,7 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
             <button
               type="button"
               className="btn sm pri"
-              disabled={cmdBusy || ptActive || singleVolumeInvalid}
+              disabled={cmdBusy || ptActive || singleVolumeInvalid || Boolean(singleHighSrcZRisk && !singleHighZConfirmed)}
               onClick={handleRunSingle}
               style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
             >
@@ -2981,6 +3094,53 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
             </div>
           )}
 
+          {/* Dry aspiration risk confirmation gate before starting Plate-to-Plate Transfer */}
+          {ptHighSrcZRisk && !ptActive && (
+            <div
+              style={{
+                padding: '9px 11px',
+                borderRadius: '7px',
+                marginBottom: '10px',
+                background: 'color-mix(in srgb, var(--bad) 10%, var(--panel))',
+                border: '1px solid var(--bad)',
+                fontSize: '12px',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '8px',
+                  flexWrap: 'wrap',
+                  marginBottom: '6px',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontWeight: 700, color: 'var(--bad)' }}>
+                  <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+                  <span>{ptHighSrcZRisk.headline}</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => setPtSrcZ(ptHighSrcZRisk.recommendedZ)}
+                  style={{ fontWeight: 600, whiteSpace: 'nowrap' }}
+                >
+                  Lower Aspirate Z to {ptHighSrcZRisk.recommendedZ}
+                </button>
+              </div>
+              <div style={{ color: 'var(--fg2)', marginBottom: '6px' }}>{ptHighSrcZRisk.detail}</div>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontWeight: 600 }}>
+                <input
+                  type="checkbox"
+                  checked={ptHighZConfirmed}
+                  onChange={(e) => setPtHighZConfirmed(e.target.checked)}
+                />
+                <span>{ptHighSrcZRisk.confirmLabel}</span>
+              </label>
+            </div>
+          )}
+
           {/* Options + 2-step safe Start button */}
           <div
             style={{
@@ -3117,7 +3277,7 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
               <button
                 type="button"
                 className="btn sm pri"
-                disabled={cmdBusy || ptPairs.length === 0 || ptVolumeInvalid}
+                disabled={cmdBusy || ptPairs.length === 0 || ptVolumeInvalid || Boolean(ptHighSrcZRisk && !ptHighZConfirmed)}
                 onClick={() => setPtConfirmStart(true)}
                 style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
               >
@@ -3136,7 +3296,7 @@ export const QuickTransferCard: React.FC<QuickTransferCardProps> = ({
                 <button
                   type="button"
                   className="btn sm"
-                  disabled={cmdBusy || ptPairs.length === 0 || ptVolumeInvalid}
+                  disabled={cmdBusy || ptPairs.length === 0 || ptVolumeInvalid || Boolean(ptHighSrcZRisk && !ptHighZConfirmed)}
                   onClick={handleStartPlateTransfer}
                   style={{
                     background: 'var(--ok)',

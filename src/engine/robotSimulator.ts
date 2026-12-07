@@ -1533,14 +1533,17 @@ export class RobotSimulator {
         { plateId: params.src_plate, slotId: params.src_slot, xy: srcXY }
       );
     } else if (srcZ < actualSrcSurfaceZ - 35) {
+      const dryMsg = `Dry aspiration halted: target src_z=${srcZ} stops above the actual liquid surface (Z=${actualSrcSurfaceZ} for ${Math.round(srcC.volumeUl)} µL in ${srcC.label}). Lower src_z or fill the vessel.`;
       this.recordAccident(
         'hazard',
         'dry_aspiration',
         commandName,
         'Dry aspiration — target Z above liquid meniscus',
-        `Target src_z=${srcZ} stops above the actual liquid surface (Z=${actualSrcSurfaceZ} for ${Math.round(srcC.volumeUl)} µL in ${srcC.label}). Tip would draw air.`,
+        dryMsg,
         { plateId: params.src_plate, slotId: params.src_slot, xy: srcXY }
       );
+      this.currentZ = prof.traverseZ;
+      return { ok: false, message: dryMsg, error: 'Dry aspiration — target Z above liquid meniscus' };
     }
 
     this.activeLiquidPhase = 'aspirating';
@@ -1759,14 +1762,19 @@ export class RobotSimulator {
         { plateId: params.src_plate, slotId: params.src_slot, xy: srcXY }
       );
     } else if (srcZ < actualSrcSurfaceZ - 35) {
+      const dryMsg = `Dry aspiration halted: target src_z=${srcZ} stops above the actual liquid surface (Z=${actualSrcSurfaceZ} for ${Math.round(srcC.volumeUl)} µL in ${srcC.label}). Lower src_z or fill the vessel.`;
       this.recordAccident(
         'hazard',
         'dry_aspiration',
         commandName,
         'Dry aspiration — target Z above liquid meniscus',
-        `Target src_z=${srcZ} stops above the actual liquid surface (Z=${actualSrcSurfaceZ} for ${Math.round(srcC.volumeUl)} µL in ${srcC.label}). Tip would draw air.`,
+        dryMsg,
         { plateId: params.src_plate, slotId: params.src_slot, xy: srcXY }
       );
+      await this.animateZTo(prof.traverseZ, hooks);
+      this.activeLiquidPhase = 'idle';
+      hooks?.onFrame();
+      return { ok: false, message: dryMsg, error: 'Dry aspiration — target Z above liquid meniscus' };
     }
 
     // 3. Plunge Z into source liquid -> smoothly aspirate -> lift Z back to traverse

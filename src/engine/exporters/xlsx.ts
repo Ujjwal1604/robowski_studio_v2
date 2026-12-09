@@ -205,8 +205,14 @@ export function workbookSheets(run: RunResult, data?: any): Array<{ name: string
     ],
     ...run.rows.map((row) => [
       row.global_index,
-      row.label ? row.label.name : run.runName,
-      row.label
+      row.excluded
+        ? `${row.label ? row.label.name : run.runName} (skipped)`
+        : row.label
+        ? row.label.name
+        : run.runName,
+      row.excluded
+        ? 'Skipped / excluded well (0 uL dispensed)'
+        : row.label
         ? row.label.cond
         : row.recipe
             .map((rec) =>

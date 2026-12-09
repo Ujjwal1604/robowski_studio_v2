@@ -32,7 +32,7 @@ interface PlateHeatmapProps {
   state: RunState;
   triMeta: any[];
   blockSet: Set<number>;
-  filterMode: 'all' | 'diluted' | 'high_solvent' | 'low_solvent' | 'bad';
+  filterMode: 'all' | 'diluted' | 'high_solvent' | 'low_solvent' | 'bad' | 'skipped';
   selectedVial: number | null;
   onSelectVial: (globalIndex: number | null) => void;
   metric: string;
@@ -58,7 +58,7 @@ export const PlateHeatmap: React.FC<PlateHeatmapProps> = ({
   onNavigateTlc,
   tlcSets,
 }) => {
-  const { spotProminence } = useApp();
+  const { spotProminence, toggleExcludedRow } = useApp();
   const PLATE_SIZE = 54;
   const COLS = 9;
   const ROWS = 6;
@@ -244,6 +244,8 @@ export const PlateHeatmap: React.FC<PlateHeatmapProps> = ({
   const matchesFilter = (ri: number) => {
     const row = run.rows[ri];
     if (!row) return false;
+    if (filterMode === 'skipped') return Boolean(row.excluded);
+    if (row.excluded && filterMode !== 'all') return false;
     const isBad = blockSet.has(ri);
     if (filterMode === 'bad') return isBad;
     if (filterMode === 'diluted') {
@@ -761,8 +763,18 @@ export const PlateHeatmap: React.FC<PlateHeatmapProps> = ({
                       coordTextCol = 'var(--mut)';
                     }
 
+                    // Excluded / skipped well styling overrides metric color
+                    const isExcluded = Boolean(rowData?.excluded);
+                    if (isExcluded) {
+                      bg = 'var(--soft)';
+                      border = '1.5px dashed var(--warn)';
+                      valueTextCol = 'var(--warn)';
+                      coordTextCol = 'var(--mut)';
+                      valueLabel = 'SKIP';
+                    }
+
                     // Selection & Warning accents
-                    if (isBad) {
+                    if (isBad && !isExcluded) {
                       border = '2px solid var(--bad)';
                     }
                     if (isSelected) {
@@ -781,7 +793,13 @@ export const PlateHeatmap: React.FC<PlateHeatmapProps> = ({
                       >
                         <button
                           type="button"
-                          onClick={() => onSelectVial(isSelected ? null : ri)}
+                          onClick={(e) => {
+                            if (e.shiftKey && rowData) {
+                              toggleExcludedRow(rowData.combo_index);
+                            } else {
+                              onSelectVial(isSelected ? null : ri);
+                            }
+                          }}
                           onMouseEnter={() => setHoveredVial(ri)}
                           onMouseLeave={() => setHoveredVial(null)}
                           style={{
@@ -803,12 +821,12 @@ export const PlateHeatmap: React.FC<PlateHeatmapProps> = ({
                             padding: '2px',
                             cursor: 'pointer',
                             transition: 'all 0.12s ease',
-                            opacity: matches ? 1 : 0.25,
+                            opacity: matches ? (isExcluded ? 0.55 : 1) : 0.25,
                             transform: isSelected ? 'scale(1.06)' : isHovered ? 'translateY(-1px)' : 'none',
                             position: 'relative',
                             zIndex: isSelected ? 5 : isHovered ? 4 : 1,
                           }}
-                          title={`Well ${ROW_LETTERS[r]}${c + 1} (Rxn #${ri + 1})`}
+                          title={`Well ${ROW_LETTERS[r]}${c + 1} (Rxn #${ri + 1})${isExcluded ? ' — Skipped' : ''} · Shift+Click to toggle skip`}
                         >
                           {/* Well Coordinate (Quiet, 9px monospace) */}
                           <span
@@ -965,6 +983,19 @@ export const PlateHeatmap: React.FC<PlateHeatmapProps> = ({
 
             {/* Quick Actions for this well */}
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => toggleExcludedRow(activeDetailWell.combo_index)}
+                style={{
+                  fontSize: '11px',
+                  height: '26px',
+                  color: activeDetailWell.excluded ? 'var(--ok)' : 'var(--bad)',
+                }}
+                title={activeDetailWell.excluded ? 'Restore this well to active pipetting' : 'Skip this well (0 µL dispensed)'}
+              >
+                {activeDetailWell.excluded ? 'Restore Well' : 'Skip Well'}
+              </button>
               {onNavigateTlc && (
                 <button
                   type="button"

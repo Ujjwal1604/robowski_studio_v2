@@ -1,5 +1,5 @@
-import React from 'react';
-import { AlertTriangle, CheckCircle2, Clock, FlaskConical, Gauge, XCircle } from 'lucide-react';
+import React, { useState } from 'react';
+import { AlertTriangle, CheckCircle2, Clock, FlaskConical, Gauge, RotateCcw, XCircle } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import {
   PAL,
@@ -30,7 +30,14 @@ export const DeckView: React.FC = () => {
     setPage,
     triMeta,
     setOf,
+    toggleExcludedRow,
+    excludeRows,
+    keepOnlyRows,
+    restoreAllRows,
+    setCompactExcluded,
   } = useApp();
+
+  const [plateClickMode, setPlateClickMode] = useState<'inspect' | 'toggle'>('inspect');
 
   const nf = (v: any, d = 2) =>
     Number.isFinite(+v) ? (+v).toLocaleString('en-US', { maximumFractionDigits: d }) : '-';
@@ -270,8 +277,97 @@ export const DeckView: React.FC = () => {
           </div>
         </div>
 
-        {/* 54-Vial Plates Visualizer */}
-        <div className="plates" style={{ marginTop: '16px' }}>
+        {/* 54-Vial Plates Interactive Controls & Visualizer */}
+        {(() => {
+          const excludedCount = run.excludedCount ?? (state.excludedRows?.length || 0);
+          const totalConditions = run.totalConditions ?? run.rows.length;
+          const activeCount = run.activeReactions ?? Math.max(0, totalConditions - excludedCount);
+          const isCompact = Boolean(state.compactExcluded);
+          return (
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: '10px',
+                flexWrap: 'wrap',
+                marginTop: '16px',
+                padding: '8px 12px',
+                borderRadius: '8px',
+                background: 'var(--soft)',
+                border: '1px solid var(--line2)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--fg2)' }}>
+                  Click vial:
+                </span>
+                <div className="seg" role="group" aria-label="Plate vial click mode">
+                  <button
+                    type="button"
+                    className={plateClickMode === 'inspect' ? 'on' : ''}
+                    onClick={() => setPlateClickMode('inspect')}
+                    title="Click a vial to inspect it in Combinations"
+                  >
+                    Inspect
+                  </button>
+                  <button
+                    type="button"
+                    className={plateClickMode === 'toggle' ? 'on' : ''}
+                    onClick={() => setPlateClickMode('toggle')}
+                    title="Click any vial to skip or restore it for this run"
+                  >
+                    Skip / Restore
+                  </button>
+                </div>
+                <span className="hint" style={{ margin: 0 }}>
+                  {plateClickMode === 'toggle'
+                    ? 'Click any vial below to exclude or restore it'
+                    : 'Hold Shift+Click to quickly skip or restore a vial'}
+                </span>
+              </div>
+
+              {excludedCount > 0 && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <span className="mono" style={{ fontSize: '12px', color: 'var(--fg2)' }}>
+                    <strong>{activeCount}</strong>/{totalConditions} active ·{' '}
+                    <span style={{ color: 'var(--warn)', fontWeight: 600 }}>{excludedCount} skipped</span>
+                  </span>
+                  <div className="seg" role="group" aria-label="Skipped well layout mode">
+                    <button
+                      type="button"
+                      className={!isCompact ? 'on' : ''}
+                      onClick={() => setCompactExcluded(false)}
+                      title="Keep original plate & vial coordinates; skipped slots remain empty (0 µL)"
+                    >
+                      Keep Positions
+                    </button>
+                    <button
+                      type="button"
+                      className={isCompact ? 'on' : ''}
+                      onClick={() => setCompactExcluded(true)}
+                      title="Pack active wells sequentially starting at plate0 A1"
+                    >
+                      Pack to A1…
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={restoreAllRows}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                    title="Restore all skipped wells"
+                  >
+                    <RotateCcw size={13} />
+                    Restore All
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        <div className="plates" style={{ marginTop: '12px' }}>
           {[0, 1, 2].map((p) => {
             const used = p < run.plates;
             if (!used) {
@@ -290,37 +386,54 @@ export const DeckView: React.FC = () => {
             const n = Math.min(54, run.reactions - p * 54);
             const tri = state.mode === 'triplet';
             let usedCount = 0;
+            let skippedCount = 0;
+            const plateCombos: number[] = [];
+            const plateActiveCombos: number[] = [];
 
             const wells = Array.from({ length: 54 }, (_, k) => {
               const ri = p * 54 + k;
-              const blankW = k < n && tri && triMeta[ri] && triMeta[ri].blank;
-              const on = k < n && !blankW;
-              if (on) usedCount++;
+              const row = k < n ? run.rows[ri] : undefined;
+              const isSkipped = Boolean(row?.excluded);
+              const blankW = k < n && !isSkipped && tri && triMeta[ri] && triMeta[ri].blank;
+              const on = Boolean(row) && !blankW && !isSkipped;
+              const interactive = Boolean(row) && !blankW;
+              if (interactive && row) {
+                plateCombos.push(row.combo_index);
+              }
+              if (on && row) {
+                usedCount++;
+                plateActiveCombos.push(row.combo_index);
+              } else if (isSkipped) {
+                skippedCount++;
+              }
               const bad = on && blockSet.has(ri);
-              const setIdx = on && !bad && !tri ? setOf[run.rows[ri]?.combo_index] || 0 : 0;
+              const setIdx = on && !bad && !tri && row ? setOf[row.combo_index] || 0 : 0;
               const multi = (state.sets?.length || 0) > 1;
 
               return (
                 <div
                   key={k}
-                  className={`v54 ${on ? (bad ? 'b' : 'u') : 'x'}`}
+                  className={`v54 ${isSkipped ? 'skipped' : on ? (bad ? 'b' : 'u') : 'x'}`}
                   style={
                     on && !bad && !tri && multi
                       ? { borderColor: rcol(setIdx), borderWidth: '3px' }
                       : undefined
                   }
-                  data-tip={on ? getVialTipHtml(p, k, ri, run, state, triMeta, blockSet) : undefined}
-                  onClick={() => {
-                    if (on) {
-                      setVialFocus({
-                        label: `plate ${p}, vial ${k}`,
-                        rows: new Set([ri]),
-                      });
-                      setVisited((v) => ({ ...v, combos: true }));
-                      setView('combos');
-                      setPage(Math.floor(ri / 50));
-                      window.scrollTo(0, 0);
+                  data-tip={interactive ? getVialTipHtml(p, k, ri, run, state, triMeta, blockSet) : undefined}
+                  onClick={(e) => {
+                    if (!interactive || !row) return;
+                    if (plateClickMode === 'toggle' || e.shiftKey) {
+                      toggleExcludedRow(row.combo_index);
+                      return;
                     }
+                    setVialFocus({
+                      label: `plate ${p}, vial ${k}`,
+                      rows: new Set([ri]),
+                    });
+                    setVisited((v) => ({ ...v, combos: true }));
+                    setView('combos');
+                    setPage(Math.floor(ri / 50));
+                    window.scrollTo(0, 0);
                   }}
                 />
               );
@@ -328,8 +441,47 @@ export const DeckView: React.FC = () => {
 
             return (
               <div key={p} className="plate">
-                <div className="pt">
-                  plate{p} · {usedCount} of 54 vials used (filled by the robot)
+                <div
+                  className="pt"
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: '6px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span>
+                    plate{p} · <span className="mono">{usedCount}</span> active
+                    {skippedCount > 0 ? (
+                      <span style={{ color: 'var(--warn)' }}> ({skippedCount} skipped)</span>
+                    ) : null}{' '}
+                    of 54
+                  </span>
+                  {run.plates > 1 && plateCombos.length > 0 && (
+                    <span style={{ display: 'inline-flex', gap: '4px' }}>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        style={{ padding: '2px 6px', fontSize: '10.5px', lineHeight: 1.2 }}
+                        onClick={() => keepOnlyRows(plateCombos)}
+                        title={`Skip all other plates and keep only plate${p} wells`}
+                      >
+                        Keep Plate
+                      </button>
+                      {plateActiveCombos.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn sm"
+                          style={{ padding: '2px 6px', fontSize: '10.5px', lineHeight: 1.2 }}
+                          onClick={() => excludeRows(plateActiveCombos)}
+                          title={`Skip all active wells on plate${p}`}
+                        >
+                          Skip Plate
+                        </button>
+                      )}
+                    </span>
+                  )}
                 </div>
                 <div className="wells54">{wells}</div>
               </div>

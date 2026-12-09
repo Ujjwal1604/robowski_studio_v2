@@ -116,6 +116,10 @@ export function notebookSummary(run: RunResult, dateStr?: string) {
     blanks = 0;
 
   for (const row of run.rows) {
+    if (row.excluded) {
+      blanks++;
+      continue;
+    }
     let any = false;
     for (const rec of row.recipe || []) {
       if (rec.target_concentration > 0) {

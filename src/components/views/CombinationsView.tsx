@@ -27,14 +27,21 @@ export const CombinationsView: React.FC = () => {
     targetWell,
     setTargetWell,
     addWellToCompare,
+    toggleExcludedRow,
+    excludeRows,
+    includeRows,
+    keepOnlyRows,
+    restoreAllRows,
+    setCompactExcluded,
   } = useApp();
 
   const [hoverRow, setHoverRow] = useState<number | null>(null);
   const [selectedVial, setSelectedVial] = useState<number | null>(null);
+  const [checkedCombos, setCheckedCombos] = useState<Set<number>>(() => new Set());
   const [inspectFixIndex, setInspectFixIndex] = useState<number | null>(null);
   const [viewMode, setViewMode] = useState<'table' | 'matrix'>('table');
   const [filterMode, setFilterMode] = useState<
-    'all' | 'diluted' | 'high_solvent' | 'low_solvent' | 'bad'
+    'all' | 'diluted' | 'high_solvent' | 'low_solvent' | 'bad' | 'skipped'
   >('all');
   const [heatmapMetric, setHeatmapMetric] = useState<string>('dilution');
   const [heatmapPlate, setHeatmapPlate] = useState<number>(0);
@@ -136,17 +143,24 @@ export const CombinationsView: React.FC = () => {
     .filter((x) => !(tri && triMeta[x.i] && triMeta[x.i].blank));
 
   const vialVol = +state.vialVolume || 500;
-  const badN = allRows.filter((x) => x.bad).length;
-  const dilutedN = allRows.filter((x) => x.r.recipe.some((rc) => rc.dilution_level > 0)).length;
-  const highSolvN = allRows.filter((x) => +x.r['vol#solvent'] >= vialVol * 0.75).length;
-  const lowSolvN = allRows.filter((x) => +x.r['vol#solvent'] < vialVol * 0.3).length;
+  const badN = allRows.filter((x) => x.bad && !x.r.excluded).length;
+  const dilutedN = allRows.filter((x) => !x.r.excluded && x.r.recipe.some((rc) => rc.dilution_level > 0)).length;
+  const highSolvN = allRows.filter((x) => !x.r.excluded && +x.r['vol#solvent'] >= vialVol * 0.75).length;
+  const lowSolvN = allRows.filter((x) => !x.r.excluded && +x.r['vol#solvent'] < vialVol * 0.3).length;
+  const skippedVisibleN = allRows.filter((x) => x.r.excluded).length;
+  const totalConditions = run.totalConditions ?? allRows.length;
+  const excludedCount = run.excludedCount ?? skippedVisibleN;
+  const activeCount = run.activeReactions ?? allRows.filter((x) => !x.r.excluded).length;
+  const isCompact = Boolean(state.compactExcluded);
+  const excludedSet = new Set<number>(Array.isArray(state.excludedRows) ? state.excludedRows : []);
 
   const list = allRows.filter((x) => {
     if (vialFocus) return vialFocus.rows.has(x.i);
-    if (filterMode === 'bad' || filterBad) return x.bad;
-    if (filterMode === 'diluted') return x.r.recipe.some((rc) => rc.dilution_level > 0);
-    if (filterMode === 'high_solvent') return +x.r['vol#solvent'] >= vialVol * 0.75;
-    if (filterMode === 'low_solvent') return +x.r['vol#solvent'] < vialVol * 0.3;
+    if (filterMode === 'skipped') return Boolean(x.r.excluded);
+    if (filterMode === 'bad' || filterBad) return x.bad && !x.r.excluded;
+    if (filterMode === 'diluted') return !x.r.excluded && x.r.recipe.some((rc) => rc.dilution_level > 0);
+    if (filterMode === 'high_solvent') return !x.r.excluded && +x.r['vol#solvent'] >= vialVol * 0.75;
+    if (filterMode === 'low_solvent') return !x.r.excluded && +x.r['vol#solvent'] < vialVol * 0.3;
     return true;
   });
 
@@ -155,6 +169,31 @@ export const CombinationsView: React.FC = () => {
   const currentPage = Math.min(page, pages - 1);
   const slice = list.slice(currentPage * PS, currentPage * PS + PS);
   const multi = !tri && (state.sets?.length || 0) > 1;
+
+  const toggleCheckedCombo = (comboIdx: number) => {
+    setCheckedCombos((prev) => {
+      const next = new Set(prev);
+      if (next.has(comboIdx)) next.delete(comboIdx);
+      else next.add(comboIdx);
+      return next;
+    });
+  };
+
+  const pageComboIds = slice.map((x) => x.r.combo_index);
+  const allPageChecked = pageComboIds.length > 0 && pageComboIds.every((id) => checkedCombos.has(id));
+  const toggleCheckPage = () => {
+    setCheckedCombos((prev) => {
+      const next = new Set(prev);
+      if (allPageChecked) {
+        pageComboIds.forEach((id) => next.delete(id));
+      } else {
+        pageComboIds.forEach((id) => next.add(id));
+      }
+      return next;
+    });
+  };
+  const checkedList = [...checkedCombos];
+  const checkedSkippedCount = checkedList.filter((id) => excludedSet.has(id)).length;
 
   const showCol = state.reagents.map(
     (_, i) => !tri || allRows.some((x) => x.r.recipe[i] && x.r.recipe[i].target_concentration > 0)
@@ -227,8 +266,18 @@ export const CombinationsView: React.FC = () => {
             <div>
               <h2 style={{ margin: 0 }}>Combinations</h2>
               <p className="sub" style={{ margin: '2px 0 0' }}>
-                {list.length} shown of {allRows.length} conditions across {run.plates} plate
-                {run.plates === 1 ? '' : 's'}.
+                {excludedCount > 0 ? (
+                  <>
+                    <strong style={{ color: 'var(--fg)' }}>{activeCount}</strong> active of {totalConditions} conditions (
+                    <span style={{ color: 'var(--warn)', fontWeight: 600 }}>{excludedCount} skipped</span>) across {run.plates} plate
+                    {run.plates === 1 ? '' : 's'}.
+                  </>
+                ) : (
+                  <>
+                    {list.length} shown of {allRows.length} conditions across {run.plates} plate
+                    {run.plates === 1 ? '' : 's'}.
+                  </>
+                )}
               </p>
             </div>
 
@@ -362,6 +411,21 @@ export const CombinationsView: React.FC = () => {
                   Flagged ({badN})
                 </button>
               )}
+              {skippedVisibleN > 0 && (
+                <button
+                  type="button"
+                  className={filterMode === 'skipped' ? 'on' : ''}
+                  style={filterMode !== 'skipped' ? { color: 'var(--warn)' } : undefined}
+                  onClick={() => {
+                    setFilterMode('skipped');
+                    setFilterBad(false);
+                    setVialFocus(null);
+                    setPage(0);
+                  }}
+                >
+                  Skipped ({skippedVisibleN})
+                </button>
+              )}
             </div>
 
             {/* Quick Well Jump Input */}
@@ -413,6 +477,130 @@ export const CombinationsView: React.FC = () => {
               )}
             </div>
           </div>
+
+          {/* Well Subset & Exclusion Toolbar (shown when rows are checked or any wells are skipped) */}
+          {(checkedCombos.size > 0 || excludedCount > 0) && (
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: '8px',
+                flexWrap: 'wrap',
+                padding: '8px 10px',
+                borderRadius: '8px',
+                background: 'var(--soft)',
+                border: '1px solid var(--line)',
+                marginBottom: '12px',
+                fontSize: '12px',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                {checkedCombos.size > 0 ? (
+                  <>
+                    <strong className="mono" style={{ color: 'var(--fg)' }}>
+                      {checkedCombos.size} selected
+                    </strong>
+                    <button
+                      type="button"
+                      className="btn sm pri"
+                      onClick={() => {
+                        keepOnlyRows(checkedList);
+                        setCheckedCombos(new Set());
+                        setSelectedVial(null);
+                      }}
+                      title="Skip every other well so only the checked wells are prepared and run"
+                    >
+                      Keep Only ({checkedCombos.size})
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => {
+                        excludeRows(checkedList);
+                        setCheckedCombos(new Set());
+                      }}
+                      title="Skip the checked wells (0 µL dispensed; recalculates stocks & tips)"
+                    >
+                      Skip ({checkedCombos.size})
+                    </button>
+                    {checkedSkippedCount > 0 && (
+                      <button
+                        type="button"
+                        className="btn sm"
+                        onClick={() => {
+                          includeRows(checkedList);
+                          setCheckedCombos(new Set());
+                        }}
+                      >
+                        Restore ({checkedSkippedCount})
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => setCheckedCombos(new Set())}
+                    >
+                      Clear
+                    </button>
+                  </>
+                ) : (
+                  <span style={{ color: 'var(--fg2)' }}>
+                    <strong className="mono" style={{ color: 'var(--fg)' }}>
+                      {activeCount}/{totalConditions}
+                    </strong>{' '}
+                    active ·{' '}
+                    <span className="mono" style={{ color: 'var(--warn)', fontWeight: 600 }}>
+                      {excludedCount} skipped
+                    </span>
+                    {isCompact && ' · Packed to A1…'}
+                  </span>
+                )}
+              </div>
+
+              {excludedCount > 0 && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                  <div className="seg sm" role="group" aria-label="Skipped well layout mode">
+                    <button
+                      type="button"
+                      className={!isCompact ? 'on' : ''}
+                      onClick={() => {
+                        setCompactExcluded(false);
+                        setSelectedVial(null);
+                      }}
+                      title="Keep original plate & well coordinates (skipped slots stay empty with 0 µL)"
+                    >
+                      Keep Positions
+                    </button>
+                    <button
+                      type="button"
+                      className={isCompact ? 'on' : ''}
+                      onClick={() => {
+                        setCompactExcluded(true);
+                        if (filterMode === 'skipped') setFilterMode('all');
+                        setSelectedVial(null);
+                        setPage(0);
+                      }}
+                      title="Pack active wells contiguously starting at Plate 1 A1"
+                    >
+                      Pack to A1…
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => {
+                      restoreAllRows();
+                      if (filterMode === 'skipped') setFilterMode('all');
+                      setCheckedCombos(new Set());
+                    }}
+                  >
+                    Restore All
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           {vialFocus && (
             <div className="focuschip" style={{ marginBottom: '12px' }}>
@@ -468,6 +656,15 @@ export const CombinationsView: React.FC = () => {
                 <table>
                   <thead>
                     <tr>
+                      <th style={{ width: '28px', textAlign: 'center' }}>
+                        <input
+                          type="checkbox"
+                          checked={allPageChecked}
+                          onChange={toggleCheckPage}
+                          aria-label="Select all wells on this page"
+                          title="Select all wells on this page"
+                        />
+                      </th>
                       <th>#</th>
                       <th>Vial</th>
                       {tri && (
@@ -488,22 +685,27 @@ export const CombinationsView: React.FC = () => {
                         )
                       )}
                       <th>solvent µL</th>
+                      <th style={{ width: '64px', textAlign: 'right' }}>Run</th>
                     </tr>
                   </thead>
                   <tbody>
                     {slice.length ? (
-                      slice.map(({ r, i, bad }) => (
+                      slice.map(({ r, i, bad }) => {
+                        const isSkipped = Boolean(r.excluded);
+                        const isChecked = checkedCombos.has(r.combo_index);
+                        return (
                         <tr
                           id={`reaction-row-${i}`}
                           key={i}
-                          className={`hov ${bad ? 'badrow' : ''} ${
+                          className={`hov ${bad && !isSkipped ? 'badrow' : ''} ${
                             selectedVial === i ? 'selrow' : ''
                           }`}
-                          style={
-                            selectedVial === i
+                          style={{
+                            ...(selectedVial === i
                               ? { background: 'var(--soft)', outline: '2px solid var(--acc)' }
-                              : undefined
-                          }
+                              : {}),
+                            ...(isSkipped ? { opacity: 0.52 } : {}),
+                          }}
                           onClick={() => setSelectedVial(selectedVial === i ? null : i)}
                           onMouseEnter={() => setHoverRow(i)}
                           onMouseLeave={() => setHoverRow(null)}
@@ -517,9 +719,23 @@ export const CombinationsView: React.FC = () => {
                             blockSet
                           )}
                         >
-                          <td>{r.global_index + 1}</td>
-                          <td className="mono">
-                            p{r.plate_number}·{r.container_id}
+                          <td
+                            style={{ textAlign: 'center' }}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => toggleCheckedCombo(r.combo_index)}
+                              aria-label={`Select well ${wellLabel(r.container_id)}`}
+                            />
+                          </td>
+                          <td className="mono">{r.combo_index + 1}</td>
+                          <td
+                            className="mono"
+                            style={isSkipped ? { textDecoration: 'line-through', color: 'var(--mut)' } : undefined}
+                          >
+                            p{r.plate_number}·{wellLabel(r.container_id)}
                           </td>
                           {tri && (
                             <>
@@ -543,18 +759,44 @@ export const CombinationsView: React.FC = () => {
                             !showCol[ci] ? null : (
                               <td key={ci} className="mono">
                                 {nf(rc.target_concentration, 3)}
-                                {rc.dilution_level > 0 && (
+                                {!isSkipped && rc.dilution_level > 0 && (
                                   <span className="tag">{factor ** rc.dilution_level}×</span>
                                 )}
                               </td>
                             )
                           )}
-                          <td className="mono">{nf(r['vol#solvent'], 1)}</td>
+                          <td className="mono">
+                            {isSkipped ? (
+                              <span style={{ color: 'var(--warn)', fontWeight: 600 }}>Skipped</span>
+                            ) : (
+                              nf(r['vol#solvent'], 1)
+                            )}
+                          </td>
+                          <td
+                            style={{ textAlign: 'right' }}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              className="btn sm"
+                              style={{
+                                height: '22px',
+                                padding: '0 7px',
+                                fontSize: '11px',
+                                color: isSkipped ? 'var(--ok)' : 'var(--mut)',
+                              }}
+                              onClick={() => toggleExcludedRow(r.combo_index)}
+                              title={isSkipped ? 'Restore this well to the active run' : 'Skip this well (0 µL dispensed)'}
+                            >
+                              {isSkipped ? 'Restore' : 'Skip'}
+                            </button>
+                          </td>
                         </tr>
-                      ))
+                        );
+                      })
                     ) : (
                       <tr>
-                        <td colSpan={9} className="empty-note">
+                        <td colSpan={11} className="empty-note">
                           No conditions match this filter.
                         </td>
                       </tr>
@@ -674,6 +916,24 @@ export const CombinationsView: React.FC = () => {
                     title="Add this well to the Compare Studio"
                   >
                     ⇄ + Compare
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    style={{
+                      height: '22px',
+                      padding: '0 8px',
+                      fontSize: '11px',
+                      color: run.rows[activeDetailRow].excluded ? 'var(--ok)' : 'var(--bad)',
+                    }}
+                    onClick={() => toggleExcludedRow(run.rows[activeDetailRow].combo_index)}
+                    title={
+                      run.rows[activeDetailRow].excluded
+                        ? 'Restore this well to the active run'
+                        : 'Skip this well so it is not pipetted'
+                    }
+                  >
+                    {run.rows[activeDetailRow].excluded ? 'Restore Well' : 'Skip Well'}
                   </button>
                   {selectedVial === activeDetailRow && (
                     <button

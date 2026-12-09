@@ -74,6 +74,14 @@ export function buildRun(data: any): RunResult {
 
   const { indexed, seed } = targetCombinations({ ...data, reagents });
   const blankSet = new Set(Array.isArray(data.blankRows) ? data.blankRows : []);
+  const excludedSet = new Set<number>(
+    Array.isArray(data.excludedRows)
+      ? data.excludedRows.map(Number).filter((n: number) => Number.isInteger(n) && n >= 0)
+      : []
+  );
+  const compactExcluded = truthy(data.compactExcluded ?? false);
+  const totalConditions = indexed.length;
+  const excludedCount = indexed.reduce((n, item) => n + (excludedSet.has(item.globalIndex) ? 1 : 0), 0);
   const rows: RunRow[] = [];
   const stocks: Record<string, StockDetail> = {};
   const issues: Issue[] = [];
@@ -145,16 +153,58 @@ export function buildRun(data: any): RunResult {
     transferCountByReagent[code] = 0;
   }
 
+  let activeSlotIdx = 0;
   for (let idx = 0; idx < indexed.length; idx++) {
     const { globalIndex, values } = indexed[idx];
     const comboIndex = globalIndex;
+    const isExcluded = excludedSet.has(comboIndex);
+    if (compactExcluded && isExcluded) continue;
+
+    const outIdx = compactExcluded ? activeSlotIdx : idx;
+    if (!isExcluded) activeSlotIdx++;
+
     const recipe: RecipeItem[] = [];
     const row: any = {
-      local_index: idx % PLATE_CAPACITY,
-      global_index: globalIndex,
+      local_index: outIdx % PLATE_CAPACITY,
+      global_index: compactExcluded ? outIdx : globalIndex,
       combo_index: comboIndex,
       label: (data.rowLabels || [])[globalIndex] || null,
+      ...(isExcluded ? { excluded: true } : {}),
     };
+
+    if (isExcluded) {
+      for (let i = 0; i < reagents.length; i++) {
+        const r = reagents[i];
+        const code = r.code;
+        const rawTarget = values[i];
+        const equivalence = mode === 'equivalence' && i > 0 ? rawTarget : null;
+        const target = mode === 'equivalence' && i > 0 ? values[0] * rawTarget : rawTarget;
+        recipe.push({
+          code,
+          name: r.name || code,
+          color: r.color || COLORS[i % COLORS.length],
+          target_concentration: round(target),
+          value: round(rawTarget),
+          equivalence,
+          base_volume: 0,
+          transfer_volume: 0,
+          stock_key: null,
+          dilution_level: 0,
+          stock_concentration: r.stock as number,
+          solvent: r.solvent,
+          molarMass: r.molarMass as number,
+          chemicalDensity: r.density as number,
+          liquidDensity: r.liquidDensity as number,
+        });
+        row[`vol#${code}`] = 0;
+      }
+      row['vol#solvent'] = 0;
+      row.recipe = recipe;
+      row.plate_number = Math.floor(outIdx / PLATE_CAPACITY);
+      row.container_id = outIdx % PLATE_CAPACITY;
+      rows.push(row);
+      continue;
+    }
 
     for (let i = 0; i < reagents.length; i++) {
       const r = reagents[i];
@@ -319,9 +369,19 @@ export function buildRun(data: any): RunResult {
     }
 
     row.recipe = recipe;
-    row.plate_number = Math.floor(idx / PLATE_CAPACITY);
-    row.container_id = idx % PLATE_CAPACITY;
+    row.plate_number = Math.floor(outIdx / PLATE_CAPACITY);
+    row.container_id = outIdx % PLATE_CAPACITY;
     rows.push(row);
+  }
+
+  const activeReactions = rows.reduce((n, r) => n + (r.excluded ? 0 : 1), 0);
+  if (totalConditions > 0 && activeReactions === 0) {
+    issues.push({
+      severity: 'block',
+      type: 'all-excluded',
+      message:
+        'All wells are currently excluded. Restore at least one well in Combinations or Deck before exporting or running.',
+    });
   }
 
   // Ensure intermediate parent dilution stocks exist in the cascade
@@ -713,5 +773,9 @@ export function buildRun(data: any): RunResult {
     maxPlates: Math.floor(num(data.maxPlates, 3)),
     robotProfile: robotProfile.id,
     preFlight,
+    totalConditions,
+    activeReactions,
+    excludedCount,
+    compactExcluded,
   };
 }

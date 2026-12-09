@@ -36,6 +36,13 @@ export function getVialTipHtml(
   out += `  <span style="color:#94a3b8; font-family:'IBM Plex Mono',monospace; font-size:11px;">plate ${p} · well ${k} (${coord})</span>`;
   out += `</div>`;
 
+  // Excluded / skipped well indicator
+  if (rowData?.excluded) {
+    out += `<div style="color:#fde68a; background:rgba(217,119,6,0.25); border:1px solid rgba(251,191,36,0.5); border-radius:6px; padding:5px 8px; margin-bottom:8px; font-size:11px; line-height:1.4;">`;
+    out += `  <strong style="color:#ffffff;">Skipped well:</strong> <span style="color:#fef3c7;">0 µL dispensed — original recipe preserved below so you can restore anytime.</span>`;
+    out += `</div>`;
+  }
+
   // High-contrast issue warning box (crisp light-coral on translucent red border)
   if (bad) {
     const issues = (run.issues || []).filter((it: any) => it.row === ri);

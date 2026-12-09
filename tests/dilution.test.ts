@@ -137,4 +137,107 @@ describe('Dilution Engine & Run Calculation', () => {
 
     expect(run.stocks['R1'].mass_g).toBeCloseTo(0.3, 4);
   });
+
+  it('excludes selected wells in Keep Positions mode while preserving slots and reducing stock/solvent/tips', () => {
+    const baseCfg = {
+      vialVolume: 500,
+      threshold: 50,
+      dilutionFactor: 5,
+      reactionSolvent: 'ethanol',
+      leftoverMl: 2,
+      randomize: false,
+      reagents: [
+        { code: 'R1', stock: 100, min: 10, step: 10, max: 20, molarMass: 150 },
+        { code: 'R2', stock: 100, min: 10, step: 10, max: 20, molarMass: 200 },
+      ],
+    };
+
+    const fullRun = buildRun(baseCfg);
+    expect(fullRun.rows.length).toBe(4);
+
+    // Exclude combos 0, 1, 3 — keep only combo 2 (original slot container_id = 2)
+    const partialRun = buildRun({
+      ...baseCfg,
+      excludedRows: [0, 1, 3],
+      compactExcluded: false,
+    });
+
+    expect(partialRun.rows.length).toBe(4);
+    expect(partialRun.totalConditions).toBe(4);
+    expect(partialRun.activeReactions).toBe(1);
+    expect(partialRun.excludedCount).toBe(3);
+    expect(partialRun.blockingIssues).toBe(0);
+
+    // Excluded rows stay at original positions with 0 µL dispensed and preserved recipe
+    expect(partialRun.rows[0].excluded).toBe(true);
+    expect(partialRun.rows[0].container_id).toBe(0);
+    expect(partialRun.rows[0]['vol#solvent']).toBe(0);
+    expect(partialRun.rows[0]['vol#R1']).toBe(0);
+    expect(
+      partialRun.rows[0].recipe.find((item) => item.code === 'R1')?.target_concentration
+    ).toBe(10);
+
+    // Active row keeps its original container_id = 2 and real volumes
+    expect(partialRun.rows[2].excluded).toBeFalsy();
+    expect(partialRun.rows[2].container_id).toBe(2);
+    expect(partialRun.rows[2]['vol#R1']).toBeGreaterThan(0);
+    expect(partialRun.rows[2]['vol#solvent']).toBeGreaterThan(0);
+
+    // Totals shrink accordingly
+    expect(partialRun.solventConsumptionMl).toBeLessThan(fullRun.solventConsumptionMl);
+    expect(partialRun.stocks['R1'].direct_consumption_ml).toBeLessThan(
+      fullRun.stocks['R1'].direct_consumption_ml
+    );
+  });
+
+  it('compacts active wells to plate0 A1 in Pack to A1 mode while preserving combo_index', () => {
+    const run = buildRun({
+      vialVolume: 500,
+      threshold: 50,
+      dilutionFactor: 5,
+      reactionSolvent: 'ethanol',
+      leftoverMl: 2,
+      randomize: false,
+      reagents: [
+        { code: 'R1', stock: 100, min: 10, step: 10, max: 20, molarMass: 150 },
+        { code: 'R2', stock: 100, min: 10, step: 10, max: 20, molarMass: 200 },
+      ],
+      excludedRows: [0, 2],
+      compactExcluded: true,
+    });
+
+    expect(run.rows.length).toBe(2);
+    expect(run.totalConditions).toBe(4);
+    expect(run.activeReactions).toBe(2);
+    expect(run.excludedCount).toBe(2);
+    expect(run.plates).toBe(1);
+    expect(run.rows[0].plate_number).toBe(0);
+    expect(run.rows[0].container_id).toBe(0);
+    expect(run.rows[0].combo_index).toBe(1);
+    expect(run.rows[1].plate_number).toBe(0);
+    expect(run.rows[1].container_id).toBe(1);
+    expect(run.rows[1].combo_index).toBe(3);
+  });
+
+  it('flags a blocking all-excluded issue when every well is skipped', () => {
+    const run = buildRun({
+      vialVolume: 500,
+      threshold: 50,
+      dilutionFactor: 5,
+      reactionSolvent: 'ethanol',
+      leftoverMl: 2,
+      randomize: false,
+      reagents: [
+        { code: 'R1', stock: 100, min: 20, step: 1, max: 20 },
+        { code: 'R2', stock: 100, min: 20, step: 1, max: 20 },
+      ],
+      excludedRows: [0],
+      compactExcluded: false,
+    });
+
+    expect(run.activeReactions).toBe(0);
+    expect(run.blockingIssues).toBeGreaterThan(0);
+    expect(run.issues.some((i) => i.type === 'all-excluded')).toBe(true);
+  });
 });
+

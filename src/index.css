@@ -716,7 +716,8 @@
 
     .v54.u {
       background: var(--accbg);
-      border-color: var(--acc)
+      border-color: var(--acc);
+      cursor: pointer
     }
 
     .v54.x {
@@ -726,7 +727,21 @@
 
     .v54.b {
       background: var(--badbg);
-      border-color: var(--bad)
+      border-color: var(--bad);
+      cursor: pointer
+    }
+
+    .v54.skipped {
+      background: repeating-linear-gradient(
+        -45deg,
+        transparent,
+        transparent 3px,
+        color-mix(in srgb, var(--warn) 22%, transparent) 3px,
+        color-mix(in srgb, var(--warn) 22%, transparent) 6px
+      );
+      border: 1.5px dashed var(--warn);
+      opacity: .8;
+      cursor: pointer
     }
 
     .hood {

@@ -137,6 +137,7 @@ function buildLocalStudioPreflight(
   let vialCount = 0;
 
   run.rows.forEach((row, idx) => {
+    if (row.excluded) return;
     const plateId = Math.max(0, Math.min(2, Number(row.plate_number) || Math.floor(idx / 54)));
     const containerId = Number.isFinite(row.container_id) ? row.container_id : idx % 54;
     if (selectedSet && !selectedSet.has(idx) && !selectedSet.has(containerId)) return;
@@ -842,7 +843,10 @@ export const NativeReactionPanel: React.FC<NativeReactionPanelProps> = ({
             <div style={{ fontSize: '12px', color: hasStudioRecipe ? 'var(--ink-2)' : '#b45309', padding: '8px 10px', borderRadius: '7px', border: '1px solid var(--line)', background: 'var(--bg-subtle, rgba(128,128,128,0.04))' }}>
               {hasStudioRecipe && run ? (
                 <span>
-                  Using active Studio recipe <strong>{state.name || 'Untitled Run'}</strong> ({run.rows.length} vials across {run.plates} plate{run.plates === 1 ? '' : 's'}). Will export a fresh `.xlsx` to the Robot PC and update it live.
+                  Using active Studio recipe <strong>{state.name || 'Untitled Run'}</strong> (
+                  {run.activeReactions ?? run.rows.filter((r) => !r.excluded).length} active vials
+                  {run.excludedCount ? `, ${run.excludedCount} skipped` : ''} across {run.plates} plate
+                  {run.plates === 1 ? '' : 's'}). Will export a fresh `.xlsx` to the Robot PC and update it live.
                 </span>
               ) : (
                 <span>No valid Studio recipe loaded yet. Configure a recipe in Recipe Setup, or pick an Existing Robot PC Excel file.</span>

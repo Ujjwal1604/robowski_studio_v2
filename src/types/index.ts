@@ -110,6 +110,10 @@ export interface RunState {
   product?: ProductInfo;
   imported?: ImportedVials;
   eln?: HteElnRecord;
+  /** Condition indices (combo_index) excluded from active pipetting */
+  excludedRows?: number[];
+  /** When true, active wells pack contiguously starting at plate0 A1 instead of keeping original coordinates */
+  compactExcluded?: boolean;
 }
 
 export interface Issue {
@@ -150,6 +154,8 @@ export interface RunRow {
   'vol#solvent': number;
   [key: `vol#${string}`]: number | any;
   label?: { name: string; cond: string } | null;
+  /** True when user excluded this well in keep-positions mode (0 µL dispensed) */
+  excluded?: boolean;
 }
 
 export interface StockDetail {
@@ -315,6 +321,14 @@ export interface RunResult {
   maxPlates: number;
   robotProfile?: RobotProfileId;
   preFlight?: PreFlightContainerCheck[];
+  /** Total conditions generated before any exclusions */
+  totalConditions?: number;
+  /** Number of active (non-excluded) reaction wells */
+  activeReactions?: number;
+  /** Number of excluded conditions */
+  excludedCount?: number;
+  /** Whether excluded wells were compacted out of plate slots */
+  compactExcluded?: boolean;
 }
 
 export interface LibraryReagent {

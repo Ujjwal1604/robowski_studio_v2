@@ -118,6 +118,12 @@ export interface AppContextType {
   dupSet: (i: number) => void;
   removeSet: (i: number) => void;
   unimport: () => void;
+  toggleExcludedRow: (comboIndex: number) => void;
+  excludeRows: (comboIndices: number[]) => void;
+  includeRows: (comboIndices: number[]) => void;
+  keepOnlyRows: (comboIndices: number[]) => void;
+  restoreAllRows: () => void;
+  setCompactExcluded: (compact: boolean) => void;
   applyFix: (fixIndex: number) => void;
   findFixes: () => void;
   saveRun: (asNew?: boolean) => Promise<void>;
@@ -571,6 +577,108 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
     toast('Imported vials discarded.', u);
   }, [toast, snap]);
+
+  const toggleExcludedRow = useCallback(
+    (comboIndex: number) => {
+      const u = snap();
+      let nowExcluded = false;
+      setState((prev) => {
+        const cur = new Set<number>(Array.isArray(prev.excludedRows) ? prev.excludedRows : []);
+        if (cur.has(comboIndex)) {
+          cur.delete(comboIndex);
+          nowExcluded = false;
+        } else {
+          cur.add(comboIndex);
+          nowExcluded = true;
+        }
+        const sorted = [...cur].sort((a, b) => a - b);
+        const next: RunState = { ...prev, excludedRows: sorted.length ? sorted : undefined };
+        if (sorted.length === 0) delete next.compactExcluded;
+        return next;
+      });
+      toast(
+        nowExcluded ? `Skipped condition #${comboIndex + 1} (recalculated stocks & tips).` : `Restored condition #${comboIndex + 1}.`,
+        u
+      );
+    },
+    [toast, snap]
+  );
+
+  const excludeRows = useCallback(
+    (comboIndices: number[]) => {
+      const unique = [...new Set(comboIndices.filter((n) => Number.isInteger(n) && n >= 0))];
+      if (unique.length === 0) return;
+      const u = snap();
+      setState((prev) => {
+        const cur = new Set<number>(Array.isArray(prev.excludedRows) ? prev.excludedRows : []);
+        unique.forEach((n) => cur.add(n));
+        const sorted = [...cur].sort((a, b) => a - b);
+        return { ...prev, excludedRows: sorted };
+      });
+      toast(`Skipped ${unique.length} well${unique.length === 1 ? '' : 's'} (stocks & tips updated).`, u);
+    },
+    [toast, snap]
+  );
+
+  const includeRows = useCallback(
+    (comboIndices: number[]) => {
+      const unique = new Set(comboIndices.filter((n) => Number.isInteger(n) && n >= 0));
+      if (unique.size === 0) return;
+      const u = snap();
+      setState((prev) => {
+        const cur = new Set<number>(Array.isArray(prev.excludedRows) ? prev.excludedRows : []);
+        unique.forEach((n) => cur.delete(n));
+        const sorted = [...cur].sort((a, b) => a - b);
+        const next: RunState = { ...prev, excludedRows: sorted.length ? sorted : undefined };
+        if (sorted.length === 0) delete next.compactExcluded;
+        return next;
+      });
+      toast(`Restored ${unique.size} well${unique.size === 1 ? '' : 's'}.`, u);
+    },
+    [toast, snap]
+  );
+
+  const keepOnlyRows = useCallback(
+    (comboIndices: number[]) => {
+      const keepSet = new Set(comboIndices.filter((n) => Number.isInteger(n) && n >= 0));
+      if (keepSet.size === 0) return;
+      const total = rowsCache.length || run?.totalConditions || run?.rows.length || 0;
+      if (total === 0) return;
+      const u = snap();
+      const toExclude: number[] = [];
+      for (let i = 0; i < total; i++) {
+        if (!keepSet.has(i)) toExclude.push(i);
+      }
+      setState((prev) => {
+        const next: RunState = {
+          ...prev,
+          excludedRows: toExclude.length ? toExclude : undefined,
+        };
+        if (toExclude.length === 0) delete next.compactExcluded;
+        return next;
+      });
+      toast(
+        `Keeping only ${keepSet.size} well${keepSet.size === 1 ? '' : 's'} (${toExclude.length} skipped; stocks & tips recalculated).`,
+        u
+      );
+    },
+    [rowsCache.length, run, toast, snap]
+  );
+
+  const restoreAllRows = useCallback(() => {
+    const u = snap();
+    setState((prev) => {
+      const next: RunState = { ...prev };
+      delete next.excludedRows;
+      delete next.compactExcluded;
+      return next;
+    });
+    toast('Restored all wells to active.', u);
+  }, [toast, snap]);
+
+  const setCompactExcluded = useCallback((compact: boolean) => {
+    setState((prev) => ({ ...prev, compactExcluded: compact || undefined }));
+  }, []);
 
   const applyFix = useCallback(
     (fixIndex: number) => {
@@ -1523,6 +1631,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         dupSet,
         removeSet,
         unimport,
+        toggleExcludedRow,
+        excludeRows,
+        includeRows,
+        keepOnlyRows,
+        restoreAllRows,
+        setCompactExcluded,
         applyFix,
         findFixes,
         saveRun,

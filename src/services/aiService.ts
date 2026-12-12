@@ -37,9 +37,11 @@ export interface DiagnosticsPayload {
   totalVials: number;
   vialVolume: number | string;
   threshold: number | string;
+  dilutionFactor?: number | string;
   solvent?: string;
   reagents: any[];
   issues: any[];
+  detailedIssues?: Array<{ type?: string; code?: string; message?: string }>;
   deckWarnings?: any[];
 }
 
@@ -51,70 +53,115 @@ export interface TlcInterpretationPayload {
   stain?: string;
 }
 
-export async function fetchAiSynthesisReport(payload: SynthesisReportPayload): Promise<string> {
-  try {
-    const res = await fetch('/api/ai/synthesis-report', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(45000),
-    });
-
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data?.error || `Server error: ${res.status}`);
+async function parseResponseBody(res: Response): Promise<{ data: any; rawText: string; isHtml: boolean }> {
+  if (typeof (res as any).text === 'function') {
+    const rawText = await res.text();
+    const trimmed = rawText.trim();
+    const looksHtml =
+      trimmed.startsWith('<!') ||
+      trimmed.startsWith('<html') ||
+      trimmed.startsWith('<HTML') ||
+      trimmed.startsWith('<head') ||
+      trimmed.startsWith('<body');
+    if (!trimmed) {
+      return { data: null, rawText, isHtml: false };
     }
-    return data.report;
-  } catch (err: any) {
-    if (err.name === 'TimeoutError' || err.message?.includes('aborted')) {
-      throw new Error('AI analysis timed out after 45 seconds. Please try again.');
+    if (looksHtml) {
+      return { data: null, rawText, isHtml: true };
     }
-    throw err;
+    try {
+      return { data: JSON.parse(trimmed), rawText, isHtml: false };
+    } catch {
+      return { data: null, rawText, isHtml: false };
+    }
   }
+  // Fallback for unit-test Response mocks that only implement res.json()
+  const data = await res.json();
+  return { data, rawText: '', isHtml: false };
+}
+
+async function postAiJson<T = any>(
+  url: string,
+  payload: unknown,
+  timeoutMs: number,
+  timeoutLabel: string
+): Promise<T> {
+  const maxAttempts = 2;
+  let lastError: Error | null = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+
+      const { data, rawText, isHtml } = await parseResponseBody(res);
+
+      // Retry once on transient proxy/gateway HTML responses (502/503/504)
+      const isTransientGateway =
+        (res.status === 502 || res.status === 503 || res.status === 504) && isHtml;
+      if (isTransientGateway && attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 900));
+        continue;
+      }
+
+      if (isHtml || (!data && rawText)) {
+        const statusHint = res.status ? ` (HTTP ${res.status})` : '';
+        throw new Error(
+          res.status === 502 || res.status === 503 || res.status === 504
+            ? `The AI server returned a temporary gateway error${statusHint}. Please retry in a few seconds.`
+            : `The AI endpoint returned HTML instead of JSON${statusHint}. Please reload or retry in a moment.`
+        );
+      }
+
+      if (!res.ok) {
+        throw new Error(data?.error || `Server error: ${res.status}`);
+      }
+      return data as T;
+    } catch (err: any) {
+      if (err?.name === 'TimeoutError' || err?.message?.includes('aborted')) {
+        throw new Error(`${timeoutLabel} timed out after ${Math.round(timeoutMs / 1000)} seconds. Please try again.`);
+      }
+      lastError = err instanceof Error ? err : new Error(String(err));
+      // Do not retry non-gateway errors (e.g. 4xx/500 JSON errors from backend)
+      break;
+    }
+  }
+
+  throw lastError || new Error(`${timeoutLabel} failed.`);
+}
+
+export async function fetchAiSynthesisReport(payload: SynthesisReportPayload): Promise<string> {
+  const data = await postAiJson<{ report: string }>(
+    '/api/ai/synthesis-report',
+    payload,
+    45000,
+    'AI analysis'
+  );
+  return data.report;
 }
 
 export async function fetchAiDiagnostics(payload: DiagnosticsPayload): Promise<string> {
-  try {
-    const res = await fetch('/api/ai/diagnostics', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(45000),
-    });
-
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data?.error || `Server error: ${res.status}`);
-    }
-    return data.advice;
-  } catch (err: any) {
-    if (err.name === 'TimeoutError' || err.message?.includes('aborted')) {
-      throw new Error('AI diagnostics timed out after 45 seconds. Please try again.');
-    }
-    throw err;
-  }
+  const data = await postAiJson<{ advice: string }>(
+    '/api/ai/diagnostics',
+    payload,
+    45000,
+    'AI diagnostics'
+  );
+  return data.advice;
 }
 
 export async function fetchAiTlcInterpretation(payload: TlcInterpretationPayload): Promise<string> {
-  try {
-    const res = await fetch('/api/ai/tlc-interpret', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(45000),
-    });
-
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data?.error || `Server error: ${res.status}`);
-    }
-    return data.interpretation;
-  } catch (err: any) {
-    if (err.name === 'TimeoutError' || err.message?.includes('aborted')) {
-      throw new Error('TLC interpretation timed out after 45 seconds. Please try again.');
-    }
-    throw err;
-  }
+  const data = await postAiJson<{ interpretation: string }>(
+    '/api/ai/tlc-interpret',
+    payload,
+    45000,
+    'TLC interpretation'
+  );
+  return data.interpretation;
 }
 
 export interface SolventSystemRecommendation {
@@ -158,25 +205,13 @@ export interface SolventAdvisorPayload {
 }
 
 export async function fetchAiSolventSystems(payload: SolventAdvisorPayload): Promise<SolventSuggestionResponse> {
-  try {
-    const res = await fetch('/api/ai/solvent-systems', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(45000),
-    });
-
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data?.error || `Server error: ${res.status}`);
-    }
-    return data.data;
-  } catch (err: any) {
-    if (err.name === 'TimeoutError' || err.message?.includes('aborted')) {
-      throw new Error('Solvent system recommendation timed out after 45 seconds. Please try again.');
-    }
-    throw err;
-  }
+  const data = await postAiJson<{ data: SolventSuggestionResponse }>(
+    '/api/ai/solvent-systems',
+    payload,
+    45000,
+    'Solvent system recommendation'
+  );
+  return data.data;
 }
 
 export interface MeetingBulletsPayload {
@@ -189,25 +224,13 @@ export interface MeetingBulletsPayload {
 }
 
 export async function fetchAiMeetingBullets(payload: MeetingBulletsPayload): Promise<string[]> {
-  try {
-    const res = await fetch('/api/ai/meeting-bullets', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(45000),
-    });
-
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data?.error || `Server error: ${res.status}`);
-    }
-    return data.bullets;
-  } catch (err: any) {
-    if (err.name === 'TimeoutError' || err.message?.includes('aborted')) {
-      throw new Error('Meeting bullets generation timed out after 45 seconds. Please try again.');
-    }
-    throw err;
-  }
+  const data = await postAiJson<{ bullets: string[] }>(
+    '/api/ai/meeting-bullets',
+    payload,
+    45000,
+    'Meeting bullets generation'
+  );
+  return data.bullets;
 }
 
 export interface TlcVisionQcLaneSummary {
@@ -253,25 +276,11 @@ export interface TlcVisionQcResult {
 }
 
 export async function fetchAiTlcVisionQc(payload: TlcVisionQcPayload): Promise<TlcVisionQcResult> {
-  try {
-    const res = await fetch('/api/ai/tlc-vision-qc', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(60000),
-    });
-
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data?.error || `Server error: ${res.status}`);
-    }
-    return data.data;
-  } catch (err: any) {
-    if (err.name === 'TimeoutError' || err.message?.includes('aborted')) {
-      throw new Error('AI Vision QC timed out after 60 seconds. Please try again.');
-    }
-    throw err;
-  }
+  const data = await postAiJson<{ data: TlcVisionQcResult }>(
+    '/api/ai/tlc-vision-qc',
+    payload,
+    60000,
+    'AI Vision QC'
+  );
+  return data.data;
 }
-
-

@@ -165,7 +165,10 @@ export const FixDiffModal: React.FC<FixDiffModalProps> = ({
         {/* Body */}
         <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
           <p className="sub" style={{ margin: 0, fontSize: '13px', lineHeight: 1.5 }}>
-            Review the simulated changes below before applying. Robowski has verified that this single change
+            Review the simulated changes below before applying. Robowski has verified that{' '}
+            {paramDiffs.length > 1
+              ? `combining these ${paramDiffs.length} changes`
+              : 'this single change'}{' '}
             satisfies all liquid handling rules with zero blocking issues.
           </p>
 

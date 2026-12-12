@@ -54,4 +54,53 @@ describe('Auto-Fix Solver & Diagnostics', () => {
     expect(reasons.length).toBeGreaterThan(0);
     expect(reasons.some((r) => r.includes('undiluted stocks') || r.includes('Vial'))).toBe(true);
   });
+
+  it('suggests multiple combined multi-parameter fixes when no single change clears all blockers', () => {
+    // Vial 500 µL, threshold 50 µL:
+    // R1 stock 100 mM, target 110 mM -> 550 µL (> 500 µL vial)
+    // R2 stock 100 mM, target 110 mM -> 550 µL (> 500 µL vial)
+    // NO single change can fix this (even infinite stock for one reagent still leaves 550 µL for the other).
+    // Combined changes (e.g. raising both R1 and R2 stocks together) clear every blocking issue.
+    const data = {
+      vialVolume: 500,
+      threshold: 50,
+      dilutionFactor: 5,
+      reactionSolvent: 'ethanol',
+      leftoverMl: 2,
+      reagents: [
+        { code: 'R1', stock: 100, min: 110, step: 1, max: 110 },
+        { code: 'R2', stock: 100, min: 110, step: 1, max: 110 },
+      ],
+    };
+
+    const fixes = suggestFixes(data);
+    expect(fixes.length).toBeGreaterThanOrEqual(1);
+    expect(fixes.every((f) => (f.changeCount ?? 1) >= 2)).toBe(true);
+    expect(
+      fixes.some((f) => f.patch.stocks && Object.keys(f.patch.stocks).length >= 2)
+    ).toBe(true);
+  });
+
+  it('suggests diverse combined fixes when a 3-reagent range conflict cannot be fixed by any single change', () => {
+    // 3 reagents at 100 mM stock, range 10..70 mM in a 500 µL vial (threshold 50 µL):
+    // At (70, 70, 70) direct volumes are 350 + 350 + 350 = 1050 µL (> 500 µL vial).
+    // No single stock, vial, threshold, or dilution factor change alone can clear all vials.
+    const data = {
+      vialVolume: 500,
+      threshold: 50,
+      dilutionFactor: 5,
+      reactionSolvent: 'ethanol',
+      leftoverMl: 2,
+      reagents: [
+        { code: 'R1', stock: 100, min: 10, step: 60, max: 70 },
+        { code: 'R2', stock: 100, min: 10, step: 60, max: 70 },
+        { code: 'R3', stock: 100, min: 10, step: 60, max: 70 },
+      ],
+    };
+
+    const fixes = suggestFixes(data);
+    expect(fixes.length).toBeGreaterThanOrEqual(2);
+    expect(fixes.every((f) => (f.changeCount ?? 1) >= 2)).toBe(true);
+  });
 });
+

@@ -134,4 +134,51 @@ describe('AI Services Integration', () => {
     expect(result.systems[0].name).toBe('30% Ethyl Acetate / 70% Hexanes');
     expect(fakeFetch).toHaveBeenCalledWith('/api/ai/solvent-systems', expect.anything());
   });
+
+  it('retries once on a transient HTML 502 gateway response and succeeds when retry returns JSON', async () => {
+    const fakeFetch = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 502,
+        text: async () => '<html><head><title>502 Bad Gateway</title></head><body>502</body></html>',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ success: true, advice: 'Raise stock A to 200 mM.' }),
+      });
+    vi.stubGlobal('fetch', fakeFetch);
+
+    const advice = await fetchAiDiagnostics({
+      totalVials: 54,
+      vialVolume: 700,
+      threshold: 50,
+      reagents: [{ code: 'A', stock: 100 }],
+      issues: [{ code: 'solvent', neg: 2 }],
+    });
+
+    expect(advice).toBe('Raise stock A to 200 mM.');
+    expect(fakeFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('throws a clean gateway error instead of Unexpected token < when HTML persists', async () => {
+    const fakeFetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 502,
+      text: async () => '<html> <head><title>Error 502</title></head></html>',
+    });
+    vi.stubGlobal('fetch', fakeFetch);
+
+    await expect(
+      fetchAiDiagnostics({
+        totalVials: 54,
+        vialVolume: 700,
+        threshold: 50,
+        reagents: [],
+        issues: [],
+      })
+    ).rejects.toThrow(/temporary gateway error \(HTTP 502\)/i);
+  });
 });
+

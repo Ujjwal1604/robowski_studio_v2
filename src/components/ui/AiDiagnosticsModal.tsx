@@ -8,9 +8,11 @@ interface AiDiagnosticsModalProps {
   totalVials: number;
   vialVolume: number | string;
   threshold: number | string;
+  dilutionFactor?: number | string;
   solvent?: string;
   reagents: any[];
   issues: any[];
+  detailedIssues?: Array<{ type?: string; code?: string; message?: string }>;
   deckWarnings?: any[];
 }
 
@@ -21,9 +23,11 @@ export const AiDiagnosticsModal: React.FC<AiDiagnosticsModalProps> = ({
   totalVials,
   vialVolume,
   threshold,
+  dilutionFactor,
   solvent,
   reagents,
   issues,
+  detailedIssues,
   deckWarnings,
 }) => {
   const [advice, setAdvice] = useState<string>('');
@@ -42,15 +46,20 @@ export const AiDiagnosticsModal: React.FC<AiDiagnosticsModalProps> = ({
         totalVials,
         vialVolume,
         threshold,
+        dilutionFactor,
         solvent,
         reagents: reagents.map((r) => ({
           code: r.code,
           name: r.name,
           stock: r.stock,
+          min: r.min,
+          step: r.step,
+          max: r.max,
           molarMass: r.molarMass,
           solvent: r.solvent,
         })),
         issues,
+        detailedIssues,
         deckWarnings,
       };
 
@@ -60,7 +69,7 @@ export const AiDiagnosticsModal: React.FC<AiDiagnosticsModalProps> = ({
       console.error('AI Diagnostics error:', err);
       setError(
         err?.message?.includes('API key')
-          ? 'Gemini API key is not configured. Please ensure GEMINI_API_KEY is available in your environment.'
+          ? 'Gemini API key is not configured. Please check Settings > Secrets.'
           : err?.message || 'Could not analyze run constraints.'
       );
     } finally {
@@ -185,19 +194,23 @@ export const AiDiagnosticsModal: React.FC<AiDiagnosticsModalProps> = ({
             }}
           >
             <div>
-              <b>{issues.length} Robot Issue(s) Detected</b> across {totalVials} vials (target volume {vialVolume} µL).
+              <b>{detailedIssues?.length || issues.length} Robot Issue(s) Detected</b> across {totalVials} vials (target volume {vialVolume} µL).
             </div>
-            {!advice && (
-              <button
-                type="button"
-                className="btn sm pri"
-                disabled={loading}
-                onClick={handleRunDiagnostics}
-                style={{ fontSize: '12px', height: '28px' }}
-              >
-                {loading ? 'Analyzing Pipetting Math…' : '✦ Run Diagnostics'}
-              </button>
-            )}
+            <button
+              type="button"
+              className="btn sm pri"
+              disabled={loading}
+              onClick={handleRunDiagnostics}
+              style={{ fontSize: '12px', height: '28px' }}
+            >
+              {loading
+                ? 'Analyzing Pipetting Math…'
+                : advice
+                ? '↻ Re-run Diagnostics'
+                : error
+                ? '↻ Retry Diagnostics'
+                : '✦ Run Diagnostics'}
+            </button>
           </div>
 
           {error && (

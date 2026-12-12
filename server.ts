@@ -98,16 +98,14 @@ const getGenAIClient = () => {
 
 /**
  * Robust, high-speed AI content generation:
- * 1. gemini-3.1-flash-lite (high free quota, fast response)
- * 2. gemini-3.5-flash-lite (seamless fallback if 3.1 experiences demand spikes)
- * 3. gemini-3.8-flash (thinking LOW)
- * Handles transient 503 spikes with exponential backoff before falling over.
+ * 1. gemini-4-hydrogen (fast Gemini 4 Flash with LOW thinking level)
+ * 2. gemini-3.5-flash-lite (high-throughput fallback on demand spikes)
+ * Handles transient 503 spikes with brief retry before falling over.
  */
 async function generateAiContent(ai: GoogleGenAI, prompt: string): Promise<string> {
   const modelsToTry = [
-    { name: 'gemini-3.1-flash-lite', config: {} },
+    { name: 'gemini-4-hydrogen', config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
     { name: 'gemini-3.5-flash-lite', config: {} },
-    { name: 'gemini-3.8-flash', config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
   ];
 
   let lastError: any = null;
@@ -173,7 +171,7 @@ app.get('/api/ai/status', (_req, res) => {
   res.json({
     status: 'ok',
     hasKey: Boolean(process.env.GEMINI_API_KEY),
-    model: 'gemini-3.1-flash-lite',
+    model: 'gemini-4-hydrogen',
   });
 });
 
@@ -359,8 +357,20 @@ app.post('/api/ai/diagnostics', async (req, res) => {
       return;
     }
 
-    const { runName, totalVials, vialVolume, threshold, solvent, reagents, issues, deckWarnings } =
-      req.body;
+    const {
+      runName,
+      totalVials,
+      vialVolume,
+      threshold,
+      dilutionFactor,
+      solvent,
+      reagents,
+      issues,
+      detailedIssues,
+      deckWarnings,
+    } = req.body || {};
+
+    const compactDetailed = Array.isArray(detailedIssues) ? detailedIssues.slice(0, 15) : [];
 
     const prompt = `You are an expert robotic automation engineer and chemist specializing in automated liquid handlers (e.g., Tecan, Chemspeed, Hamilton, Robowski workstations).
 
@@ -370,14 +380,16 @@ RUN CONFIGURATION:
 - Run Name: ${runName || 'Robowski Plate Screen'}
 - Plate Size: ${totalVials} vials
 - Total Vial Target Volume: ${vialVolume} µL
-- Solvent Minimum Threshold: ${threshold} µL
+- Minimum Pipetting Threshold: ${threshold} µL
+- Auto-Dilution Factor (N): ${dilutionFactor ?? 5}×
 - Bulk Solvent: ${solvent || 'ethanol'}
 
-REAGENTS & STOCKS:
+REAGENTS, STOCKS & TARGET RANGES:
 ${JSON.stringify(reagents || [], null, 2)}
 
-DETECTED ROBOT & MATH ISSUES:
+SUMMARY OF FAILING REAGENT CHECKS:
 ${JSON.stringify(issues || [], null, 2)}
+${compactDetailed.length ? `\nSPECIFIC BLOCKING MESSAGES (sample):\n${JSON.stringify(compactDetailed, null, 2)}` : ''}
 
 DECK WARNINGS:
 ${JSON.stringify(deckWarnings || [], null, 2)}
@@ -385,9 +397,9 @@ ${JSON.stringify(deckWarnings || [], null, 2)}
 TASK:
 Analyze these liquid handling errors and provide a clear, practical diagnostic briefing for the chemist.
 Include:
-1. **Root Cause Analysis**: Why did the math or deck violate robot physical constraints (e.g., why solvent volume went negative, why pipette transfers fell below ${threshold} µL, or why multi-tier _N/_N2 dilutions became necessary)?
-2. **Step-by-Step Resolution**: Exact, quantitative adjustments to stock concentrations (e.g., "Prepare Stock Reagent A at 250 mM instead of 500 mM"), total vial volume, or screening ranges.
-3. **Deck & Tip Optimization**: Practical bench tips to minimize pipette tip consumption, avoid cross-contamination, and prevent evaporation.
+1. **Root Cause Analysis**: Why did the math or deck violate robot physical constraints (e.g., why solvent volume went negative, why pipette transfers fell below ${threshold} µL or exceeded 1000 µL, or why multi-tier _N/_N2 dilutions inflated total volume)?
+2. **Concrete Multi-Parameter Fix Options**: Provide 2–3 distinct, quantitative fix strategies (including combined changes when no single parameter change works — e.g., Option A: adjust stock concentrations together; Option B: adjust vial volume + threshold or dilution factor N; Option C: narrow screening upper/lower bounds) with exact numbers.
+3. **Deck & Bench Prep Tips**: Practical bench tips to verify solubility, minimize pipette tip consumption, and avoid evaporation.
 
 Format your response in clean markdown with bullet points and bold highlights.`;
 
@@ -860,7 +872,7 @@ AUDIT RULES (THINK LIKE A CHEMIST):
         },
       },
       {
-        name: 'gemini-3.1-flash-lite',
+        name: 'gemini-3.5-flash-lite',
         config: {
           responseMimeType: 'application/json',
           responseSchema: qcSchema,
@@ -1012,6 +1024,21 @@ AUDIT RULES (THINK LIKE A CHEMIST):
     console.error('Error running TLC Vision QC:', err);
     res.status(500).json({ error: cleanErrorMessage(err) });
   }
+});
+
+// Ensure unmatched /api/* routes always return JSON instead of falling through to SPA HTML
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: `API route not found: ${req.method} ${req.originalUrl}` });
+});
+
+// JSON error handler for Express middleware errors (e.g. malformed JSON or oversized payload)
+app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (req.path.startsWith('/api')) {
+    const status = Number(err?.status || err?.statusCode) || 500;
+    res.status(status).json({ error: cleanErrorMessage(err) });
+    return;
+  }
+  next(err);
 });
 
 // Start dev Vite server or serve static bundle in production

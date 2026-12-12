@@ -371,11 +371,12 @@ export interface SavedRun {
 }
 
 export interface VerifiedFix {
-  kind: 'threshold' | 'vial' | 'dilution' | 'stock' | 'both';
+  kind: 'threshold' | 'vial' | 'dilution' | 'stock' | 'both' | 'multi';
   label: string;
   patch: Record<string, any>;
   warns: number;
   dist?: number;
+  changeCount?: number;
 }
 
 export interface TlcLane {

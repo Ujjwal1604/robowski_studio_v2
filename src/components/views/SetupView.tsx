@@ -2302,23 +2302,44 @@ export const SetupView: React.FC = () => {
                 {run.blockingIssues > 0 && fixes.length > 0 ? (
                   <div className="issue warn" role="status" aria-live="polite">
                     <span>
-                      <b>Verified fixes</b> (each one was recalculated and clears every blocking
-                      check)
+                      <b>Verified fixes</b> (each option was recalculated and clears every blocking
+                      check
+                      {fixes.some((f) => (f.changeCount ?? 1) > 1)
+                        ? ' — includes combined multi-parameter options'
+                        : ''}
+                      )
                     </span>
                     <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '6px' }}>
-                      {fixes.map((f, fi) => (
-                        <button
-                          key={fi}
-                          type="button"
-                          className="btn sm"
-                          onClick={() => setInspectFixIndex(fi)}
-                          title="Inspect solution diff and simulated impact before applying"
-                        >
-                          {f.label}
-                        </button>
-                      ))}
+                      {fixes.map((f, fi) => {
+                        const isMulti = (f.changeCount ?? 1) > 1;
+                        return (
+                          <button
+                            key={fi}
+                            type="button"
+                            className="btn sm"
+                            onClick={() => setInspectFixIndex(fi)}
+                            title="Inspect solution diff and simulated impact before applying"
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                          >
+                            <span>{f.label}</span>
+                            {isMulti && (
+                              <span
+                                className="mono"
+                                style={{
+                                  fontSize: '10px',
+                                  opacity: 0.75,
+                                  borderLeft: '1px solid currentColor',
+                                  paddingLeft: '5px',
+                                }}
+                              >
+                                {f.changeCount} changes
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
                     </div>
-                    {fixes.some((f) => f.kind === 'stock') && (
+                    {fixes.some((f) => f.kind === 'stock' || Boolean(f.patch?.stocks)) && (
                       <span className="hint" style={{ flexBasis: '100%', marginTop: '4px' }}>
                         A stock change means preparing that stock at the new concentration. Check it
                         still dissolves.
@@ -2346,14 +2367,27 @@ export const SetupView: React.FC = () => {
                   )
                 ) : run.blockingIssues > 0 && !fixesDone ? (
                   <div className="hint" role="status" aria-live="polite">
-                    Looking for a verified fix…
+                    Looking for verified single &amp; combined fixes…
                   </div>
                 ) : run.blockingIssues > 0 && fixesDone && !fixes.length ? (
                   <>
-                    <div className="issue warn" role="status" aria-live="polite">
+                    <div
+                      className="issue warn"
+                      role="status"
+                      aria-live="polite"
+                      style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}
+                    >
                       <span>
-                        <b>No single change fixes this</b>
+                        <b>No automatic parameter combination fixes this</b> — you may need to narrow
+                        a concentration range or skip extreme wells.
                       </span>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        onClick={() => setAiDiagnosticsOpen(true)}
+                      >
+                        ✦ Ask AI Diagnostics
+                      </button>
                     </div>
                     {whyNot.length > 0 && (
                       <div className="issue warn" role="status" aria-live="polite">
@@ -2647,9 +2681,18 @@ export const SetupView: React.FC = () => {
         totalVials={run?.reactions || 0}
         vialVolume={state.vialVolume}
         threshold={state.threshold}
+        dilutionFactor={state.dilutionFactor}
         solvent={state.reactionSolvent}
         reagents={state.reagents}
         issues={run?.blockingIssues ? cs.filter((c) => !c.okMin || !c.okMax || c.neg) : []}
+        detailedIssues={
+          run?.issues
+            ? run.issues
+                .filter((i) => i.severity === 'block')
+                .slice(0, 15)
+                .map((i) => ({ type: i.type, code: i.code, message: i.message }))
+            : []
+        }
         deckWarnings={run?.deck?.positions_fit === false && run?.deck?.positions_message ? [run.deck.positions_message] : []}
       />
 

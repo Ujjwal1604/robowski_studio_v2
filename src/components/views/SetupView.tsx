@@ -2309,7 +2309,7 @@ export const SetupView: React.FC = () => {
                         : ''}
                       )
                     </span>
-                    <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '6px' }}>
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '8px', width: '100%' }}>
                       {fixes.map((f, fi) => {
                         const isMulti = (f.changeCount ?? 1) > 1;
                         return (
@@ -2319,17 +2319,31 @@ export const SetupView: React.FC = () => {
                             className="btn sm"
                             onClick={() => setInspectFixIndex(fi)}
                             title="Inspect solution diff and simulated impact before applying"
-                            style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: '8px',
+                              height: 'auto',
+                              minHeight: '30px',
+                              padding: '6px 10px',
+                              lineHeight: 1.35,
+                              textAlign: 'left',
+                              whiteSpace: 'normal',
+                              maxWidth: '100%',
+                            }}
                           >
-                            <span>{f.label}</span>
+                            <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{f.label}</span>
                             {isMulti && (
                               <span
                                 className="mono"
                                 style={{
-                                  fontSize: '10px',
-                                  opacity: 0.75,
+                                  fontSize: '10.5px',
+                                  opacity: 0.78,
                                   borderLeft: '1px solid currentColor',
-                                  paddingLeft: '5px',
+                                  paddingLeft: '7px',
+                                  whiteSpace: 'nowrap',
+                                  flexShrink: 0,
                                 }}
                               >
                                 {f.changeCount} changes

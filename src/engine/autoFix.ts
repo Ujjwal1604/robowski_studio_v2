@@ -47,13 +47,34 @@ function formatFixLabel(data: any, patch: Record<string, any>): string {
   const rs = data.reagents || [];
 
   if (patch.stocks && typeof patch.stocks === 'object') {
-    const keys = Object.keys(patch.stocks)
+    const entries = Object.keys(patch.stocks)
       .map(Number)
-      .sort((a, b) => a - b);
-    for (const k of keys) {
-      const r = rs[k];
-      if (!r) continue;
-      parts.push(`${r.code} stock ${num(r.stock)} → ${patch.stocks[k]} mM`);
+      .sort((a, b) => a - b)
+      .map((k) => ({
+        idx: k,
+        code: rs[k]?.code || `R${k + 1}`,
+        cur: num(rs[k]?.stock),
+        next: num(patch.stocks[k]),
+      }))
+      .filter((e) => e.cur > 0 && e.next > 0);
+
+    if (entries.length >= 3) {
+      const samePair = entries.every((e) => e.cur === entries[0].cur && e.next === entries[0].next);
+      const ratio0 = entries[0].next / entries[0].cur;
+      const sameFactor = entries.every((e) => Math.abs(e.next / e.cur - ratio0) <= ratio0 * 0.03);
+      const allReagents = entries.length === rs.length;
+      const who = allReagents ? `All ${entries.length}` : entries.map((e) => e.code).join(', ');
+
+      if (samePair) {
+        parts.push(`${who} stocks ${entries[0].cur} → ${entries[0].next} mM`);
+      } else if (sameFactor) {
+        const factorLabel = Number(ratio0.toPrecision(2));
+        parts.push(`${who} stocks ×${factorLabel}`);
+      } else {
+        entries.forEach((e) => parts.push(`${e.code} ${e.cur} → ${e.next} mM`));
+      }
+    } else {
+      entries.forEach((e) => parts.push(`${e.code} stock ${e.cur} → ${e.next} mM`));
     }
   }
   if (patch.vialVolume != null && patch.vialVolume !== vial) {
@@ -66,6 +87,22 @@ function formatFixLabel(data: any, patch: Record<string, any>): string {
     parts.push(`Dilution ${curN}× → ${patch.dilutionFactor}×`);
   }
   return parts.join(' + ');
+}
+
+function isStrictSupersetPatch(sub: Record<string, any>, sup: Record<string, any>): boolean {
+  const subCount = countPatchChanges(sub);
+  const supCount = countPatchChanges(sup);
+  if (supCount <= subCount) return false;
+  if (sub.threshold != null && sup.threshold !== sub.threshold) return false;
+  if (sub.vialVolume != null && sup.vialVolume !== sub.vialVolume) return false;
+  if (sub.dilutionFactor != null && sup.dilutionFactor !== sub.dilutionFactor) return false;
+  if (sub.stocks && typeof sub.stocks === 'object') {
+    if (!sup.stocks || typeof sup.stocks !== 'object') return false;
+    for (const [k, v] of Object.entries(sub.stocks)) {
+      if (sup.stocks[k] !== v) return false;
+    }
+  }
+  return true;
 }
 
 function roundStock(v: number): number {
@@ -645,10 +682,16 @@ export function suggestFixes(data: any): VerifiedFix[] {
         (a.dist || 0) - (b.dist || 0) ||
         a.warns - b.warns
     );
+    // Filter out redundant supersets (e.g. "All 6 stocks + Vial 900" when "All 6 stocks" alone already works)
+    const prunedMulti = sortedMulti.filter(
+      (cand) =>
+        !out.some((existing) => isStrictSupersetPatch(existing.patch, cand.patch) && cand.warns >= existing.warns) &&
+        !sortedMulti.some((other) => other !== cand && isStrictSupersetPatch(other.patch, cand.patch) && cand.warns >= other.warns)
+    );
     const chosenBuckets = new Set<string>();
     const picked: VerifiedFix[] = [];
     // First pass: one top solution per strategy bucket so user sees diverse choices
-    for (const m of sortedMulti) {
+    for (const m of prunedMulti) {
       if (!chosenBuckets.has(m.bucket)) {
         chosenBuckets.add(m.bucket);
         const { bucket: _b, ...fix } = m;
@@ -658,7 +701,7 @@ export function suggestFixes(data: any): VerifiedFix[] {
     }
     // Second pass: fill up to 5 total combined fixes
     if (picked.length < 5) {
-      for (const m of sortedMulti) {
+      for (const m of prunedMulti) {
         const { bucket: _b, ...fix } = m;
         if (!picked.some((p) => canonicalPatchKey(p.patch) === canonicalPatchKey(fix.patch))) {
           picked.push(fix);

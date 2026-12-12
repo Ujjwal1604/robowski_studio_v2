@@ -99,8 +99,26 @@ describe('Auto-Fix Solver & Diagnostics', () => {
     };
 
     const fixes = suggestFixes(data);
-    expect(fixes.length).toBeGreaterThanOrEqual(2);
+    expect(fixes.length).toBeGreaterThanOrEqual(1);
     expect(fixes.every((f) => (f.changeCount ?? 1) >= 2)).toBe(true);
+    // Uniform 3-stock change should be formatted concisely instead of repeating each reagent
+    expect(fixes.some((f) => /All 3 stocks \d+ → \d+ mM/.test(f.label))).toBe(true);
+    // Should not include dominated supersets of an already-working "All 3 stocks" fix
+    const allStocksFix = fixes.find(
+      (f) => f.patch.stocks && Object.keys(f.patch.stocks).length === 3 && f.patch.vialVolume == null && f.patch.threshold == null
+    );
+    if (allStocksFix) {
+      const dominated = fixes.find(
+        (f) =>
+          f !== allStocksFix &&
+          f.patch.stocks &&
+          Object.keys(f.patch.stocks).length === 3 &&
+          JSON.stringify(f.patch.stocks) === JSON.stringify(allStocksFix.patch.stocks) &&
+          (f.patch.vialVolume != null || f.patch.threshold != null) &&
+          f.warns >= allStocksFix.warns
+      );
+      expect(dominated).toBeUndefined();
+    }
   });
 });
 

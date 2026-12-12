@@ -1073,18 +1073,49 @@ export const CombinationsView: React.FC = () => {
                 <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--mut)', marginBottom: '8px' }}>
                   Verified Auto-Fix Solutions:
                 </div>
-                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                  {fixes.map((f, fi) => (
-                    <button
-                      key={fi}
-                      type="button"
-                      className="btn sm"
-                      onClick={() => setInspectFixIndex(fi)}
-                      title="Inspect solution diff and simulated impact before applying"
-                    >
-                      {f.label}
-                    </button>
-                  ))}
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', width: '100%' }}>
+                  {fixes.map((f, fi) => {
+                    const isMulti = (f.changeCount ?? 1) > 1;
+                    return (
+                      <button
+                        key={fi}
+                        type="button"
+                        className="btn sm"
+                        onClick={() => setInspectFixIndex(fi)}
+                        title="Inspect solution diff and simulated impact before applying"
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '8px',
+                          height: 'auto',
+                          minHeight: '30px',
+                          padding: '6px 10px',
+                          lineHeight: 1.35,
+                          textAlign: 'left',
+                          whiteSpace: 'normal',
+                          maxWidth: '100%',
+                        }}
+                      >
+                        <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{f.label}</span>
+                        {isMulti && (
+                          <span
+                            className="mono"
+                            style={{
+                              fontSize: '10.5px',
+                              opacity: 0.78,
+                              borderLeft: '1px solid currentColor',
+                              paddingLeft: '7px',
+                              whiteSpace: 'nowrap',
+                              flexShrink: 0,
+                            }}
+                          >
+                            {f.changeCount} changes
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             )}

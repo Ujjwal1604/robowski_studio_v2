@@ -7,6 +7,7 @@ const TABS: [string, string][] = [
   ['predict', 'Predict'],
   ['deck', 'Deck'],
   ['robot', 'Robot'],
+  ['uv', 'UV-Vis'],
   ['tlc', 'TLC Map'],
   ['eln', 'HTE Notebook'],
   ['export', 'Export'],
@@ -33,6 +34,9 @@ export const StepsNav: React.FC = () => {
     }
     if (id === 'robot') {
       return visited.robot ? 'done' : '';
+    }
+    if (id === 'uv') {
+      return visited.uv ? 'done' : '';
     }
     if (id === 'tlc') {
       return visited.tlc ? 'done' : '';

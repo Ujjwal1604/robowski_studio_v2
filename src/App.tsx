@@ -9,6 +9,7 @@ import {
   PredictionView,
   DeckView,
   RobotView,
+  UvVisView,
   ExportView,
   TlcView,
   ElnView,
@@ -66,6 +67,11 @@ export const App: React.FC = () => {
         )}
         {view === 'deck' && <DeckView />}
         {view === 'robot' && <RobotView />}
+        {mountedViews.uv && (
+          <div style={{ display: view === 'uv' ? 'block' : 'none' }}>
+            <UvVisView />
+          </div>
+        )}
         <div style={{ display: view === 'tlc' ? 'block' : 'none' }}>
           <TlcView />
         </div>

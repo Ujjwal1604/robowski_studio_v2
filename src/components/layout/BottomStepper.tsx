@@ -13,9 +13,10 @@ const STEPS: StepDef[] = [
   { id: 'predict', label: '3. Predict', shortDesc: 'Reaction & LC-MS Mass Prediction' },
   { id: 'deck', label: '4. Deck Layout', shortDesc: 'Hood Positions & Tip Racks' },
   { id: 'robot', label: '5. Robot', shortDesc: 'Live Status, Commands & Diluter' },
-  { id: 'tlc', label: '6. TLC Map', shortDesc: 'Plate Photos & Spot Densitometry' },
-  { id: 'eln', label: '7. HTE Notebook', shortDesc: 'Hit Matrix & Observations' },
-  { id: 'export', label: '8. Export Package', shortDesc: 'Robot XLSX & Bench Sheets' },
+  { id: 'uv', label: '6. UV-Vis', shortDesc: 'Spectral Viewer, Dilution Planner & NNLS' },
+  { id: 'tlc', label: '7. TLC Map', shortDesc: 'Plate Photos & Spot Densitometry' },
+  { id: 'eln', label: '8. HTE Notebook', shortDesc: 'Hit Matrix & Observations' },
+  { id: 'export', label: '9. Export Package', shortDesc: 'Robot XLSX & Bench Sheets' },
 ];
 
 export const BottomStepper: React.FC = () => {

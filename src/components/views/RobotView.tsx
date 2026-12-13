@@ -328,6 +328,8 @@ export const RobotView: React.FC = () => {
     backendUrl,
     backendStatus,
     setBackendPanelOpen,
+    setView,
+    setVisited,
     toast,
   } = useApp();
 
@@ -4114,10 +4116,16 @@ export const RobotView: React.FC = () => {
           </div>
 
           <NanoDropPanel
+            section="controls"
             hw={hw}
             cmdBusy={cmdBusy}
             onRunCommand={runCommand}
             onToast={toast}
+            onOpenViewerTab={() => {
+              setVisited((v) => ({ ...v, uv: true }));
+              setView('uv');
+              window.scrollTo(0, 0);
+            }}
           />
         </>
       )}

@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -74,6 +74,9 @@ interface NanoDropPanelProps {
   cmdBusy: boolean;
   onRunCommand: (command: string, params?: Record<string, any>) => Promise<unknown>;
   onToast?: (msg: string) => void;
+  section?: 'all' | 'controls' | 'viewer';
+  onOpenViewerTab?: () => void;
+  onDatasetChange?: (dataset: ParsedNanoDropDataset | null) => void;
 }
 
 interface RefSlot {
@@ -186,8 +189,13 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
   cmdBusy,
   onRunCommand,
   onToast,
+  section = 'all',
+  onOpenViewerTab,
+  onDatasetChange,
 }) => {
-  const [subTab, setSubTab] = useState<'controls' | 'viewer'>('controls');
+  const [subTab, setSubTab] = useState<'controls' | 'viewer'>(section === 'viewer' ? 'viewer' : 'controls');
+  const activeSubTab: 'controls' | 'viewer' =
+    section === 'controls' ? 'controls' : section === 'viewer' ? 'viewer' : subTab;
   const [ndModel, setNdModel] = useState<'nd_2000c' | 'nd_2000'>('nd_2000c');
   const [prepBusy, setPrepBusy] = useState<boolean>(false);
 
@@ -197,6 +205,9 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
   const mainSvgRef = useRef<SVGSVGElement | null>(null);
 
   const [dataset, setDataset] = useState<ParsedNanoDropDataset | null>(null);
+  useEffect(() => {
+    onDatasetChange?.(dataset);
+  }, [dataset, onDatasetChange]);
   const [parseError, setParseError] = useState<string>('');
   const [skipRemove, setSkipRemove] = useState<boolean>(true);
   const [blankId, setBlankId] = useState<string>('');
@@ -1035,7 +1046,11 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
         <div>
           <h2 style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: 0 }}>
             <Microscope size={18} />
-            NanoDrop UV-Vis Studio
+            {section === 'viewer'
+              ? 'UV-Vis Spectral Viewer & Analysis'
+              : section === 'controls'
+              ? 'NanoDrop Pedestal & Lid Hardware'
+              : 'NanoDrop UV-Vis Studio'}
           </h2>
           <div
             style={{
@@ -1048,79 +1063,100 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
               flexWrap: 'wrap',
             }}
           >
-            <span>Pedestal &amp; lid control</span>
-            <span aria-hidden="true">·</span>
-            <span>Interactive UV-Vis viewer, QC &amp; NNLS deconvolution</span>
-            <span aria-hidden="true">·</span>
-            <span
-              className="mono"
-              style={{
-                fontWeight: 600,
-                color: ndConnected ? 'var(--ok)' : 'var(--fg2)',
-              }}
-            >
-              {ndConnected
-                ? `● Connected (${activeNdId} · lid ${hw?.nanodropLidClosed ? 'closed' : 'open'})`
-                : '○ COM free for measure_spectrum.py'}
-            </span>
+            {section !== 'viewer' && <span>Pedestal &amp; lid control</span>}
+            {section === 'all' && <span aria-hidden="true">·</span>}
+            {section !== 'controls' && (
+              <span>
+                Import NanoDrop XML / CSV · Interactive spectra, auto-peaks, 0.5–1.0 AU dilution planner, NNLS deconvolution &amp; QC
+              </span>
+            )}
+            {section !== 'viewer' && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span
+                  className="mono"
+                  style={{
+                    fontWeight: 600,
+                    color: ndConnected ? 'var(--ok)' : 'var(--fg2)',
+                  }}
+                >
+                  {ndConnected
+                    ? `● Connected (${activeNdId} · lid ${hw?.nanodropLidClosed ? 'closed' : 'open'})`
+                    : '○ COM free for measure_spectrum.py'}
+                </span>
+              </>
+            )}
           </div>
         </div>
 
-        <div
-          role="tablist"
-          aria-label="NanoDrop workspace mode"
-          style={{
-            display: 'inline-flex',
-            gap: '4px',
-            padding: '3px',
-            borderRadius: '8px',
-            background: 'var(--soft)',
-            border: '1px solid var(--line)',
-          }}
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === 'controls'}
-            onClick={() => setSubTab('controls')}
+        {section === 'all' && (
+          <div
+            role="tablist"
+            aria-label="NanoDrop workspace mode"
             style={{
-              border: 'none',
-              borderRadius: '6px',
-              padding: '6px 12px',
-              fontSize: '12px',
-              fontWeight: subTab === 'controls' ? 700 : 500,
-              cursor: 'pointer',
-              whiteSpace: 'nowrap',
-              background: subTab === 'controls' ? 'var(--panel)' : 'transparent',
-              color: subTab === 'controls' ? 'var(--fg)' : 'var(--mut)',
+              display: 'inline-flex',
+              gap: '4px',
+              padding: '3px',
+              borderRadius: '8px',
+              background: 'var(--soft)',
+              border: '1px solid var(--line)',
             }}
           >
-            Pedestal &amp; Lid Controls
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSubTab === 'controls'}
+              onClick={() => setSubTab('controls')}
+              style={{
+                border: 'none',
+                borderRadius: '6px',
+                padding: '6px 12px',
+                fontSize: '12px',
+                fontWeight: activeSubTab === 'controls' ? 700 : 500,
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+                background: activeSubTab === 'controls' ? 'var(--panel)' : 'transparent',
+                color: activeSubTab === 'controls' ? 'var(--fg)' : 'var(--mut)',
+              }}
+            >
+              Pedestal &amp; Lid Controls
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSubTab === 'viewer'}
+              onClick={() => setSubTab('viewer')}
+              style={{
+                border: 'none',
+                borderRadius: '6px',
+                padding: '6px 12px',
+                fontSize: '12px',
+                fontWeight: activeSubTab === 'viewer' ? 700 : 500,
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+                background: activeSubTab === 'viewer' ? 'var(--panel)' : 'transparent',
+                color: activeSubTab === 'viewer' ? 'var(--fg)' : 'var(--mut)',
+              }}
+            >
+              Spectrum Viewer{dataset ? ` (${keptSpectra.length})` : ''}
+            </button>
+          </div>
+        )}
+
+        {section === 'controls' && onOpenViewerTab && (
           <button
             type="button"
-            role="tab"
-            aria-selected={subTab === 'viewer'}
-            onClick={() => setSubTab('viewer')}
-            style={{
-              border: 'none',
-              borderRadius: '6px',
-              padding: '6px 12px',
-              fontSize: '12px',
-              fontWeight: subTab === 'viewer' ? 700 : 500,
-              cursor: 'pointer',
-              whiteSpace: 'nowrap',
-              background: subTab === 'viewer' ? 'var(--panel)' : 'transparent',
-              color: subTab === 'viewer' ? 'var(--fg)' : 'var(--mut)',
-            }}
+            className="btn sm"
+            onClick={onOpenViewerTab}
+            style={{ whiteSpace: 'nowrap' }}
           >
-            Spectrum Viewer{dataset ? ` (${keptSpectra.length})` : ''}
+            Open UV-Vis Tab →
           </button>
-        </div>
+        )}
       </div>
 
       {/* ==================== TAB 1: HARDWARE CONTROLS ==================== */}
-      {subTab === 'controls' && (
+      {activeSubTab === 'controls' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
           {/* COM Lock Warning Strip when browser holds NanoDrop Arduino port */}
           {ndConnected && (
@@ -1388,17 +1424,23 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
             <button
               type="button"
               className="btn sm"
-              onClick={() => setSubTab('viewer')}
+              onClick={() => {
+                if (onOpenViewerTab) {
+                  onOpenViewerTab();
+                } else {
+                  setSubTab('viewer');
+                }
+              }}
               style={{ whiteSpace: 'nowrap' }}
             >
-              Open Spectrum Viewer
+              {onOpenViewerTab ? 'Open UV-Vis Tab →' : 'Open Spectrum Viewer'}
             </button>
           </div>
         </div>
       )}
 
       {/* ==================== TAB 2: SPECTRUM VIEWER & ANALYSIS ==================== */}
-      {subTab === 'viewer' && (
+      {activeSubTab === 'viewer' && (
         <div>
           {/* Dropzone / Multi-File Loader */}
           <div

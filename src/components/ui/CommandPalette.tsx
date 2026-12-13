@@ -206,11 +206,35 @@ export const CommandPalette: React.FC = () => {
       },
     },
     {
+      id: 'nav-robot',
+      category: 'Navigation',
+      title: 'Go to 5. Robot',
+      subtitle: 'Live robot status, automated runs, diluter & NanoDrop pedestal hardware',
+      badge: 'Step 5',
+      icon: '🤖',
+      action: () => {
+        setVisited((v) => ({ ...v, robot: true }));
+        setView('robot');
+      },
+    },
+    {
+      id: 'nav-uv',
+      category: 'Navigation',
+      title: 'Go to 6. UV-Vis Spectral Viewer',
+      subtitle: 'NanoDrop XML/CSV viewer, auto-peaks, 0.5–1.0 AU dilution planner & NNLS',
+      badge: 'Step 6',
+      icon: '📈',
+      action: () => {
+        setVisited((v) => ({ ...v, uv: true }));
+        setView('uv');
+      },
+    },
+    {
       id: 'nav-tlc',
       category: 'Navigation',
-      title: 'Go to 5. TLC Map',
+      title: 'Go to 7. TLC Map',
       subtitle: 'Physical TLC plate alignment, spot detection and Rf values',
-      badge: 'Step 5',
+      badge: 'Step 7',
       icon: '📷',
       action: () => {
         setVisited((v) => ({ ...v, tlc: true }));
@@ -220,9 +244,9 @@ export const CommandPalette: React.FC = () => {
     {
       id: 'nav-eln',
       category: 'Navigation',
-      title: 'Go to 6. HTE Notebook',
+      title: 'Go to 8. HTE Notebook',
       subtitle: '54-well physical observations, hit matrix, polymer/gas tags, and scale-up',
-      badge: 'Step 6',
+      badge: 'Step 8',
       icon: '📓',
       action: () => {
         setVisited((v) => ({ ...v, eln: true }));
@@ -232,9 +256,9 @@ export const CommandPalette: React.FC = () => {
     {
       id: 'nav-export',
       category: 'Navigation',
-      title: 'Go to 7. Export Package',
+      title: 'Go to 9. Export Package',
       subtitle: 'Robot input workbook (.xlsx), HTML bench sheet and archive',
-      badge: 'Step 7',
+      badge: 'Step 9',
       icon: '📦',
       action: () => {
         setVisited((v) => ({ ...v, export: true }));

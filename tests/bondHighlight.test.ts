@@ -7,7 +7,7 @@ import {
   PredictorSubstrateInput,
   WellConditionConfig,
 } from '../src/engine/predictor';
-import { drawSmilesWithRDKit } from '../src/utils/rdkit';
+import { drawSmilesWithRDKit, prepareClean2DMol } from '../src/utils/rdkit';
 
 let rdkit: any;
 
@@ -142,4 +142,27 @@ describe('New-Bond Highlighting in Cascade Products', () => {
     expect(lead4).toBeDefined();
     expect(computeSpeciesHighlightBonds(rdkit, lead4!).allNewBonds.length).toBe(3);
   }, 20000);
+
+  it('cleans up 2D coordinates with CoordGen + subtree unclashing while preserving exact bond indices for highlighting', () => {
+    const crowded = 'CC(C)(C)OC(=O)NCCN1C(=N)NC(c2ccccc2)CC1(O)c1ccccc1';
+    const rawMol = rdkit.get_mol(crowded);
+    const rawJson = JSON.parse(rawMol.get_json()).molecules[0];
+    rawMol.delete();
+
+    const cleanMol = prepareClean2DMol(rdkit, crowded);
+    expect(cleanMol).toBeTruthy();
+    const cleanJson = JSON.parse(cleanMol.get_json()).molecules[0];
+    cleanMol.delete();
+
+    // Exact 1:1 atom and bond index preservation so highlightBonds never shift
+    expect(cleanJson.atoms.length).toBe(rawJson.atoms.length);
+    expect(cleanJson.bonds).toEqual(rawJson.bonds);
+
+    // Renders both tiny (C=O) and crowded molecules cleanly inside bounds
+    const svgSmall = drawSmilesWithRDKit(rdkit, 'C=O', { width: 220, height: 140 });
+    const svgBig = drawSmilesWithRDKit(rdkit, crowded, { width: 260, height: 170, highlightBonds: [0, 1] });
+    expect(svgSmall).toContain('<svg');
+    expect(svgBig).toContain('#8CEFCC');
+  });
 });
+

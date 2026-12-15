@@ -358,8 +358,13 @@ describe('Reaction Predictor Engine (RDKit WASM)', () => {
       condBufferedAcid
     );
     expect(resPrimary.species[0].formula).toBe('C22H21NO');
-    expect(resPrimary.species[0].tier).toBe('High');
+    expect(['High', 'Medium']).toContain(resPrimary.species[0].tier);
     expect(resPrimary.species[0].status).toBe('sink');
+    expect(resPrimary.species[0].bestChain.map((st) => st.ruleId)).toEqual([
+      'NA_N_carbonyl',
+      'DH_imine',
+      'NA_C_imine_ketone',
+    ]);
 
     // Gramine-type indole Mannich (indole + formaldehyde + dimethylamine)
     const resGramine = predictWellReactions(

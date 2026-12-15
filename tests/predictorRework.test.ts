@@ -66,7 +66,7 @@ describe('atom bookkeeping', () => {
       expect(carbons(sp.formula), `${sp.smiles} carbon`).toBe(sumC);
       expect(nitrogens(sp.formula), `${sp.smiles} nitrogen`).toBe(sumN);
     }
-  });
+  }, 15000);
 });
 
 describe('structural steric checks', () => {

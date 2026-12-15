@@ -541,7 +541,8 @@ const ACID_CATALYZED_AMINE_ADDITION_RULES = new Set([
 function estimateSubstrateFreeFraction(
   rule: ReactionRuleDef,
   substrateSites: Array<{ kind: string; label: string; freeFraction: number }>,
-  effectiveMedium?: string
+  effectiveMedium?: string,
+  isFormaldehydeElectrophile = false
 ): number {
   if (!rule.reactiveSiteKind || rule.reactiveSiteKind === 'none' || rule.reactiveSiteKind === 'electrophile') {
     return 1.0;
@@ -556,6 +557,12 @@ function estimateSubstrateFreeFraction(
     // Carbonyl/imine condensations benefit from general-acid carbonyl activation (bell-shaped pH profile:
     // fast in buffered/mildly acidic media even when most amine is protonated, slower only in strong excess acid).
     if (ACID_CATALYZED_AMINE_ADDITION_RULES.has(rule.id)) {
+      // Formaldehyde + amine·HCl rapidly equilibrates to carbinolamine / Eschenmoser iminium even in excess acid
+      if (isFormaldehydeElectrophile && rule.id === 'NA_N_carbonyl') {
+        const floor = effectiveMedium === 'free_acid' ? 0.72 : 0.78;
+        const exp = effectiveMedium === 'free_acid' ? 0.14 : 0.1;
+        return Math.max(floor, Math.min(1.0, Math.pow(Math.max(1e-6, maxFree), exp)));
+      }
       const floor = effectiveMedium === 'free_acid' ? 0.34 : 0.56;
       const exp = effectiveMedium === 'free_acid' ? 0.22 : 0.14;
       return Math.max(floor, Math.min(1.0, Math.pow(Math.max(1e-6, maxFree), exp)));
@@ -775,10 +782,14 @@ export function predictWellReactions(
 
       // Substrate free-fraction factor (when an original substrate is participating directly)
       let fFree = 1.0;
+      const isFormaldehydeElec = reactantSmis[0] === 'C=O';
       for (const p of pair) {
         const sites = siteInfoBySmiles.get(p.meta.smiles);
         if (sites && sites.length > 0) {
-          fFree = Math.min(fFree, estimateSubstrateFreeFraction(rule, sites, acidBase.effectiveMedium));
+          fFree = Math.min(
+            fFree,
+            estimateSubstrateFreeFraction(rule, sites, acidBase.effectiveMedium, isFormaldehydeElec)
+          );
         }
       }
 

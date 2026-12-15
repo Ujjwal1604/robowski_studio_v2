@@ -305,5 +305,76 @@ describe('Reaction Predictor Engine (RDKit WASM)', () => {
     expect(b6Ar!.bestChain.some((st) => st.ruleId === 'AR_azole_het_broad')).toBe(true);
     expect(b6Ar!.tier).toBe('Speculative');
   }, 15000);
+
+  it('predicts 2° amine Mannich (propiophenone + formaldehyde + diethanolamine), 1° amine Mannich, and Gramine', () => {
+    const mannichSubs: PredictorSubstrateInput[] = [
+      { id: 'A', code: 'A', name: 'propiophenone', smiles: 'CCC(=O)c1ccccc1', equivalents: 1 },
+      { id: 'D', code: 'D', name: 'Formaldehyde', smiles: 'C=O', equivalents: 1 },
+      { id: 'E', code: 'E', name: 'Diethanolamine', smiles: 'OCCNCCO', equivalents: 1 },
+    ];
+    const condBufferedAcid: WellConditionConfig = {
+      medium: 'acid',
+      additiveName: 'TsOH',
+      additiveEquiv: 0.5,
+      additivePka: -2.8,
+      temperatureC: 80,
+      waterPct: 2,
+      solvent: 'DMSO',
+      equivBasis: 'limiting',
+    };
+
+    // Buffered 0.5 eq TsOH + 1 eq amine: Mannich beta-aminoketone C14H21NO3 should be #1 High sink
+    const resBuffered = predictWellReactions(rdkit, mannichSubs, condBufferedAcid);
+    expect(resBuffered.species[0].formula).toBe('C14H21NO3');
+    expect(resBuffered.species[0].tier).toBe('High');
+    expect(resBuffered.species[0].status).toBe('sink');
+    expect(resBuffered.species[0].bestChain.map((st) => st.ruleId)).toEqual([
+      'NA_N_carbonyl',
+      'NA_C_carbinolamine_mannich_ketone',
+    ]);
+
+    // Excess acid (1.5 eq TsOH): Mannich beta-aminoketone still outranks aldol condensation
+    const resExcessAcid = predictWellReactions(rdkit, mannichSubs, { ...condBufferedAcid, additiveEquiv: 1.5 });
+    expect(resExcessAcid.species[0].formula).toBe('C14H21NO3');
+    expect(resExcessAcid.species[0].status).toBe('sink');
+
+    // Strong base (DBU): aldol condensation (methacrylophenone C10H10O) outranks Mannich
+    const resBase = predictWellReactions(rdkit, mannichSubs, {
+      ...condBufferedAcid,
+      medium: 'base',
+      additiveName: 'DBU',
+      additivePka: 13.9,
+    });
+    expect(resBase.species[0].formula).toBe('C10H10O');
+
+    // 1° amine ketone Mannich (propiophenone + benzaldehyde + aniline)
+    const resPrimary = predictWellReactions(
+      rdkit,
+      [
+        { id: 'A', code: 'A', name: 'propiophenone', smiles: 'CCC(=O)c1ccccc1', equivalents: 1 },
+        { id: 'B', code: 'B', name: 'benzaldehyde', smiles: 'O=Cc1ccccc1', equivalents: 1 },
+        { id: 'C', code: 'C', name: 'aniline', smiles: 'Nc1ccccc1', equivalents: 1 },
+      ],
+      condBufferedAcid
+    );
+    expect(resPrimary.species[0].formula).toBe('C22H21NO');
+    expect(resPrimary.species[0].tier).toBe('High');
+    expect(resPrimary.species[0].status).toBe('sink');
+
+    // Gramine-type indole Mannich (indole + formaldehyde + dimethylamine)
+    const resGramine = predictWellReactions(
+      rdkit,
+      [
+        { id: 'A', code: 'A', name: 'indole', smiles: 'c1ccc2[nH]ccc2c1', equivalents: 1 },
+        { id: 'B', code: 'B', name: 'formaldehyde', smiles: 'C=O', equivalents: 1 },
+        { id: 'C', code: 'C', name: 'dimethylamine', smiles: 'CNC', equivalents: 1 },
+      ],
+      { ...condBufferedAcid, temperatureC: 60 }
+    );
+    expect(resGramine.species[0].formula).toBe('C11H14N2');
+    expect(resGramine.species[0].tier).toBe('High');
+    expect(resGramine.species[0].status).toBe('sink');
+  }, 15000);
 });
+
 

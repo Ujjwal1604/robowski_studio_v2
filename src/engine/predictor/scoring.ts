@@ -91,6 +91,18 @@ export function conditionGate(
     blend *= rule.dmsoBoost;
   }
 
+  // Ammonium-salt general-acid catalysis in buffered acid/amine wells (e.g. 0.5 eq TsOH + 1 eq amine):
+  // protonated amine (R2NH2+) catalyzes carbinolamine -> iminium dehydration and ketone enolization
+  if (
+    rule.id.includes('carbinolamine_mannich') &&
+    acidBase.effectiveMedium === 'buffered' &&
+    acidBase.totalAddedAcidEq > 0
+  ) {
+    const catFrac = Math.min(1.0, acidBase.totalAddedAcidEq / 0.5);
+    const bufferedMannich = rule.neutralFactor + (rule.acidFactor - rule.neutralFactor) * 0.85 * catFrac;
+    blend = Math.max(blend, bufferedMannich);
+  }
+
   // Krapcho decarbalkoxylation in DMSO benefits from trace water (moist DMSO)
   if (rule.id === 'DC_krapcho_dmso') {
     const water = Math.max(0, Number(cond.waterPct) || 0);
@@ -130,7 +142,11 @@ export function estimateStericFactor(
     if (rule.stericRule === 'alpha_branching') {
       const tBu = countSubstruct(rdkit, smi, TERT_BUTYL);
       if (tBu > 0) factor *= Math.pow(0.74, Math.min(2, tBu));
-      if (countSubstruct(rdkit, smi, KETONE) > 0 && countSubstruct(rdkit, smi, ALDEHYDE) === 0) {
+      if (
+        !rule.id.includes('mannich') &&
+        countSubstruct(rdkit, smi, KETONE) > 0 &&
+        countSubstruct(rdkit, smi, ALDEHYDE) === 0
+      ) {
         factor *= 0.85;
       }
     } else if (rule.stericRule === 'nucleophile_crowding') {
@@ -222,7 +238,8 @@ export function estimateElectronicFactor(
       (rule.stepLabel === 'NA(N)' || rule.stepLabel === 'NA(C)') &&
       !rule.id.includes('isocyanate') &&
       !rule.id.includes('nitrile') &&
-      !rule.id.includes('imine')
+      !rule.id.includes('imine') &&
+      !rule.id.includes('mannich')
     ) {
       // Malononitrile has higher intrinsic carbon-acid reactivity than malonate esters
       if (reactantSmiles.some((s) => countSubstruct(rdkit, s, ELEC_MALONONITRILE) > 0)) {
@@ -246,6 +263,16 @@ export function estimateElectronicFactor(
             factor *= Math.max(0.84, 1 - 0.09 * aldSite.ring.edgStrength);
           }
         }
+      }
+    }
+
+    // Formaldehyde-derived carbinolamines (R2N-CH2-OH <-> R2N+=CH2) are unhindered, hyper-electrophilic Mannich iminium equivalents
+    if (rule.id.includes('carbinolamine_mannich')) {
+      const hasFormaldehydeCarbinolamine = reactantSmiles.some(
+        (s) => countSubstruct(rdkit, s, '[CX4;H2]([OX2H1])[NX3]') > 0
+      );
+      if (hasFormaldehydeCarbinolamine) {
+        factor *= 1.12;
       }
     }
 

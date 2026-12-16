@@ -6095,7 +6095,8 @@ export function renderFalseColorLane(
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = chKey === 'White' ? '#ffffff' : chKey === 'UV254' ? '#00ff00' : '#000000';
     ctx.fillRect(0, 0, W, L);
-    const m = laneMatrix(lane, refW / (set.frameW || LANE_FRAME_WIDTH), 1);
+    const kScale = lane.length > 0 ? L / lane.length : 1;
+    const m = laneMatrix(lane, refW / (set.frameW || LANE_FRAME_WIDTH), kScale);
     ctx.setTransform(m[0], m[1], m[2], m[3], m[4], m[5]);
     drawAlignedChannelImage(ctx, set, chKey, bmp, refW, refH);
     return ctx.getImageData(0, 0, W, L).data;

@@ -63,7 +63,9 @@ import {
   renderFalseColorLane,
   channelAlignCacheSuffix,
   drawAlignedChannelImage,
+  getChannelAlignment,
   getReferenceDimensions,
+  isIdentityAlignment,
   pruneLaneProfileCaches,
   getTlcPlateSlice,
   updateTlcPlateSlice,
@@ -5160,22 +5162,87 @@ export const TlcView: React.FC = () => {
               </button>
             ))}
             {hasCompositeChannels(activePlateSet.imgs, false) && (
-              <button
-                type="button"
-                className={`btn sm ${fullPlateChannel === 'composite' ? 'pri' : ''}`}
-                onClick={() => setFullPlateChannel('composite')}
-                style={{
-                  fontSize: '11px',
-                  padding: '4px 10px',
-                  background: fullPlateChannel === 'composite' ? '#0f766e' : undefined,
-                  borderColor: fullPlateChannel === 'composite' ? '#14b8a6' : undefined,
-                  color: fullPlateChannel === 'composite' ? '#ffffff' : undefined,
-                  fontWeight: 700,
-                }}
-                title="False-Color composite across all loaded channels (UV254, UV365, Visible)"
-              >
-                ✨ Composite ({getLoadedTlcChannels(activePlateSet.imgs, false).map((c) => (c === 'UV254' ? '254' : c === 'UV366' ? '365' : 'Vis')).join('+')}) ✓
-              </button>
+              <>
+                <button
+                  type="button"
+                  className={`btn sm ${fullPlateChannel === 'composite' ? 'pri' : ''}`}
+                  onClick={() => setFullPlateChannel('composite')}
+                  style={{
+                    fontSize: '11px',
+                    padding: '4px 10px',
+                    background: fullPlateChannel === 'composite' ? '#0f766e' : undefined,
+                    borderColor: fullPlateChannel === 'composite' ? '#14b8a6' : undefined,
+                    color: fullPlateChannel === 'composite' ? '#ffffff' : undefined,
+                    fontWeight: 700,
+                  }}
+                  title="False-Color composite across all loaded channels (UV254, UV365, Visible)"
+                >
+                  ✨ Composite ({getLoadedTlcChannels(activePlateSet.imgs, false).map((c) => (c === 'UV254' ? '254' : c === 'UV366' ? '365' : 'Vis')).join('+')}) ✓
+                </button>
+                {(() => {
+                  const isRaw = activePlateSet.channelAlignMode === 'raw';
+                  const loadedChs = getLoadedTlcChannels(activePlateSet.imgs, false);
+                  const shiftedChs = loadedChs
+                    .map((ch) => ({ ch, align: getChannelAlignment(activePlateSet, ch) }))
+                    .filter((x) => !isIdentityAlignment(x.align));
+                  const hasActiveShift = !isRaw && shiftedChs.length > 0;
+                  if (fullPlateChannel !== 'composite' && !hasActiveShift && !isRaw) return null;
+                  const shiftSummary = shiftedChs
+                    .map(
+                      ({ ch, align }) =>
+                        `${ch}: dx ${(align.dx * 100).toFixed(1)}%, dy ${(align.dy * 100).toFixed(1)}%, scale ${align.sx.toFixed(2)}×${align.sy.toFixed(2)}`
+                    )
+                    .join(' | ');
+                  return (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => {
+                        const nextMode: 'auto' | 'raw' = isRaw ? 'auto' : 'raw';
+                        setSets((prev) =>
+                          prev.map((s) =>
+                            s.uid === activePlateSet.uid
+                              ? updateTlcPlateSlice(s, plate, {
+                                  channelAlignMode: nextMode,
+                                  channelAlign: {},
+                                  prof: {},
+                                  frontAuto: {},
+                                  frontAutoByLane: {},
+                                  originAuto: {},
+                                  originAutoByLane: {},
+                                })
+                              : s
+                          )
+                        );
+                        toast(
+                          nextMode === 'raw'
+                            ? 'Composite locked to exact 1:1 raw pixel overlay.'
+                            : 'Automatic cross-channel alignment enabled.'
+                        );
+                      }}
+                      style={{
+                        fontSize: '11px',
+                        padding: '4px 9px',
+                        borderColor: hasActiveShift ? '#f59e0b' : undefined,
+                        color: hasActiveShift ? '#d97706' : undefined,
+                      }}
+                      title={
+                        isRaw
+                          ? 'Raw 1:1 pixel overlay (auto-alignment disabled). Click to re-enable Auto-Align.'
+                          : hasActiveShift
+                          ? `Auto-alignment shift active (${shiftSummary}). Click to switch to exact 1:1 Raw overlay.`
+                          : 'Channels are aligned 1:1. Click to lock Raw 1:1 overlay.'
+                      }
+                    >
+                      {isRaw
+                        ? 'Overlay: 1:1 Raw'
+                        : hasActiveShift
+                        ? 'Auto-Aligned (Use 1:1 Raw)'
+                        : 'Overlay: 1:1 Auto'}
+                    </button>
+                  );
+                })()}
+              </>
             )}
           </div>
 

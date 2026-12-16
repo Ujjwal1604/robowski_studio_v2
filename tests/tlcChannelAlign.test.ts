@@ -429,5 +429,102 @@ describe('tlcChannelAlign: automatic multi-channel TLC plate registration', () =
       expect(Math.abs(botMapped - 282)).toBeLessThan(5);
     }
   });
+
+  it('preserves exact 1:1 identity on normal already-aligned plates despite dark vignetted UV366, full-bleed crops, bright White mats, or non-overlapping chemical spots', () => {
+    const makeNormal = (
+      ch: 'UV254' | 'UV366' | 'White',
+      opts: { fullBleed?: boolean } = {}
+    ): AlignRaster => {
+      const W = 256;
+      const H = 256;
+      const data = new Uint8ClampedArray(W * H * 4);
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          const o = (y * W + x) * 4;
+          const on = opts.fullBleed ? true : x >= 20 && x <= 236 && y >= 14 && y <= 242;
+          if (!on) {
+            if (ch === 'White') {
+              data[o] = 205;
+              data[o + 1] = 205;
+              data[o + 2] = 205;
+            } else {
+              data[o] = 8;
+              data[o + 1] = 10;
+              data[o + 2] = 12;
+            }
+          } else {
+            const vx = (x - 128) / 128;
+            const vy = (y - 128) / 128;
+            const vig = 1 - 0.55 * (vx * vx + vy * vy);
+            if (ch === 'UV254') {
+              data[o] = 12;
+              data[o + 1] = 220;
+              data[o + 2] = 12;
+            } else if (ch === 'UV366') {
+              data[o] = 10;
+              data[o + 1] = Math.round(25 * vig);
+              data[o + 2] = Math.round(55 * vig);
+            } else {
+              data[o] = 236;
+              data[o + 1] = 234;
+              data[o + 2] = 228;
+            }
+          }
+          data[o + 3] = 255;
+        }
+      }
+      // Deliberately place strong spots at completely different Rf positions across channels
+      for (let i = 0; i < 10; i++) {
+        const cx = 40 + i * 19;
+        const cy = ch === 'UV254' ? 160 : ch === 'UV366' ? 110 : 185;
+        for (let dy = -6; dy <= 6; dy++) {
+          for (let dx = -4; dx <= 4; dx++) {
+            const o = ((cy + dy) * W + (cx + dx)) * 4;
+            if (ch === 'UV254') {
+              data[o] = 5;
+              data[o + 1] = 40;
+              data[o + 2] = 5;
+            } else if (ch === 'UV366') {
+              data[o] = 140;
+              data[o + 1] = 240;
+              data[o + 2] = 255;
+            } else {
+              data[o] = 140;
+              data[o + 1] = 110;
+              data[o + 2] = 90;
+            }
+          }
+        }
+      }
+      return { data, width: W, height: H };
+    };
+
+    // 1. Dark vignetted UV366 must NOT get falsely stretched or shifted
+    const alignDark366 = estimateChannelAlignment(
+      makeNormal('UV254'),
+      'UV254',
+      makeNormal('UV366'),
+      'UV366'
+    );
+    expect(isIdentityAlignment(alignDark366)).toBe(true);
+
+    // 2. White light on bright lab bench must NOT get falsely shifted
+    const alignBrightWhite = estimateChannelAlignment(
+      makeNormal('UV254'),
+      'UV254',
+      makeNormal('White'),
+      'White'
+    );
+    expect(isIdentityAlignment(alignBrightWhite)).toBe(true);
+
+    // 3. Tightly cropped full-bleed plate with different spots must NOT align unrelated spots
+    const alignFullBleed = estimateChannelAlignment(
+      makeNormal('UV254', { fullBleed: true }),
+      'UV254',
+      makeNormal('UV366', { fullBleed: true }),
+      'UV366'
+    );
+    expect(isIdentityAlignment(alignFullBleed)).toBe(true);
+  });
 });
 

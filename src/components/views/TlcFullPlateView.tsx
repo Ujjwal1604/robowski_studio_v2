@@ -834,6 +834,7 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
     currentSet.uid,
     currentSet.imgs,
     currentSet.channelAlign,
+    currentSet.channelAlignMode,
     activeChannel,
     isComposite,
     fluoGain,

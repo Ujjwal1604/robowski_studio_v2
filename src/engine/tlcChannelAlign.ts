@@ -281,15 +281,37 @@ function buildCleanPlateMaskAndBounds(
       intNoise.push(noise[idx]);
     }
   }
-  const bgBright = Math.max(80, medianOf(intBright) || 180);
+  // Sample outer 3% border brightness to measure the true dark bezel level (vs bright lab mats)
+  const borderBright: number[] = [];
+  const bw = Math.max(2, Math.floor(tw * 0.03));
+  const bh = Math.max(2, Math.floor(th * 0.03));
+  for (let y = 0; y < th; y += 2) {
+    for (let x = 0; x < bw; x++) borderBright.push(bright[y * tw + x]);
+    for (let x = tw - bw; x < tw; x++) borderBright.push(bright[y * tw + x]);
+  }
+  for (let x = 0; x < tw; x += 2) {
+    for (let y = 0; y < bh; y++) borderBright.push(bright[y * tw + x]);
+    for (let y = th - bh; y < th; y++) borderBright.push(bright[y * tw + x]);
+  }
+  borderBright.sort((a, b) => a - b);
+  const lowBorderBright = borderBright.length
+    ? borderBright[Math.floor(borderBright.length * 0.15)]
+    : 0;
+
+  const rawBgBright = Math.max(18, medianOf(intBright) || 120);
   const bgNoise = medianOf(intNoise);
-  // True camera bezel is dark (< 48); capping darkThresh prevents dark origin dots or strong
-  // UV254/White spots from punching holes in the silica mask near the top/bottom plate border.
-  const darkThresh = Math.max(22, Math.min(48, bgBright * 0.22));
+  // Adaptive dark bezel threshold: adapts down cleanly for genuinely dark/vignetted UV366 plates
+  // (e.g. silica B=35..55 vs black bezel B=6..12) so dark plate corners are never falsely clipped,
+  // while still staying below dark origin dots & strong UV254 spots on bright silica plates.
+  const hasDarkBezelContrast = rawBgBright - lowBorderBright > 14;
+  const darkThresh = hasDarkBezelContrast
+    ? Math.max(10, Math.min(46, Math.max(lowBorderBright + 6, rawBgBright * 0.22)))
+    : Math.max(8, Math.min(22, rawBgBright * 0.18));
   // Sign-reversing oscillation on flat-field division noise is 4x-10x higher than smooth silica
   // (~8-25 vs ~0-2 on silica), while strictly 0 on sharp monotonic plate edges and spot slopes.
   const noiseHard = Math.max(8, bgNoise * 3.5 + 5);
   const noiseSoft = Math.max(4, bgNoise * 2.2 + 2.5);
+  const brightSpan = Math.max(14, (rawBgBright - darkThresh) * 0.55);
 
   const rawMask = new Float32Array(tw * th);
   for (let i = 0; i < rawMask.length; i++) {
@@ -308,7 +330,7 @@ function buildCleanPlateMaskAndBounds(
     if (key === 'UV366' && neutralWhite[i] > 0.35 && nVal > Math.max(3, bgNoise * 1.6 + 1.5)) {
       smoothWt *= 0.1;
     }
-    const bScore = Math.min(1, Math.max(0, (bVal - darkThresh * 0.85) / Math.max(30, bgBright * 0.55)));
+    const bScore = Math.min(1, Math.max(0, (bVal - darkThresh * 0.85) / brightSpan));
     rawMask[i] = bScore * smoothWt;
   }
 
@@ -685,7 +707,8 @@ function evalNcc(
   }
 
   const maxSamples = Math.ceil((w - 2 * mx) / stride) * Math.ceil((h - 2 * my) / stride);
-  if (n < maxSamples * 0.55 || n < 64) return -1;
+  const overlapRatio = n / Math.max(1, maxSamples);
+  if (overlapRatio < 0.55 || n < 64) return -1;
 
   const meanA = sumA / n;
   const meanB = sumB / n;
@@ -693,7 +716,9 @@ function evalNcc(
   const varB = sumBB / n - meanB * meanB;
   if (varA <= 1e-8 || varB <= 1e-8) return 0;
   const cov = sumAB / n - meanA * meanB;
-  return cov / Math.sqrt(varA * varB);
+  const rawNcc = cov / Math.sqrt(varA * varB);
+  // Slight overlap weighting prevents shifts from winning merely by pushing disagreeing borders off-frame
+  return rawNcc * (0.94 + 0.06 * Math.min(1, overlapRatio));
 }
 
 /**
@@ -725,6 +750,49 @@ export function estimateChannelAlignment(
   const cSrc = downsampleFeature2x(fSrc, tw, th);
 
   const idCorr = evalNcc(fRef, fSrc, tw, th, 1, 1, 0, 0, 1);
+  const sameDimensions = refImg.width === srcImg.width && refImg.height === srcImg.height;
+
+  // CRITICAL GUARD FOR NORMAL SAME-CAMERA TLC PHOTOS:
+  // Different wavelengths (UV254 vs UV366 vs White) naturally highlight DIFFERENT chemical spots!
+  // When both images have identical pixel dimensions and lack a physical plate-border silhouette
+  // in either channel (e.g. tightly cropped silica or bright bench surround), never shift one
+  // channel's spots onto another channel's unrelated spots.
+  if (sameDimensions && (!refBounds.valid || !srcBounds.valid)) {
+    return {
+      sx: 1,
+      sy: 1,
+      dx: 0,
+      dy: 0,
+      confidence: Math.max(0, idCorr),
+      refChannel: refKey,
+    };
+  }
+
+  // If same-dimension photos already have matching physical plate borders and strong identity NCC,
+  // preserve exact 1:1 pixel registration immediately.
+  if (
+    sameDimensions &&
+    refBounds.valid &&
+    srcBounds.valid &&
+    refBounds.hasLeft === srcBounds.hasLeft &&
+    refBounds.hasRight === srcBounds.hasRight &&
+    refBounds.hasTop === srcBounds.hasTop &&
+    refBounds.hasBottom === srcBounds.hasBottom &&
+    Math.abs(refBounds.left - srcBounds.left) < 0.012 &&
+    Math.abs(refBounds.right - srcBounds.right) < 0.012 &&
+    Math.abs(refBounds.top - srcBounds.top) < 0.012 &&
+    Math.abs(refBounds.bottom - srcBounds.bottom) < 0.012 &&
+    idCorr >= 0.72
+  ) {
+    return {
+      sx: 1,
+      sy: 1,
+      dx: 0,
+      dy: 0,
+      confidence: Math.round(Math.max(0, idCorr) * 1000) / 1000,
+      refChannel: refKey,
+    };
+  }
 
   // Physical camera aspect ratio factor: if two channel photos were cropped to different
   // pixel aspect ratios, a uniform physical zoom of the glass TLC plate satisfies
@@ -1002,8 +1070,14 @@ export function estimateChannelAlignment(
       }
 
       // Require clear full-res NCC gain over pure translation before applying non-unit scale
-      // (smaller threshold when image aspect ratios or plate box sizes genuinely differ)
-      const minGain = aspectDiffers || boxHasScaleChange ? 0.015 : 0.035;
+      // (stricter on same-dimension camera pairs so uneven UV illumination never triggers false zoom)
+      const minGain = sameDimensions
+        ? boxHasScaleChange
+          ? 0.04
+          : 0.06
+        : aspectDiffers || boxHasScaleChange
+        ? 0.015
+        : 0.035;
       if (rCorr > transCorr + minGain && rCorr > bestCorr) {
         bestCorr = rCorr;
         bestSx = rSx;
@@ -1030,13 +1104,16 @@ export function estimateChannelAlignment(
   const finalSx = Math.abs(bestSx - 1) < IDENTITY_EPS_SCALE ? 1 : bestSx;
   const finalSy = Math.abs(bestSy - 1) < IDENTITY_EPS_SCALE ? 1 : bestSy;
 
-  // Identity deadzone & confidence guard: never disturb already-registered images or apply noisy shifts
+  // Identity deadzone & confidence guard: never disturb already-registered images or apply noisy shifts.
+  // Same-dimension photos require a much stronger, unambiguous NCC improvement over 1:1 identity.
   const tinyMove =
     Math.abs(finalDx) < IDENTITY_EPS_SHIFT &&
     Math.abs(finalDy) < IDENTITY_EPS_SHIFT &&
     finalSx === 1 &&
     finalSy === 1;
-  if (bestCorr < 0.22 || tinyMove || bestCorr < idCorr + 0.02) {
+  const minBestCorr = sameDimensions ? 0.55 : 0.25;
+  const minIdGain = sameDimensions ? 0.08 : 0.02;
+  if (bestCorr < minBestCorr || tinyMove || bestCorr < idCorr + minIdGain) {
     return {
       sx: 1,
       sy: 1,
@@ -1111,7 +1188,9 @@ export function getChannelAlignment(
   key: TlcChannelKey
 ): TlcChannelAlignment {
   const refKey = getReferenceChannel(set) ?? key;
-  if (key === refKey) return identityAlignment(refKey);
+  if (key === refKey || set.channelAlignMode === 'raw') {
+    return identityAlignment(refKey);
+  }
 
   const refEntry = set.imgs?.[refKey];
   const srcEntry = set.imgs?.[key];
@@ -1121,7 +1200,8 @@ export function getChannelAlignment(
     return identityAlignment(refKey);
   }
 
-  const sig = `${refKey}:${refEntry.name}:${refSz.width}x${refSz.height}|${key}:${srcEntry.name}:${srcSz.width}x${srcSz.height}`;
+  const mode = set.channelAlignMode || 'auto';
+  const sig = `${mode}|${refKey}:${refEntry.name}:${refSz.width}x${refSz.height}|${key}:${srcEntry.name}:${srcSz.width}x${srcSz.height}`;
   const cache: Record<string, { sig: string; align: TlcChannelAlignment }> =
     ((set as any)._channelAlignCache = (set as any)._channelAlignCache || {});
   if (cache[key]?.sig === sig) {
@@ -1182,10 +1262,14 @@ export function drawAlignedChannelImage(
 
 /** Stable cache key suffix capturing active multi-channel alignments for canvas caches. */
 export function channelAlignCacheSuffix(set: TlcSet, keys: TlcChannelKey[]): string {
-  return keys
-    .map((k) => {
-      const a = getChannelAlignment(set, k);
-      return `${k}:${a.sx.toFixed(4)},${a.sy.toFixed(4)},${a.dx.toFixed(4)},${a.dy.toFixed(4)}`;
-    })
-    .join('|');
+  const mode = set.channelAlignMode || 'auto';
+  return (
+    `${mode}|` +
+    keys
+      .map((k) => {
+        const a = getChannelAlignment(set, k);
+        return `${k}:${a.sx.toFixed(4)},${a.sy.toFixed(4)},${a.dx.toFixed(4)},${a.dy.toFixed(4)}`;
+      })
+      .join('|')
+  );
 }

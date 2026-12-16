@@ -609,6 +609,8 @@ export interface TlcPlateData {
   imgs: Record<string, TlcImageEntry>;
   /** Automatic per-channel registration transforms aligning secondary channels (UV366/White) onto the reference channel (UV254) */
   channelAlign?: Partial<Record<TlcChannelKey, TlcChannelAlignment>>;
+  /** Channel overlay alignment mode: 'auto' (default) registers genuinely shifted/cropped channels; 'raw' forces exact 1:1 pixel overlay */
+  channelAlignMode?: 'auto' | 'raw';
   /** Optional spotted-but-undeveloped pre-run photos per channel for exact origin registration */
   preRunImgs?: Record<string, TlcImageEntry>;
   /** Whether uploaded pre-run photos are actively merged into origin detection (default true when present) */

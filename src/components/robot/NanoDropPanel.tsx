@@ -40,6 +40,8 @@ import {
   type ParsedNanoDropDataset,
 } from '../../utils/nanodropParser';
 import { NumericInput } from './NumericInput';
+import { ChartExportBar } from '../ui/ChartExportBar';
+import type { InteractiveChartSpec } from '../../utils/chartExport';
 
 const CURVE_COLORS = [
   '#2563eb',
@@ -77,6 +79,7 @@ interface NanoDropPanelProps {
   section?: 'all' | 'controls' | 'viewer';
   onOpenViewerTab?: () => void;
   onDatasetChange?: (dataset: ParsedNanoDropDataset | null) => void;
+  externalDataset?: ParsedNanoDropDataset | null;
 }
 
 interface RefSlot {
@@ -192,6 +195,7 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
   section = 'all',
   onOpenViewerTab,
   onDatasetChange,
+  externalDataset,
 }) => {
   const [subTab, setSubTab] = useState<'controls' | 'viewer'>(section === 'viewer' ? 'viewer' : 'controls');
   const activeSubTab: 'controls' | 'viewer' =
@@ -203,8 +207,15 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mergeInputRef = useRef<HTMLInputElement | null>(null);
   const mainSvgRef = useRef<SVGSVGElement | null>(null);
+  const deconvSvgRef = useRef<SVGSVGElement | null>(null);
 
   const [dataset, setDataset] = useState<ParsedNanoDropDataset | null>(null);
+  useEffect(() => {
+    if (externalDataset && externalDataset !== dataset) {
+      applyLoadedDataset(externalDataset, 'replace');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalDataset]);
   useEffect(() => {
     onDatasetChange?.(dataset);
   }, [dataset, onDatasetChange]);
@@ -2101,6 +2112,45 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
                       >
                         Auto-Peaks
                       </button>
+
+                      <ChartExportBar
+                        svgRef={mainSvgRef}
+                        compact
+                        filename={`UV_Vis_Spectra_${dataset.fileName.replace(/\.(xml|csv|tsv|txt)$/i, '')}`}
+                        title={`UV-Vis Spectra (${plottedCurves.length} curves)`}
+                        subtitle={`${minNm}–${maxNm} nm · ${transform}`}
+                        interactiveSpec={(): InteractiveChartSpec => {
+                          const xIdx: number[] = [];
+                          for (let i = 0; i < dataset.wavelengths.length; i++) {
+                            const wl = dataset.wavelengths[i];
+                            if (wl >= minNm && wl <= maxNm) xIdx.push(i);
+                          }
+                          const vLines: Array<{ value: number; label: string; color?: string; dashed?: boolean }> = [];
+                          if (probeWl1 !== null) vLines.push({ value: probeWl1, label: `λ₁ ${probeWl1} nm`, color: '#2563eb', dashed: true });
+                          if (probeWl2 !== null) vLines.push({ value: probeWl2, label: `λ₂ ${probeWl2} nm`, color: '#0d9488', dashed: true });
+                          return {
+                            kind: 'line',
+                            title: `Measured UV-Vis Spectra (${plottedCurves.length} curves)`,
+                            subtitle: `${dataset.fileName} · ${minNm}–${maxNm} nm`,
+                            xLabel: 'Wavelength (nm)',
+                            yLabel: transform === 'normalized' ? 'Normalized Intensity' : transform === 'deriv1' ? 'dA / dλ' : transform === 'deriv2' ? 'd²A / dλ²' : 'Absorbance (AU)',
+                            xUnit: 'nm',
+                            yUnit: transform === 'absorbance' ? 'AU' : '',
+                            xMin: minNm,
+                            xMax: maxNm,
+                            yMin: plotGeom.yMin,
+                            yMax: plotGeom.yMax,
+                            xDecimals: 0,
+                            yDecimals: 4,
+                            vLines,
+                            series: plottedCurves.map((c) => ({
+                              name: c.spectrum.name,
+                              color: c.color,
+                              points: xIdx.map((idx) => ({ x: dataset.wavelengths[idx], y: c.values[idx] })),
+                            })),
+                          };
+                        }}
+                      />
                     </div>
                   </div>
 
@@ -3734,10 +3784,59 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
                                   <span>{cp.name}</span>
                                 </span>
                               ))}
-                              <span style={{ marginLeft: 'auto' }}>Bottom strip: Residual (Measured − Fit)</span>
+                              <span style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                                <span>Bottom strip: Residual (Measured − Fit)</span>
+                                <ChartExportBar
+                                  svgRef={deconvSvgRef}
+                                  compact
+                                  filename={`UV_Deconvolution_${singleDeconv.sampleName}`}
+                                  title={`NNLS Spectral Deconvolution · ${singleDeconv.sampleName}`}
+                                  subtitle={`R² = ${singleDeconv.result.r2.toFixed(4)} · RMSE = ${singleDeconv.result.rmse.toFixed(4)} AU`}
+                                  interactiveSpec={(): InteractiveChartSpec => {
+                                    const wls = singleDeconv.result.wavelengths;
+                                    return {
+                                      kind: 'line',
+                                      title: `NNLS Deconvolution · ${singleDeconv.sampleName}`,
+                                      subtitle: `R² = ${singleDeconv.result.r2.toFixed(4)} · RMSE = ${singleDeconv.result.rmse.toFixed(4)} AU`,
+                                      xLabel: 'Wavelength (nm)',
+                                      yLabel: 'Absorbance (AU)',
+                                      xUnit: 'nm',
+                                      yUnit: 'AU',
+                                      xDecimals: 0,
+                                      yDecimals: 4,
+                                      series: [
+                                        {
+                                          name: `Measured (${singleDeconv.sampleName})`,
+                                          color: '#0f172a',
+                                          points: wls.map((x, i) => ({ x, y: singleDeconv.result.measured[i] })),
+                                        },
+                                        {
+                                          name: 'NNLS Fit',
+                                          color: '#dc2626',
+                                          dashed: true,
+                                          points: wls.map((x, i) => ({ x, y: singleDeconv.result.fitted[i] })),
+                                        },
+                                        ...singleDeconv.result.componentCurves.map((arr, j) => ({
+                                          name: activeReferences[j]?.name || `Ref ${j + 1}`,
+                                          color: CURVE_COLORS[j % CURVE_COLORS.length],
+                                          fillOpacity: 0.1,
+                                          points: wls.map((x, i) => ({ x, y: arr[i] })),
+                                        })),
+                                        {
+                                          name: 'Residual (Meas − Fit)',
+                                          color: '#64748b',
+                                          dashed: true,
+                                          points: wls.map((x, i) => ({ x, y: singleDeconv.result.residual[i] })),
+                                        },
+                                      ],
+                                    };
+                                  }}
+                                />
+                              </span>
                             </div>
 
                             <svg
+                              ref={deconvSvgRef}
                               viewBox={`0 0 ${deconvChartGeom.w} ${deconvChartGeom.totalH}`}
                               style={{ width: '100%', height: 'auto', display: 'block' }}
                               role="img"

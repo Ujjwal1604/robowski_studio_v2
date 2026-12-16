@@ -12,6 +12,7 @@ import {
   UvVisView,
   ExportView,
   TlcView,
+  DataAnalysisView,
   ElnView,
   RunsView,
   CompareView,
@@ -75,6 +76,11 @@ export const App: React.FC = () => {
         <div style={{ display: view === 'tlc' ? 'block' : 'none' }}>
           <TlcView />
         </div>
+        {mountedViews.analysis && (
+          <div style={{ display: view === 'analysis' ? 'block' : 'none' }}>
+            <DataAnalysisView />
+          </div>
+        )}
         {view === 'eln' && <ElnView />}
         {view === 'export' && <ExportView />}
         {view === 'runs' && <RunsView />}

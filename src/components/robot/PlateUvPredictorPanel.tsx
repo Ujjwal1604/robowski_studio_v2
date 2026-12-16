@@ -1,35 +1,51 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  CheckCircle2,
   Download,
   FlaskConical,
   RefreshCw,
   SlidersHorizontal,
   Sparkles,
+  Upload,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { ChartExportBar } from '../ui/ChartExportBar';
+import type { InteractiveChartSpec } from '../../utils/chartExport';
 import { getCanonicalRunConditions } from '../../engine/conditions';
 import { getRDKitInstance } from '../../utils/rdkit';
-import type { ParsedNanoDropDataset } from '../../utils/nanodropParser';
+import {
+  mergeNanoDropDatasets,
+  parseNanoDropFile,
+  type ParsedNanoDropDataset,
+} from '../../utils/nanodropParser';
 import {
   calibrateEpsilonScaleFromMeasured,
+  compareMeasuredToPredictedWell,
   extractWellForPrediction,
   getSuggestedWellDisplay,
+  isLikelyBlankSpectrumName,
+  matchMeasuredDatasetToPlate,
   predictPlateUv,
   predictWellReactions,
+  preprocessMeasuredForMatch,
   UV_PRED_WAVELENGTHS,
   type DilutionSizingBasis,
   type MeasuredReferenceSpec,
+  type PlateSpectralMatchSummary,
   type PlateUvSummary,
+  type SpectralMatchMappingMode,
   type WellPredictionResult,
+  type WellSpectralMatchResult,
   type WellUvPrediction,
 } from '../../engine/predictor';
 
 interface PlateUvPredictorPanelProps {
   measuredDataset: ParsedNanoDropDataset | null;
+  onMeasuredDatasetChange?: (dataset: ParsedNanoDropDataset | null) => void;
 }
 
-type HeatmapMetric = 'diagnostic' | 'lambda' | 'dilution' | 'peakAbs';
+type HeatmapMetric = 'diagnostic' | 'lambda' | 'dilution' | 'peakAbs' | 'match';
 
 const ROW_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
 const COLS = [1, 2, 3, 4, 5, 6, 7, 8, 9];
@@ -64,29 +80,6 @@ function wavelengthToSwatch(wlNm: number | null): string {
   if (wlNm < 585) return '#ca8a04';
   if (wlNm < 630) return '#ea580c';
   return '#dc2626';
-}
-
-/** Normalize well name matching against NanoDrop sample names (e.g. "A1", "P1_A1", "Well A1"). */
-function findMatchingMeasuredSpectrum(
-  dataset: ParsedNanoDropDataset | null,
-  wellLabel: string
-): string {
-  if (!dataset || dataset.spectra.length === 0) return '';
-  const clean = wellLabel.trim().toUpperCase();
-  const baseRc = clean.replace(/^P\d+_/, '');
-  const exact = dataset.spectra.find(
-    (s) => !s.isMarkedRemove && s.name.trim().toUpperCase() === clean
-  );
-  if (exact) return exact.id;
-  const rx = new RegExp(`(^|[^A-Z0-9])${clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^A-Z0-9]|$)`, 'i');
-  const byFull = dataset.spectra.find((s) => !s.isMarkedRemove && rx.test(s.name));
-  if (byFull) return byFull.id;
-  if (baseRc !== clean) {
-    const rxBase = new RegExp(`(^|[^A-Z0-9])${baseRc}([^A-Z0-9]|$)`, 'i');
-    const byBase = dataset.spectra.find((s) => !s.isMarkedRemove && rxBase.test(s.name));
-    if (byBase) return byBase.id;
-  }
-  return '';
 }
 
 function interpolateMeasuredOnGrid(
@@ -130,8 +123,10 @@ function formatAu(v: number): string {
 
 export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
   measuredDataset,
+  onMeasuredDatasetChange,
 }) => {
   const { state, run, triMeta, toast, setView } = useApp();
+  const expFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [rdkit, setRdkit] = useState<any>(null);
   const [plateIndex, setPlateIndex] = useState<number>(0);
@@ -152,9 +147,16 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
   const [viewDiluted, setViewDiluted] = useState<boolean>(true);
   const [wlWindow, setWlWindow] = useState<'full' | 'uv' | 'usable'>('full');
   const [showProductOnly, setShowProductOnly] = useState<boolean>(false);
-  const [overlayMode, setOverlayMode] = useState<'auto' | 'none' | string>('auto');
-  const [normalizeOverlay, setNormalizeOverlay] = useState<boolean>(false);
+  const [overlayEnabled, setOverlayEnabled] = useState<boolean>(true);
+  const [matchMappingMode, setMatchMappingMode] = useState<SpectralMatchMappingMode>('auto');
+  const [matchBlankId, setMatchBlankId] = useState<string>('');
+  const [zeroExpBaseline, setZeroExpBaseline] = useState<boolean>(true);
+  const [manualWellSpecs, setManualWellSpecs] = useState<Record<number, string>>({});
+  const [normalizeOverlay, setNormalizeOverlay] = useState<boolean>(true);
+  const [showResidualPlot, setShowResidualPlot] = useState<boolean>(true);
   const [hoverWlIdx, setHoverWlIdx] = useState<number | null>(null);
+  const lastAutoJumpDatasetRef = useRef<ParsedNanoDropDataset | null>(null);
+  const lastAutoJumpModeRef = useRef<SpectralMatchMappingMode>('auto');
 
   // Per-reagent measured reference bindings (reagentCode -> { spectrumId, refConcMm })
   const [reagentRefBindings, setReagentRefBindings] = useState<
@@ -172,6 +174,8 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
   const predCacheBySigRef = useRef<Map<string, WellPredictionResult>>(new Map());
   const runTokenRef = useRef<number>(0);
   const lastAutoSigRef = useRef<string>('');
+  const uvSpecSvgRef = useRef<SVGSVGElement | null>(null);
+  const uvResSvgRef = useRef<SVGSVGElement | null>(null);
 
   // Load RDKit WASM once
   useEffect(() => {
@@ -435,6 +439,84 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
     return getSuggestedWellDisplay(selectedRow, run, triMeta || []);
   }, [selectedRow, run, triMeta]);
 
+  // Auto-detect blank spectrum & reset manual well assignments whenever a new experimental dataset loads
+  useEffect(() => {
+    setManualWellSpecs({});
+    setOverlayEnabled(true);
+    if (!measuredDataset) {
+      setMatchBlankId('');
+      return;
+    }
+    const autoBlank = measuredDataset.spectra.find(
+      (s) => !s.isMarkedRemove && isLikelyBlankSpectrumName(s.originalName || s.name)
+    );
+    setMatchBlankId(autoBlank ? autoBlank.id : '');
+  }, [measuredDataset]);
+
+  const activeBlankSpec = useMemo(() => {
+    if (!measuredDataset || !matchBlankId) return null;
+    return measuredDataset.spectra.find((s) => s.id === matchBlankId) || null;
+  }, [measuredDataset, matchBlankId]);
+
+  // Quantitative plate-wide experimental vs. predicted spectral matching (single source of truth for heatmap + chart)
+  const plateMatch = useMemo<PlateSpectralMatchSummary>(() => {
+    if (!plateUv || !measuredDataset || !measuredDataset.spectra.length) {
+      return {
+        byContainerId: {},
+        assignedSpectrumIdByContainerId: {},
+        matchedCount: 0,
+        productMatchCount: 0,
+        partialCount: 0,
+        reactantMatchCount: 0,
+        divergentCount: 0,
+        meanBestCosinePct: null,
+      };
+    }
+    const validSpecs = measuredDataset.spectra.filter((s) => !s.isMarkedRemove);
+    return matchMeasuredDatasetToPlate(plateUv, measuredDataset.wavelengths, validSpecs, {
+      conversionFraction: conversionPct / 100,
+      mappingMode: matchMappingMode,
+      blankId: matchBlankId || null,
+      zeroBaseline: zeroExpBaseline,
+      manualByContainerId: manualWellSpecs,
+    });
+  }, [
+    plateUv,
+    measuredDataset,
+    conversionPct,
+    matchMappingMode,
+    matchBlankId,
+    zeroExpBaseline,
+    manualWellSpecs,
+  ]);
+
+  // Auto-jump off SKIP or unmatched well when a new experimental dataset loads or mapping mode switches
+  useEffect(() => {
+    if (!plateUv || !measuredDataset) return;
+    const datasetChanged = lastAutoJumpDatasetRef.current !== measuredDataset;
+    const modeChanged = lastAutoJumpModeRef.current !== matchMappingMode;
+    if (!datasetChanged && !modeChanged) return;
+    lastAutoJumpDatasetRef.current = measuredDataset;
+    lastAutoJumpModeRef.current = matchMappingMode;
+
+    const currentWell = plateUv.wells.find((w) => w.containerId === selectedWellPos);
+    const currentMatched =
+      currentWell && !currentWell.excluded && Boolean(plateMatch.assignedSpectrumIdByContainerId[currentWell.containerId]);
+    if (currentMatched) return;
+
+    const firstMatchedActive = plateUv.wells.find(
+      (w) => !w.excluded && Boolean(plateMatch.assignedSpectrumIdByContainerId[w.containerId])
+    );
+    if (firstMatchedActive) {
+      setSelectedWellPos(firstMatchedActive.containerId);
+      return;
+    }
+    if (!currentWell || currentWell.excluded) {
+      const firstActive = plateUv.wells.find((w) => !w.excluded);
+      if (firstActive) setSelectedWellPos(firstActive.containerId);
+    }
+  }, [plateUv, measuredDataset, matchMappingMode, plateMatch.assignedSpectrumIdByContainerId, selectedWellPos]);
+
   // Compute mixed spectrum at current conversion slider + optional dilution scaling
   const chartSeries = useMemo(() => {
     if (!selectedWell) return null;
@@ -455,22 +537,28 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
       productOnly[i] = pOnlyA;
     }
 
-    // Optional measured overlay from loaded NanoDrop dataset
+    // Optional measured overlay from loaded NanoDrop dataset (uses exact same assignment & preprocessing as plateMatch)
     let measuredSpecId: string | null = null;
     let measuredSpecName: string | null = null;
     let measuredValues: Array<number | null> | null = null;
-    if (measuredDataset && overlayMode !== 'none') {
+    let measuredPreprocessedValues: number[] | null = null;
+    if (measuredDataset && overlayEnabled) {
       const resolvedId =
-        overlayMode === 'auto'
-          ? findMatchingMeasuredSpectrum(measuredDataset, selectedWell.wellLabel)
-          : overlayMode;
+        manualWellSpecs[selectedWell.containerId] ||
+        plateMatch.assignedSpectrumIdByContainerId[selectedWell.containerId] ||
+        '';
       const spec = measuredDataset.spectra.find((s) => s.id === resolvedId);
       if (spec) {
         measuredSpecId = spec.id;
         measuredSpecName = spec.name;
+        const procVals = preprocessMeasuredForMatch(measuredDataset.wavelengths, spec.values, {
+          blankValues: activeBlankSpec?.values || null,
+          zeroBaseline: zeroExpBaseline,
+        });
+        measuredPreprocessedValues = procVals;
         const rawInterp = interpolateMeasuredOnGrid(
           measuredDataset.wavelengths,
-          spec.values,
+          procVals,
           UV_PRED_WAVELENGTHS
         );
         if (normalizeOverlay) {
@@ -534,6 +622,7 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
       mixture,
       productOnly,
       measuredValues,
+      measuredPreprocessedValues,
       measuredSpecId,
       measuredSpecName,
       maxY,
@@ -547,11 +636,64 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
     viewDiluted,
     wlWindow,
     measuredDataset,
-    overlayMode,
+    overlayEnabled,
+    manualWellSpecs,
+    plateMatch.assignedSpectrumIdByContainerId,
+    activeBlankSpec,
+    zeroExpBaseline,
     normalizeOverlay,
     showProductOnly,
     targetMaxAu,
   ]);
+
+  const activeMatch = useMemo<WellSpectralMatchResult | null>(() => {
+    if (
+      !selectedWell ||
+      selectedWell.excluded ||
+      !measuredDataset ||
+      !chartSeries?.measuredSpecId ||
+      !chartSeries.measuredPreprocessedValues
+    ) {
+      return null;
+    }
+    return compareMeasuredToPredictedWell(
+      selectedWell,
+      measuredDataset.wavelengths,
+      chartSeries.measuredPreprocessedValues,
+      {
+        conversionFraction: conversionPct / 100,
+        spectrumId: chartSeries.measuredSpecId,
+        spectrumName: chartSeries.measuredSpecName || '',
+      }
+    );
+  }, [selectedWell, measuredDataset, chartSeries, conversionPct]);
+
+  // Direct experimental UV-Vis file upload from Plate UV Prediction
+  const handleExpFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    try {
+      let combined: ParsedNanoDropDataset | null = null;
+      for (let i = 0; i < files.length; i++) {
+        const text = await files[i].text();
+        const parsed = parseNanoDropFile(files[i].name, text);
+        combined = combined ? mergeNanoDropDatasets(combined, parsed) : parsed;
+      }
+      if (combined && combined.spectra.length > 0) {
+        onMeasuredDatasetChange?.(combined);
+        setOverlayEnabled(true);
+        setNormalizeOverlay(true);
+        setHeatmapMetric('match');
+        toast(`Loaded ${combined.spectra.length} experimental spectra for visual & quantitative matching.`);
+      } else {
+        toast('No valid UV-Vis spectra found in the selected file(s).');
+      }
+    } catch (err: any) {
+      toast(`Could not parse UV-Vis file: ${err?.message || 'unsupported format'}`);
+    } finally {
+      e.target.value = '';
+    }
+  };
 
   // Heatmap color helpers
   const heatmapMaxDelta = useMemo(() => {
@@ -647,6 +789,51 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
       };
     }
 
+    if (heatmapMetric === 'match') {
+      const m = plateMatch.byContainerId[w.containerId];
+      if (!m) {
+        return { bg: 'var(--soft)', fg: 'var(--mut)', primaryText: '—', subText: 'no exp' };
+      }
+      if (m.verdict === 'product-match') {
+        return {
+          bg: 'rgba(16, 185, 129, 0.34)',
+          fg: 'var(--fg)',
+          primaryText: `${Math.round(m.bestFitCosinePct)}%`,
+          subText: `~${m.bestFitConversionPct}%`,
+        };
+      }
+      if (m.verdict === 'partial-conversion') {
+        return {
+          bg: 'rgba(14, 165, 233, 0.26)',
+          fg: 'var(--fg)',
+          primaryText: `${Math.round(m.bestFitCosinePct)}%`,
+          subText: `~${m.bestFitConversionPct}%`,
+        };
+      }
+      if (m.verdict === 'reactant-match') {
+        return {
+          bg: 'rgba(217, 119, 6, 0.26)',
+          fg: 'var(--fg)',
+          primaryText: `${Math.round(m.bestFitCosinePct)}%`,
+          subText: 'SM',
+        };
+      }
+      if (m.verdict === 'weak-signal') {
+        return {
+          bg: 'rgba(100, 116, 139, 0.16)',
+          fg: 'var(--mut)',
+          primaryText: 'Weak',
+          subText: `${m.measuredPeakAu.toFixed(2)}`,
+        };
+      }
+      return {
+        bg: 'rgba(220, 38, 38, 0.22)',
+        fg: 'var(--fg)',
+        primaryText: `${Math.round(m.bestFitCosinePct)}%`,
+        subText: m.deltaLambdaNm != null ? `${m.deltaLambdaNm >= 0 ? '+' : ''}${m.deltaLambdaNm}nm` : 'diff',
+      };
+    }
+
     // peakAbs
     const pk = Math.max(w.peakAbs50Au, w.peakAbsReactantAu, w.peakAbsProductAu);
     if (pk < 0.05) return { bg: 'var(--soft)', fg: 'var(--mut)', primaryText: '0.0', subText: 'AU' };
@@ -680,11 +867,24 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
       'Projected Abs After Dilution (AU)',
       'Pathlength (cm)',
       'Summary',
+      ...(plateMatch.matchedCount > 0
+        ? [
+            'Matched Exp Spectrum',
+            'Exp Match Verdict',
+            'Shape Match Cosine (%)',
+            'Fit R²',
+            'nRMSE (%)',
+            'Exp Peak λ (nm)',
+            'Δλ_max (nm)',
+            'Best-Fit Conv (%)',
+          ]
+        : []),
     ];
     const lines = [headers.map(csvCell).join(',')];
     for (const w of plateUv.wells) {
       const row = run.rows[w.wellIndex];
       const grp = row ? getSuggestedWellDisplay(row, run, triMeta || []) : '';
+      const m = plateMatch.byContainerId[w.containerId];
       lines.push(
         [
           w.wellLabel,
@@ -704,6 +904,18 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
           w.projectedAbsAfterDilution.toFixed(3),
           pathlengthCm,
           w.diagnosticSummary,
+          ...(plateMatch.matchedCount > 0
+            ? [
+                m?.spectrumName ?? '',
+                m?.verdictLabel ?? '',
+                m ? m.bestFitCosinePct.toFixed(1) : '',
+                m ? m.bestFitRSquared.toFixed(3) : '',
+                m ? m.nRmsePct.toFixed(1) : '',
+                m?.measuredPeakWlNm ?? '',
+                m?.deltaLambdaNm ?? '',
+                m ? m.bestFitConversionPct : '',
+              ]
+            : []),
         ]
           .map(csvCell)
           .join(',')
@@ -716,13 +928,20 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
 
   // One-click plate ε calibration against the currently overlaid measured NanoDrop well spectrum
   const handleCalibrateFromMeasured = () => {
-    if (!selectedWell || !measuredDataset || !chartSeries?.measuredSpecId) return;
+    if (
+      !selectedWell ||
+      !measuredDataset ||
+      !chartSeries?.measuredSpecId ||
+      !chartSeries.measuredPreprocessedValues
+    ) {
+      return;
+    }
     const spec = measuredDataset.spectra.find((s) => s.id === chartSeries.measuredSpecId);
     if (!spec) return;
     const cal = calibrateEpsilonScaleFromMeasured(
       selectedWell,
       measuredDataset.wavelengths,
-      spec.values,
+      chartSeries.measuredPreprocessedValues,
       {
         measuredDilution: measuredOverlayDilution,
         conversionFraction: conversionPct / 100,
@@ -1050,7 +1269,7 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
           {predProgress.running && (
             <span
               className="font-mono tabular-nums"
@@ -1058,6 +1277,28 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
             >
               Modeling products {predProgress.done}/{predProgress.total}…
             </span>
+          )}
+          <input
+            ref={expFileInputRef}
+            type="file"
+            accept=".csv,.tsv,.txt,.xml"
+            multiple
+            style={{ display: 'none' }}
+            onChange={handleExpFileUpload}
+          />
+          {onMeasuredDatasetChange && (
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => expFileInputRef.current?.click()}
+              title="Upload NanoDrop / UV-Vis .csv, .tsv, or .xml files to match experimental spectra against predictions"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+            >
+              <Upload size={13} />
+              {measuredDataset && measuredDataset.spectra.length > 0
+                ? `Exp. UV (${measuredDataset.spectra.filter((s) => !s.isMarkedRemove).length})`
+                : 'Load Exp. UV'}
+            </button>
           )}
           <button
             type="button"
@@ -1163,15 +1404,28 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
 
         <div>
           <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--mut)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-            Predicted UV Contrast
+            {plateMatch.matchedCount > 0 ? 'Exp. Spectral Match' : 'Predicted UV Contrast'}
           </div>
-          <div className="font-mono tabular-nums" style={{ fontSize: 18, fontWeight: 700, color: 'var(--fg)', marginTop: 2 }}>
-            {plateUv.wellsWithShift} shift · {plateUv.wellsOverlapped} ovlp
-          </div>
-          <div style={{ fontSize: 11, color: 'var(--mut)', marginTop: 1 }}>
-            {plateUv.wellsUvSilent} UV-silent · {Object.keys(measuredRefs).length} measured ref
-            {Object.keys(measuredRefs).length === 1 ? '' : 's'} active
-          </div>
+          {plateMatch.matchedCount > 0 ? (
+            <>
+              <div className="font-mono tabular-nums" style={{ fontSize: 18, fontWeight: 700, color: 'var(--ok)', marginTop: 2 }}>
+                {plateMatch.meanBestCosinePct != null ? `${plateMatch.meanBestCosinePct.toFixed(0)}%` : '—'} avg · {plateMatch.matchedCount} matched
+              </div>
+              <div style={{ fontSize: 11, color: 'var(--mut)', marginTop: 1 }}>
+                {plateMatch.productMatchCount} prod · {plateMatch.partialCount} partial · {plateMatch.reactantMatchCount} SM · {plateMatch.divergentCount} diff
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="font-mono tabular-nums" style={{ fontSize: 18, fontWeight: 700, color: 'var(--fg)', marginTop: 2 }}>
+                {plateUv.wellsWithShift} shift · {plateUv.wellsOverlapped} ovlp
+              </div>
+              <div style={{ fontSize: 11, color: 'var(--mut)', marginTop: 1 }}>
+                {plateUv.wellsUvSilent} UV-silent · {Object.keys(measuredRefs).length} measured ref
+                {Object.keys(measuredRefs).length === 1 ? '' : 's'} active
+              </div>
+            </>
+          )}
         </div>
       </div>
 
@@ -1212,6 +1466,7 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                   ['lambda', 'λ_max'],
                   ['dilution', 'Dilution'],
                   ['peakAbs', 'Max AU'],
+                  ['match', plateMatch.matchedCount > 0 ? `Match (${plateMatch.matchedCount})` : 'Match'],
                 ] as Array<[HeatmapMetric, string]>
               ).map(([m, label]) => (
                 <button
@@ -1360,6 +1615,35 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
               </span>
             ) : heatmapMetric === 'lambda' ? (
               <span>Primary diagnostic or peak wavelength (nm) above solvent cutoff</span>
+            ) : heatmapMetric === 'match' ? (
+              plateMatch.matchedCount > 0 ? (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <i style={{ width: 9, height: 9, borderRadius: 2, background: 'rgba(16,185,129,0.42)', display: 'inline-block' }} />
+                    Product match
+                  </span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <i style={{ width: 9, height: 9, borderRadius: 2, background: 'rgba(14,165,233,0.34)', display: 'inline-block' }} />
+                    Partial conv.
+                  </span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <i style={{ width: 9, height: 9, borderRadius: 2, background: 'rgba(217,119,6,0.34)', display: 'inline-block' }} />
+                    Reactants (SM)
+                  </span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <i style={{ width: 9, height: 9, borderRadius: 2, background: 'rgba(220,38,38,0.28)', display: 'inline-block' }} />
+                    Divergent
+                  </span>
+                </div>
+              ) : measuredChoices.length > 0 ? (
+                <span>
+                  {measuredChoices.length} spectra loaded — switch to <strong>By Order</strong> on the right or pick spectra manually per well.
+                </span>
+              ) : (
+                <span>
+                  Click <strong>Load Exp. UV</strong> above (or load files in Measured Spectra &amp; Analysis) to score all matched wells automatically.
+                </span>
+              )
             ) : (
               <span>Undiluted peak absorbance (AU) across 0–100% conversion</span>
             )}
@@ -1439,6 +1723,102 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                       Raw Vial
                     </button>
                   </div>
+
+                  <ChartExportBar
+                    svgRef={uvSpecSvgRef}
+                    compact
+                    filename={`UV_Forecast_${selectedWell.wellLabel}_${conversionPct}pct`}
+                    title={`UV-Vis Spectrum · Well ${selectedWell.wellLabel}`}
+                    subtitle={`${selectedWell.solvent.solvent} (cutoff ${selectedWell.solvent.cutoffNm} nm) · ${conversionPct}% conv${chartSeries?.measuredSpecName ? ` · Exp: ${chartSeries.measuredSpecName}` : ''}`}
+                    interactiveSpec={(): InteractiveChartSpec | null => {
+                      if (!chartSeries) return null;
+                      const filterPts = (arr: number[]) => {
+                        const out: Array<{ x: number; y: number }> = [];
+                        for (let i = 0; i < UV_PRED_WAVELENGTHS.length; i++) {
+                          const wl = UV_PRED_WAVELENGTHS[i];
+                          if (wl < wlMin || wl > wlMax) continue;
+                          out.push({ x: wl, y: arr[i] });
+                        }
+                        return out;
+                      };
+                      const series: Array<{
+                        name: string;
+                        color: string;
+                        dashed?: boolean;
+                        fillOpacity?: number;
+                        points: Array<{ x: number; y: number }>;
+                      }> = [
+                        {
+                          name: `Mixture (${conversionPct}%)`,
+                          color: '#2563eb',
+                          fillOpacity: 0.08,
+                          points: filterPts(chartSeries.mixture),
+                        },
+                        {
+                          name: 'Reactants (0%)',
+                          color: '#64748b',
+                          dashed: true,
+                          points: filterPts(chartSeries.reactant),
+                        },
+                      ];
+                      if (showProductOnly) {
+                        series.push({
+                          name: 'Product Only (100%)',
+                          color: '#0d9488',
+                          points: filterPts(chartSeries.productOnly),
+                        });
+                      }
+                      if (chartSeries.measuredValues) {
+                        const expPts: Array<{ x: number; y: number }> = [];
+                        for (let i = 0; i < UV_PRED_WAVELENGTHS.length; i++) {
+                          const wl = UV_PRED_WAVELENGTHS[i];
+                          const v = chartSeries.measuredValues[i];
+                          if (wl < wlMin || wl > wlMax || v == null) continue;
+                          expPts.push({ x: wl, y: v });
+                        }
+                        if (expPts.length > 0) {
+                          series.push({
+                            name: `Experimental (${chartSeries.measuredSpecName || 'Measured'})`,
+                            color: '#dc2626',
+                            points: expPts,
+                          });
+                        }
+                      }
+                      const vLines = [
+                        {
+                          value: selectedWell.solvent.cutoffNm,
+                          label: `${selectedWell.solvent.solvent} cutoff (${selectedWell.solvent.cutoffNm} nm)`,
+                          color: '#d97706',
+                          dashed: true,
+                        },
+                      ];
+                      if (selectedWell.diagnosticWlNm != null) {
+                        vLines.push({
+                          value: selectedWell.diagnosticWlNm,
+                          label: `λ ${selectedWell.diagnosticWlNm} nm`,
+                          color: '#059669',
+                          dashed: true,
+                        });
+                      }
+                      return {
+                        kind: 'line',
+                        title: `UV-Vis Spectrum · Well ${selectedWell.wellLabel}`,
+                        subtitle: `${viewDiluted ? `Diluted (${formatDilutionFactor(selectedWell.recommendedDilution)})` : 'Raw Vial'} · ${conversionPct}% conversion`,
+                        xLabel: 'Wavelength (nm)',
+                        yLabel: 'Absorbance (AU)',
+                        xUnit: 'nm',
+                        yUnit: 'AU',
+                        xMin: wlMin,
+                        xMax: wlMax,
+                        yMin: 0,
+                        yMax: maxY,
+                        xDecimals: 0,
+                        yDecimals: 3,
+                        vLines,
+                        series,
+                      };
+                    }}
+                  />
                 </div>
               </div>
 
@@ -1494,98 +1874,303 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                     />
                     Product-only
                   </label>
-
-                  {measuredChoices.length > 0 && (
-                    <>
-                      <select
-                        value={overlayMode}
-                        onChange={(e) => setOverlayMode(e.target.value)}
-                        style={{
-                          height: 26,
-                          padding: '0 6px',
-                          borderRadius: 5,
-                          border: '1px solid var(--line)',
-                          background: 'var(--panel)',
-                          color: 'var(--fg)',
-                          fontSize: 11.5,
-                          maxWidth: 165,
-                        }}
-                      >
-                        <option value="auto">Overlay: Auto-match ({selectedWell.wellLabel})</option>
-                        <option value="none">Overlay: Off</option>
-                        {measuredChoices.map((sp) => (
-                          <option key={sp.id} value={sp.id}>
-                            {sp.name}
-                          </option>
-                        ))}
-                      </select>
-                      {chartSeries.measuredSpecName && (
-                        <>
-                          <label
-                            style={{
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: 4,
-                              cursor: 'pointer',
-                              color: 'var(--fg2)',
-                            }}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={normalizeOverlay}
-                              onChange={(e) => setNormalizeOverlay(e.target.checked)}
-                            />
-                            Match height
-                          </label>
-                          <span
-                            style={{
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: 4,
-                              paddingLeft: 6,
-                              borderLeft: '1px solid var(--line)',
-                            }}
-                          >
-                            <span style={{ color: 'var(--mut)', fontSize: 11 }}>Meas. dil</span>
-                            <input
-                              type="number"
-                              min="1"
-                              step="1"
-                              value={measuredOverlayDilution}
-                              onChange={(e) =>
-                                setMeasuredOverlayDilution(Math.max(1, Number(e.target.value) || 1))
-                              }
-                              title="Dilution factor used when measuring this NanoDrop sample"
-                              className="font-mono tabular-nums"
-                              style={{
-                                width: 46,
-                                height: 24,
-                                padding: '0 4px',
-                                borderRadius: 4,
-                                border: '1px solid var(--line)',
-                                background: 'var(--panel)',
-                                color: 'var(--fg)',
-                                fontSize: 11,
-                                textAlign: 'right',
-                              }}
-                            />
-                            <span style={{ color: 'var(--mut)', fontSize: 11 }}>×</span>
-                            <button
-                              type="button"
-                              className="btn sm"
-                              onClick={handleCalibrateFromMeasured}
-                              title="Scale the plate's empirical molar absorptivities so this well's predicted absorbance matches the measured NanoDrop spectrum"
-                              style={{ height: 24, padding: '0 8px', fontSize: 11 }}
-                            >
-                              Calibrate Plate
-                            </button>
-                          </span>
-                        </>
-                      )}
-                    </>
-                  )}
                 </div>
               </div>
+
+              {/* Experimental UV Overlay & Mapping Bar (shown whenever experimental spectra are loaded) */}
+              {measuredChoices.length > 0 && (() => {
+                const manualId = manualWellSpecs[selectedWell.containerId] || '';
+                const autoAssignedId = plateMatch.assignedSpectrumIdByContainerId[selectedWell.containerId] || '';
+                const autoAssignedName = autoAssignedId
+                  ? measuredChoices.find((sp) => sp.id === autoAssignedId)?.name || ''
+                  : '';
+                const selectVal = !overlayEnabled ? '__off__' : manualId || '__auto__';
+                const activePlateWells = plateUv.wells.filter((w) => !w.excluded);
+                const nonBlankChoices = measuredChoices.filter(
+                  (sp) => sp.id !== matchBlankId && !isLikelyBlankSpectrumName(sp.originalName || sp.name)
+                );
+
+                return (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 8 }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: '6px 10px',
+                        borderRadius: 6,
+                        border: '1px solid var(--line)',
+                        background: 'var(--panel)',
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                        <div className="seg sm" title="How loaded experimental spectra are paired to plate wells">
+                          <button
+                            type="button"
+                            className={matchMappingMode === 'auto' ? 'on' : ''}
+                            onClick={() => setMatchMappingMode('auto')}
+                          >
+                            Auto (Name/Vial)
+                          </button>
+                          <button
+                            type="button"
+                            className={matchMappingMode === 'order' ? 'on' : ''}
+                            onClick={() => {
+                              setMatchMappingMode('order');
+                              setOverlayEnabled(true);
+                            }}
+                          >
+                            By Order
+                          </button>
+                        </div>
+
+                        <select
+                          value={selectVal}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === '__off__') {
+                              setOverlayEnabled(false);
+                              return;
+                            }
+                            setOverlayEnabled(true);
+                            if (val === '__auto__') {
+                              setManualWellSpecs((prev) => {
+                                if (!(selectedWell.containerId in prev)) return prev;
+                                const next = { ...prev };
+                                delete next[selectedWell.containerId];
+                                return next;
+                              });
+                            } else {
+                              setManualWellSpecs((prev) => ({
+                                ...prev,
+                                [selectedWell.containerId]: val,
+                              }));
+                            }
+                          }}
+                          title="Choose which experimental spectrum to overlay and score on this well"
+                          style={{
+                            height: 26,
+                            padding: '0 6px',
+                            borderRadius: 5,
+                            border: '1px solid var(--line)',
+                            background: 'var(--soft)',
+                            color: 'var(--fg)',
+                            fontSize: 11.5,
+                            maxWidth: 210,
+                          }}
+                        >
+                          <option value="__auto__">
+                            {autoAssignedName && !manualId
+                              ? `Auto: ${autoAssignedName}`
+                              : `Auto (${selectedWell.wellLabel}): ${autoAssignedName || 'no match'}`}
+                          </option>
+                          <option value="__off__">Overlay: Off</option>
+                          {measuredChoices.map((sp) => (
+                            <option key={sp.id} value={sp.id}>
+                              {sp.name}
+                            </option>
+                          ))}
+                        </select>
+
+                        <select
+                          value={matchBlankId}
+                          onChange={(e) => setMatchBlankId(e.target.value)}
+                          title="Optional solvent blank spectrum to subtract before matching"
+                          style={{
+                            height: 26,
+                            padding: '0 6px',
+                            borderRadius: 5,
+                            border: '1px solid var(--line)',
+                            background: 'var(--soft)',
+                            color: 'var(--fg)',
+                            fontSize: 11,
+                            maxWidth: 150,
+                          }}
+                        >
+                          <option value="">Blank: None</option>
+                          {measuredChoices.map((sp) => (
+                            <option key={sp.id} value={sp.id}>
+                              Blank: {sp.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                        <label
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            cursor: 'pointer',
+                            color: 'var(--fg2)',
+                          }}
+                          title="Subtract mean 650–720 nm absorbance to remove pedestal baseline offset"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={zeroExpBaseline}
+                            onChange={(e) => setZeroExpBaseline(e.target.checked)}
+                          />
+                          Zero 700 nm
+                        </label>
+
+                        {chartSeries.measuredSpecName && (
+                          <>
+                            <label
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                                cursor: 'pointer',
+                                color: 'var(--fg2)',
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={normalizeOverlay}
+                                onChange={(e) => setNormalizeOverlay(e.target.checked)}
+                              />
+                              Match height
+                            </label>
+                            <span
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                                paddingLeft: 6,
+                                borderLeft: '1px solid var(--line)',
+                              }}
+                            >
+                              <span style={{ color: 'var(--mut)', fontSize: 11 }}>Meas. dil</span>
+                              <input
+                                type="number"
+                                min="1"
+                                step="1"
+                                value={measuredOverlayDilution}
+                                onChange={(e) =>
+                                  setMeasuredOverlayDilution(Math.max(1, Number(e.target.value) || 1))
+                                }
+                                title="Dilution factor used when measuring this NanoDrop sample"
+                                className="font-mono tabular-nums"
+                                style={{
+                                  width: 44,
+                                  height: 24,
+                                  padding: '0 4px',
+                                  borderRadius: 4,
+                                  border: '1px solid var(--line)',
+                                  background: 'var(--panel)',
+                                  color: 'var(--fg)',
+                                  fontSize: 11,
+                                  textAlign: 'right',
+                                }}
+                              />
+                              <span style={{ color: 'var(--mut)', fontSize: 11 }}>×</span>
+                              <button
+                                type="button"
+                                className="btn sm"
+                                onClick={handleCalibrateFromMeasured}
+                                title="Scale the plate's empirical molar absorptivities so this well's predicted absorbance matches the measured NanoDrop spectrum"
+                                style={{ height: 24, padding: '0 8px', fontSize: 11 }}
+                              >
+                                Calibrate Plate
+                              </button>
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Guidance when 0 wells matched automatically by name */}
+                    {plateMatch.matchedCount === 0 && !chartSeries.measuredSpecId && nonBlankChoices.length > 0 && activePlateWells.length > 0 && (
+                      <div
+                        style={{
+                          padding: '8px 10px',
+                          borderRadius: 6,
+                          border: '1px solid var(--warn)',
+                          background: 'var(--warnbg)',
+                          color: 'var(--fg)',
+                          fontSize: 11.5,
+                          display: 'flex',
+                          flexWrap: 'wrap',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                        }}
+                      >
+                        <span>
+                          Loaded <strong>{nonBlankChoices.length}</strong> spectra (e.g.{' '}
+                          <span className="font-mono">
+                            {nonBlankChoices
+                              .slice(0, 3)
+                              .map((s) => s.name)
+                              .join(', ')}
+                          </span>
+                          ) — names don&apos;t contain plate well IDs (like{' '}
+                          <span className="font-mono">
+                            {activePlateWells
+                              .slice(0, 3)
+                              .map((w) => w.wellLabel)
+                              .join(', ')}
+                          </span>
+                          ). Pick a spectrum above or pair them sequentially onto active wells.
+                        </span>
+                        <button
+                          type="button"
+                          className="btn pri sm"
+                          onClick={() => {
+                            setMatchMappingMode('order');
+                            setOverlayEnabled(true);
+                            setHeatmapMetric('match');
+                          }}
+                          style={{ height: 26, fontSize: 11.5, whiteSpace: 'nowrap' }}
+                        >
+                          Match by Order ({Math.min(nonBlankChoices.length, activePlateWells.length)} wells)
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Notice when the currently selected well is SKIP */}
+                    {selectedWell.excluded && activePlateWells.length > 0 && (
+                      <div
+                        style={{
+                          padding: '6px 10px',
+                          borderRadius: 6,
+                          border: '1px solid var(--line)',
+                          background: 'var(--soft)',
+                          color: 'var(--fg2)',
+                          fontSize: 11.5,
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                        }}
+                      >
+                        <span>
+                          Well <strong>{selectedWell.wellLabel}</strong> is marked SKIP (0 µL dispensed) — select an active well to view experimental matching.
+                        </span>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => {
+                            const target =
+                              activePlateWells.find(
+                                (w) => Boolean(plateMatch.assignedSpectrumIdByContainerId[w.containerId])
+                              ) || activePlateWells[0];
+                            if (target) setSelectedWellPos(target.containerId);
+                          }}
+                          style={{ height: 24, fontSize: 11 }}
+                        >
+                          Jump to Active Well
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {calibrationNote && (
                 <div
@@ -1626,6 +2211,7 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
               {/* Interactive SVG UV-Vis Spectrum */}
               <div style={{ position: 'relative', width: '100%' }}>
                 <svg
+                  ref={uvSpecSvgRef}
                   viewBox={`0 0 ${svgW} ${svgH}`}
                   style={{ width: '100%', height: 'auto', display: 'block', cursor: 'crosshair' }}
                   onMouseMove={handleSvgPointerMove}
@@ -1825,7 +2411,35 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                           fill="#059669"
                           fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
                         >
-                          λ {selectedWell.diagnosticWlNm} nm
+                          Pred {selectedWell.diagnosticWlNm} nm
+                        </text>
+                      </g>
+                    )}
+
+                  {/* Experimental Peak λ_max Marker when matched */}
+                  {activeMatch?.measuredPeakWlNm != null &&
+                    activeMatch.measuredPeakWlNm >= wlMin &&
+                    activeMatch.measuredPeakWlNm <= wlMax && (
+                      <g>
+                        <line
+                          x1={xOf(activeMatch.measuredPeakWlNm)}
+                          y1={padT}
+                          x2={xOf(activeMatch.measuredPeakWlNm)}
+                          y2={padT + plotH}
+                          stroke="#dc2626"
+                          strokeWidth="1.15"
+                          strokeDasharray="2 3"
+                          opacity="0.85"
+                        />
+                        <text
+                          x={Math.min(svgW - padR - 64, xOf(activeMatch.measuredPeakWlNm) + 4)}
+                          y={padT + 26}
+                          fontSize="9.5"
+                          fontWeight="700"
+                          fill="#dc2626"
+                          fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                        >
+                          Exp {activeMatch.measuredPeakWlNm} nm
                         </text>
                       </g>
                     )}
@@ -1998,6 +2612,295 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                   )}
                 </div>
               </div>
+
+              {/* Quantitative & Residual Experimental vs. Predicted Match Panel */}
+              {activeMatch && (() => {
+                const verdictColors: Record<
+                  WellSpectralMatchResult['verdict'],
+                  { bg: string; border: string; fg: string }
+                > = {
+                  'product-match': { bg: 'rgba(16, 185, 129, 0.14)', border: 'rgba(16, 185, 129, 0.45)', fg: '#047857' },
+                  'partial-conversion': { bg: 'rgba(14, 165, 233, 0.12)', border: 'rgba(14, 165, 233, 0.40)', fg: '#0369a1' },
+                  'reactant-match': { bg: 'rgba(217, 119, 6, 0.13)', border: 'rgba(217, 119, 6, 0.42)', fg: '#b45309' },
+                  divergent: { bg: 'rgba(220, 38, 38, 0.11)', border: 'rgba(220, 38, 38, 0.38)', fg: '#b91c1c' },
+                  'weak-signal': { bg: 'var(--soft)', border: 'var(--line)', fg: 'var(--mut)' },
+                };
+                const vc = verdictColors[activeMatch.verdict];
+
+                // Residual mini-SVG geometry aligned with main chart X-axis
+                const resH = 74;
+                const resPadT = 10;
+                const resPadB = 14;
+                const resPlotH = resH - resPadT - resPadB;
+                const resMidY = resPadT + resPlotH / 2;
+                let maxAbsRes = 0.05;
+                for (let i = 0; i < UV_PRED_WAVELENGTHS.length; i++) {
+                  const wl = UV_PRED_WAVELENGTHS[i];
+                  if (wl < wlMin || wl > wlMax) continue;
+                  const rv = activeMatch.residuals[i];
+                  if (rv != null && Math.abs(rv) > maxAbsRes) maxAbsRes = Math.abs(rv);
+                }
+                maxAbsRes *= 1.15;
+                const yRes = (v: number) => resMidY - (v / maxAbsRes) * (resPlotH / 2);
+                const resPathParts: string[] = [];
+                let penDown = false;
+                for (let i = 0; i < UV_PRED_WAVELENGTHS.length; i++) {
+                  const wl = UV_PRED_WAVELENGTHS[i];
+                  const rv = activeMatch.residuals[i];
+                  if (wl < wlMin || wl > wlMax || rv == null) {
+                    penDown = false;
+                    continue;
+                  }
+                  resPathParts.push(`${penDown ? 'L' : 'M'}${xOf(wl).toFixed(1)},${yRes(rv).toFixed(1)}`);
+                  penDown = true;
+                }
+
+                return (
+                  <div
+                    style={{
+                      marginTop: 10,
+                      padding: 10,
+                      borderRadius: 7,
+                      border: `1px solid ${vc.border}`,
+                      background: 'var(--soft)',
+                    }}
+                  >
+                    {/* Header: Verdict badge + plain-language explanation + Snap to Best-Fit */}
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        marginBottom: 8,
+                      }}
+                    >
+                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            padding: '2px 8px',
+                            borderRadius: 5,
+                            background: vc.bg,
+                            color: vc.fg,
+                            fontWeight: 700,
+                            fontSize: 11.5,
+                          }}
+                        >
+                          <CheckCircle2 size={12} />
+                          {activeMatch.verdictLabel}
+                        </span>
+                        <span style={{ fontSize: 11.5, color: 'var(--fg2)' }}>
+                          {activeMatch.verdictExplanation}
+                        </span>
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <label
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            fontSize: 11,
+                            color: 'var(--fg2)',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={showResidualPlot}
+                            onChange={(e) => setShowResidualPlot(e.target.checked)}
+                          />
+                          Residual plot
+                        </label>
+                        {selectedWell.hasReactionPrediction &&
+                          Math.abs(activeMatch.bestFitConversionPct - conversionPct) >= 4 && (
+                            <button
+                              type="button"
+                              className="btn sm"
+                              onClick={() => {
+                                const snapped = Math.round(activeMatch.bestFitConversionPct / 5) * 5;
+                                setConversionPct(Math.max(0, Math.min(100, snapped)));
+                                toast(`Snapped conversion slider to best-fit ${snapped}% for ${selectedWell.wellLabel}.`);
+                              }}
+                              style={{ height: 24, padding: '0 8px', fontSize: 11 }}
+                              title="Set the Conversion slider to the value that best matches the experimental spectrum"
+                            >
+                              Snap to Best-Fit ({activeMatch.bestFitConversionPct}%)
+                            </button>
+                          )}
+                      </div>
+                    </div>
+
+                    {/* Quantitative Metrics Strip */}
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))',
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ padding: '6px 8px', borderRadius: 5, background: 'var(--panel)', border: '1px solid var(--line2)' }}>
+                        <div style={{ fontSize: 10, fontWeight: 600, color: 'var(--mut)', textTransform: 'uppercase' }}>
+                          Shape Match (Cosine)
+                        </div>
+                        <div className="font-mono tabular-nums" style={{ fontSize: 15, fontWeight: 700, color: 'var(--fg)', marginTop: 1 }}>
+                          {activeMatch.cosinePct.toFixed(1)}%
+                        </div>
+                        <div style={{ fontSize: 10, color: 'var(--mut)' }}>
+                          0% SM: {activeMatch.reactantCosinePct.toFixed(0)}% · 100%: {activeMatch.productCosinePct.toFixed(0)}%
+                        </div>
+                      </div>
+
+                      <div style={{ padding: '6px 8px', borderRadius: 5, background: 'var(--panel)', border: '1px solid var(--line2)' }}>
+                        <div style={{ fontSize: 10, fontWeight: 600, color: 'var(--mut)', textTransform: 'uppercase' }}>
+                          Fit R² · nRMSE
+                        </div>
+                        <div className="font-mono tabular-nums" style={{ fontSize: 15, fontWeight: 700, color: 'var(--fg)', marginTop: 1 }}>
+                          {activeMatch.rSquared.toFixed(2)} · {activeMatch.nRmsePct.toFixed(1)}%
+                        </div>
+                        <div style={{ fontSize: 10, color: 'var(--mut)' }}>
+                          Pearson r = {activeMatch.pearsonR.toFixed(2)} ({activeMatch.windowMinNm}–{activeMatch.windowMaxNm} nm)
+                        </div>
+                      </div>
+
+                      <div style={{ padding: '6px 8px', borderRadius: 5, background: 'var(--panel)', border: '1px solid var(--line2)' }}>
+                        <div style={{ fontSize: 10, fontWeight: 600, color: 'var(--mut)', textTransform: 'uppercase' }}>
+                          Peak Offset (Δλ_max)
+                        </div>
+                        <div className="font-mono tabular-nums" style={{ fontSize: 15, fontWeight: 700, color: 'var(--fg)', marginTop: 1 }}>
+                          {activeMatch.deltaLambdaNm != null
+                            ? `${activeMatch.deltaLambdaNm >= 0 ? '+' : ''}${activeMatch.deltaLambdaNm} nm`
+                            : '—'}
+                        </div>
+                        <div style={{ fontSize: 10, color: 'var(--mut)' }}>
+                          Exp {activeMatch.measuredPeakWlNm ?? '—'} vs Pred {activeMatch.predictedPeakWlNm ?? '—'} nm
+                        </div>
+                      </div>
+
+                      <div style={{ padding: '6px 8px', borderRadius: 5, background: 'var(--panel)', border: '1px solid var(--line2)' }}>
+                        <div style={{ fontSize: 10, fontWeight: 600, color: 'var(--mut)', textTransform: 'uppercase' }}>
+                          Best-Fit Conversion
+                        </div>
+                        <div className="font-mono tabular-nums" style={{ fontSize: 15, fontWeight: 700, color: 'var(--accfg)', marginTop: 1 }}>
+                          ~{activeMatch.bestFitConversionPct}%
+                        </div>
+                        <div style={{ fontSize: 10, color: 'var(--mut)' }}>
+                          Best cosine: {activeMatch.bestFitCosinePct.toFixed(1)}% (R² {activeMatch.bestFitRSquared.toFixed(2)})
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Aligned Residual Difference Strip (Exp − Scaled Pred) */}
+                    {showResidualPlot && resPathParts.length > 1 && (
+                      <div style={{ marginTop: 8 }}>
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            fontSize: 10.5,
+                            color: 'var(--mut)',
+                            marginBottom: 2,
+                          }}
+                        >
+                          <span>
+                            <strong>Residual (Exp − Scaled Pred)</strong> · flat line at 0 = exact visual match
+                          </span>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <span className="font-mono tabular-nums">
+                              ±{formatAu(maxAbsRes)} AU
+                            </span>
+                            <ChartExportBar
+                              svgRef={uvResSvgRef}
+                              compact
+                              filename={`UV_Residual_${selectedWell.wellLabel}`}
+                              title={`UV-Vis Residual (Exp − Scaled Pred) · Well ${selectedWell.wellLabel}`}
+                              subtitle={`${activeMatch.spectrumName} · R² = ${activeMatch.rSquared.toFixed(3)} · nRMSE ${activeMatch.nRmsePct.toFixed(1)}%`}
+                              interactiveSpec={(): InteractiveChartSpec => {
+                                const pts: Array<{ x: number; y: number }> = [];
+                                for (let i = 0; i < UV_PRED_WAVELENGTHS.length; i++) {
+                                  const wl = UV_PRED_WAVELENGTHS[i];
+                                  const rv = activeMatch.residuals[i];
+                                  if (wl < wlMin || wl > wlMax || rv == null) continue;
+                                  pts.push({ x: wl, y: rv });
+                                }
+                                return {
+                                  kind: 'line',
+                                  title: `UV-Vis Spectral Residual · Well ${selectedWell.wellLabel}`,
+                                  subtitle: `Exp (${activeMatch.spectrumName}) − Scaled Pred`,
+                                  xLabel: 'Wavelength (nm)',
+                                  yLabel: 'Residual ΔAU',
+                                  xUnit: 'nm',
+                                  yUnit: 'AU',
+                                  xMin: wlMin,
+                                  xMax: wlMax,
+                                  yMin: -maxAbsRes,
+                                  yMax: maxAbsRes,
+                                  xDecimals: 0,
+                                  yDecimals: 4,
+                                  hLines: [{ value: 0, label: '0.000 AU', color: '#64748b', dashed: true }],
+                                  series: [{ name: 'Residual (Exp − Pred)', color: '#dc2626', points: pts }],
+                                };
+                              }}
+                            />
+                          </div>
+                        </div>
+                        <svg ref={uvResSvgRef} viewBox={`0 0 ${svgW} ${resH}`} style={{ width: '100%', height: 'auto', display: 'block' }}>
+                          <rect
+                            x={padL}
+                            y={resPadT}
+                            width={plotW}
+                            height={resPlotH}
+                            fill="var(--panel)"
+                            stroke="var(--line)"
+                            strokeWidth="1"
+                          />
+                          <line
+                            x1={padL}
+                            y1={resMidY}
+                            x2={padL + plotW}
+                            y2={resMidY}
+                            stroke="var(--mut)"
+                            strokeWidth="1"
+                            strokeDasharray="3 3"
+                          />
+                          <text
+                            x={padL - 5}
+                            y={resMidY + 3}
+                            textAnchor="end"
+                            fontSize="9"
+                            fill="var(--mut)"
+                            fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                          >
+                            0
+                          </text>
+                          <path
+                            fill="none"
+                            stroke="#7c3aed"
+                            strokeWidth="1.5"
+                            d={resPathParts.join(' ')}
+                          />
+                          {hoverWl != null && (
+                            <line
+                              x1={xOf(hoverWl)}
+                              y1={resPadT}
+                              x2={xOf(hoverWl)}
+                              y2={resPadT + resPlotH}
+                              stroke="var(--fg)"
+                              strokeWidth="1"
+                              opacity="0.35"
+                            />
+                          )}
+                        </svg>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </>
           ) : null}
         </div>

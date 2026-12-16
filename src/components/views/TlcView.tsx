@@ -7,6 +7,8 @@ import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react'
 import { useApp } from '../../context/AppContext';
 import { getSpotConfidenceStyle } from '../../utils/spotConfidence';
 import { buildExportFilename } from '../../utils/exportFilename';
+import { ChartExportBar } from '../ui/ChartExportBar';
+import type { InteractiveChartSpec } from '../../utils/chartExport';
 import {
   LANE_FRAME_WIDTH,
   tlcLane,
@@ -5887,6 +5889,48 @@ export const TlcView: React.FC = () => {
                               </label>
                             );
                           })()}
+                          <ChartExportBar
+                            svgRef={densSvgRef}
+                            compact
+                            filename={`TLC_Densitogram_${wellLabel(containerOfLane(inspectPanels[0].lane.id))}`}
+                            title={`TLC Lane Densitogram · ${wellLabel(containerOfLane(inspectPanels[0].lane.id))}`}
+                            subtitle={`Set: ${currentSet?.name || 'TLC'} · Mode: ${densViewMode}`}
+                            interactiveSpec={(): InteractiveChartSpec => {
+                              const visChs: TlcChannelKey[] =
+                                densViewMode === 'overlay'
+                                  ? (['UV254', 'UV366', 'White'] as TlcChannelKey[]).filter((ch) => Boolean(channelDensitograms[ch]))
+                                  : channelDensitograms[densViewMode]
+                                  ? [densViewMode]
+                                  : [];
+                              const colMap: Record<TlcChannelKey, string> = {
+                                UV254: '#10b981',
+                                UV366: '#a855f7',
+                                White: '#f59e0b',
+                              };
+                              return {
+                                kind: 'line',
+                                title: `TLC Lane Densitogram · ${wellLabel(containerOfLane(inspectPanels[0].lane.id))}`,
+                                subtitle: `${currentSet?.name || 'TLC'} · Channels: ${visChs.join(', ')}`,
+                                xLabel: 'Retention Factor (Rf)',
+                                yLabel: 'Baseline-Corrected Signal',
+                                xMin: 0,
+                                xMax: 1,
+                                xDecimals: 3,
+                                yDecimals: 2,
+                                series: visChs.map((ch) => {
+                                  const d = channelDensitograms[ch]!;
+                                  return {
+                                    name: ch,
+                                    color: colMap[ch],
+                                    fillOpacity: 0.12,
+                                    points: d.points
+                                      .filter((pt) => pt.rf >= -0.05 && pt.rf <= 1.05)
+                                      .map((pt) => ({ x: pt.rf, y: pt.signal })),
+                                  };
+                                }),
+                              };
+                            }}
+                          />
                         </div>
 
                         {/* Interactive Pixel-Matched SVG Densitogram */}

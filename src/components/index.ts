@@ -14,6 +14,7 @@ export { RobotView } from './views/RobotView';
 export { UvVisView } from './views/UvVisView';
 export { ExportView } from './views/ExportView';
 export { TlcView } from './views/TlcView';
+export { DataAnalysisView } from './views/DataAnalysisView';
 export { ElnView } from './views/ElnView';
 export { RunsView } from './views/RunsView';
 export { CompareView } from './views/CompareView';

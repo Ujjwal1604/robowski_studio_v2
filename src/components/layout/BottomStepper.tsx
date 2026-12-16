@@ -15,8 +15,9 @@ const STEPS: StepDef[] = [
   { id: 'robot', label: '5. Robot', shortDesc: 'Live Status, Commands & Diluter' },
   { id: 'uv', label: '6. UV-Vis', shortDesc: 'Spectral Viewer, Dilution Planner & NNLS' },
   { id: 'tlc', label: '7. TLC Map', shortDesc: 'Plate Photos & Spot Densitometry' },
-  { id: 'eln', label: '8. HTE Notebook', shortDesc: 'Hit Matrix & Observations' },
-  { id: 'export', label: '9. Export Package', shortDesc: 'Robot XLSX & Bench Sheets' },
+  { id: 'analysis', label: '8. Analysis', shortDesc: 'Exported TLC Comparison Pipeline' },
+  { id: 'eln', label: '9. HTE Notebook', shortDesc: 'Hit Matrix & Observations' },
+  { id: 'export', label: '10. Export Package', shortDesc: 'Robot XLSX & Bench Sheets' },
 ];
 
 export const BottomStepper: React.FC = () => {

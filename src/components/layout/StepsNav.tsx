@@ -9,6 +9,7 @@ const TABS: [string, string][] = [
   ['robot', 'Robot'],
   ['uv', 'UV-Vis'],
   ['tlc', 'TLC Map'],
+  ['analysis', 'Analysis'],
   ['eln', 'HTE Notebook'],
   ['export', 'Export'],
 ];
@@ -40,6 +41,9 @@ export const StepsNav: React.FC = () => {
     }
     if (id === 'tlc') {
       return visited.tlc ? 'done' : '';
+    }
+    if (id === 'analysis') {
+      return visited.analysis ? 'done' : '';
     }
     if (id === 'eln') {
       return visited.eln ? 'done' : '';

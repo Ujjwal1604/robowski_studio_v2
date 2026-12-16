@@ -242,11 +242,23 @@ export const CommandPalette: React.FC = () => {
       },
     },
     {
+      id: 'nav-analysis',
+      category: 'Navigation',
+      title: 'Go to 8. TLC Data Analysis Pipeline',
+      subtitle: 'Compare exported TLC CSV/JSON plates, virtual plates, Rf clusters & densitograms',
+      badge: 'Step 8',
+      icon: '📊',
+      action: () => {
+        setVisited((v) => ({ ...v, analysis: true }));
+        setView('analysis');
+      },
+    },
+    {
       id: 'nav-eln',
       category: 'Navigation',
-      title: 'Go to 8. HTE Notebook',
+      title: 'Go to 9. HTE Notebook',
       subtitle: '54-well physical observations, hit matrix, polymer/gas tags, and scale-up',
-      badge: 'Step 8',
+      badge: 'Step 9',
       icon: '📓',
       action: () => {
         setVisited((v) => ({ ...v, eln: true }));
@@ -256,9 +268,9 @@ export const CommandPalette: React.FC = () => {
     {
       id: 'nav-export',
       category: 'Navigation',
-      title: 'Go to 9. Export Package',
+      title: 'Go to 10. Export Package',
       subtitle: 'Robot input workbook (.xlsx), HTML bench sheet and archive',
-      badge: 'Step 9',
+      badge: 'Step 10',
       icon: '📦',
       action: () => {
         setVisited((v) => ({ ...v, export: true }));

@@ -37,6 +37,8 @@ import { TlcLane, TlcSet } from '../../types';
 import { getRDKitInstance } from '../../utils/rdkit';
 import { ChemicalStructure } from './ChemicalStructure';
 import { TlcAdvisorMatchesTab } from './TlcAdvisorMatchesTab';
+import { ChartExportBar } from './ChartExportBar';
+import type { InteractiveChartSpec } from '../../utils/chartExport';
 
 function extractLaneProfileForCalibration(
   set: TlcSet,
@@ -178,6 +180,7 @@ export const AiSolventAdvisorModal: React.FC<AiSolventAdvisorModalProps> = ({
   // MODE 1: 54-WELL PLATE SOLVENT SET OPTIMIZER & SIMULATOR
   // =========================================================================
   const [plateIdx, setPlateIdx] = useState<number>(initialPlateIndex);
+  const calibSvgRef = useRef<SVGSVGElement | null>(null);
   const [numSystems, setNumSystems] = useState<number>(3);
   const [poolMode, setPoolMode] = useState<SolventPoolMode>('prefer_primary');
   const [stationaryPhasePref, setStationaryPhasePref] = useState<TlcStationaryPhasePreference>('auto');
@@ -1111,11 +1114,42 @@ export const AiSolventAdvisorModal: React.FC<AiSolventAdvisorModalProps> = ({
                                 gap: '6px',
                               }}
                             >
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', fontSize: '11.5px' }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, fontSize: '11.5px' }}>
                                 <strong>Measured vs. Predicted Rf</strong>
-                                <span style={{ color: 'var(--mut)', fontSize: '10px' }}>
-                                  ○ Before · ● After
-                                </span>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                  <span style={{ color: 'var(--mut)', fontSize: '10px' }}>
+                                    ○ Before · ● After
+                                  </span>
+                                  <ChartExportBar
+                                    svgRef={calibSvgRef}
+                                    compact
+                                    filename="TLC_Calibration_Measured_vs_Predicted_Rf"
+                                    title="Measured vs. Predicted Rf Calibration"
+                                    subtitle={`${allPairs.length} calibration spot pairs`}
+                                    interactiveSpec={(): InteractiveChartSpec => ({
+                                      kind: 'scatter',
+                                      title: 'Measured vs. Predicted Rf Calibration',
+                                      subtitle: `${allPairs.length} paired TLC spots`,
+                                      xLabel: 'Predicted Rf',
+                                      yLabel: 'Measured Rf',
+                                      xMin: 0,
+                                      xMax: 1,
+                                      yMin: 0,
+                                      yMax: 1,
+                                      xDecimals: 3,
+                                      yDecimals: 3,
+                                      diagonal: true,
+                                      tolBand: phaseFit.calibratedSigma || 0.12,
+                                      points: allPairs.map((p) => ({
+                                        x: p.predictedRfAfter,
+                                        y: p.observedRf,
+                                        label: `${p.wellCoord} · ${p.speciesLabel}`,
+                                        detail: `Before ${p.predictedRfBefore.toFixed(2)} → After ${p.predictedRfAfter.toFixed(2)}`,
+                                        color: '#0d9488',
+                                      })),
+                                    })}
+                                  />
+                                </div>
                               </div>
 
                               {(() => {
@@ -1141,6 +1175,7 @@ export const AiSolventAdvisorModal: React.FC<AiSolventAdvisorModalProps> = ({
 
                                 return (
                                   <svg
+                                    ref={calibSvgRef}
                                     viewBox={`0 0 ${W} ${H}`}
                                     style={{ width: '100%', height: 'auto', display: 'block', overflow: 'visible' }}
                                   >

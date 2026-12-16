@@ -1193,3 +1193,609 @@ export function calibrateEpsilonScaleFromMeasured(
     measuredNeatAu,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Quantitative Experimental vs. Predicted UV-Vis Spectral Matching
+// ---------------------------------------------------------------------------
+
+export type SpectralMatchVerdict =
+  | 'product-match'
+  | 'partial-conversion'
+  | 'reactant-match'
+  | 'divergent'
+  | 'weak-signal';
+
+export interface WellSpectralMatchResult {
+  wellIndex: number;
+  wellLabel: string;
+  spectrumId: string;
+  spectrumName: string;
+  windowMinNm: number;
+  windowMaxNm: number;
+  pointsCompared: number;
+  /** Cosine similarity (0..100%) at the user's current conversion slider (scale-invariant shape match) */
+  cosinePct: number;
+  /** Pearson correlation (-1..1) at the current conversion slider */
+  pearsonR: number;
+  /** Variance explained R² (0..1) after optimal amplitude scaling at current conversion */
+  rSquared: number;
+  /** Normalized root-mean-square error (% of measured peak) after optimal scaling */
+  nRmsePct: number;
+  /** Optimal least-squares scale factor (measured ≈ optimalScale * predicted_neat) */
+  optimalScale: number;
+  /** Peak wavelength of experimental spectrum within usable window (nm) */
+  measuredPeakWlNm: number | null;
+  /** Peak absorbance of experimental spectrum within usable window (AU) */
+  measuredPeakAu: number;
+  /** Peak wavelength of predicted mixture at current conversion within usable window (nm) */
+  predictedPeakWlNm: number | null;
+  /** Measured peak minus predicted peak (nm); positive = experimental red-shifted */
+  deltaLambdaNm: number | null;
+  /** Conversion % (0..100) that best fits the experimental spectrum shape */
+  bestFitConversionPct: number;
+  /** Cosine similarity (0..100%) achieved at bestFitConversionPct */
+  bestFitCosinePct: number;
+  /** R² (0..1) achieved at bestFitConversionPct */
+  bestFitRSquared: number;
+  /** Cosine similarity (0..100%) against unreacted starting materials (0% conversion) */
+  reactantCosinePct: number;
+  /** Cosine similarity (0..100%) against 100% predicted product mixture */
+  productCosinePct: number;
+  /** Plain-language classification for quick interpretation */
+  verdict: SpectralMatchVerdict;
+  verdictLabel: string;
+  verdictExplanation: string;
+  /** Residual curve (measured - optimallyScaledPredicted) on UV_PRED_WAVELENGTHS grid (null outside measured range) */
+  residuals: Array<number | null>;
+}
+
+export interface CompareMeasuredOptions {
+  /** Current conversion slider (0..1) */
+  conversionFraction: number;
+  /** Optional lower wavelength bound (defaults to solvent cutoff + 10 nm) */
+  minWlNm?: number;
+  /** Optional upper wavelength bound (defaults to 700 nm) */
+  maxWlNm?: number;
+  /** Optional spectrum identifier / display name metadata */
+  spectrumId?: string;
+  spectrumName?: string;
+}
+
+function interpolateOnPredGrid(measuredWls: number[], measuredVals: number[]): Array<number | null> {
+  const nIn = measuredWls.length;
+  if (nIn < 2) return UV_PRED_WAVELENGTHS.map(() => null);
+  const minIn = measuredWls[0];
+  const maxIn = measuredWls[nIn - 1];
+  let cursor = 0;
+  return UV_PRED_WAVELENGTHS.map((wl) => {
+    if (wl < minIn || wl > maxIn) return null;
+    while (cursor < nIn - 2 && measuredWls[cursor + 1] < wl) cursor++;
+    const x0 = measuredWls[cursor];
+    const x1 = measuredWls[cursor + 1];
+    const y0 = measuredVals[cursor];
+    const y1 = measuredVals[cursor + 1];
+    if (!Number.isFinite(y0) || !Number.isFinite(y1)) return null;
+    const t = x1 > x0 ? (wl - x0) / (x1 - x0) : 0;
+    return Math.max(0, y0 + t * (y1 - y0));
+  });
+}
+
+function computeCurveMetrics(
+  meas: number[],
+  pred: number[]
+): {
+  cosine: number;
+  pearsonR: number;
+  rSquared: number;
+  nRmsePct: number;
+  optimalScale: number;
+} {
+  const n = meas.length;
+  if (n < 3) {
+    return { cosine: 0, pearsonR: 0, rSquared: 0, nRmsePct: 100, optimalScale: 1 };
+  }
+  let dot = 0;
+  let normM2 = 0;
+  let normP2 = 0;
+  let sumM = 0;
+  let sumP = 0;
+  let maxM = 0;
+  for (let i = 0; i < n; i++) {
+    const m = meas[i];
+    const p = pred[i];
+    dot += m * p;
+    normM2 += m * m;
+    normP2 += p * p;
+    sumM += m;
+    sumP += p;
+    if (m > maxM) maxM = m;
+  }
+  const cosine = normM2 > 1e-12 && normP2 > 1e-12 ? Math.max(0, Math.min(1, dot / Math.sqrt(normM2 * normP2))) : 0;
+  const optimalScale = normP2 > 1e-12 ? Math.max(0, dot / normP2) : 1;
+
+  const meanM = sumM / n;
+  const meanP = sumP / n;
+  let cov = 0;
+  let varM = 0;
+  let varP = 0;
+  let ssRes = 0;
+  for (let i = 0; i < n; i++) {
+    const dm = meas[i] - meanM;
+    const dp = pred[i] - meanP;
+    cov += dm * dp;
+    varM += dm * dm;
+    varP += dp * dp;
+    const err = meas[i] - optimalScale * pred[i];
+    ssRes += err * err;
+  }
+  const pearsonR = varM > 1e-12 && varP > 1e-12 ? Math.max(-1, Math.min(1, cov / Math.sqrt(varM * varP))) : 0;
+  const rSquared = varM > 1e-12 ? Math.max(0, Math.min(1, 1 - ssRes / varM)) : 0;
+  const rmse = Math.sqrt(ssRes / n);
+  const nRmsePct = maxM > 1e-9 ? Math.min(200, (rmse / maxM) * 100) : 100;
+
+  return { cosine, pearsonR, rSquared, nRmsePct, optimalScale };
+}
+
+/**
+ * Quantitatively compares a measured UV-Vis spectrum against a well's predicted spectrum
+ * above the solvent cutoff, computing shape similarity (cosine), Pearson r, scale-fitted R²,
+ * normalized RMSE, λ_max offset, best-fit conversion sweep, plain-English verdict, and residuals.
+ */
+export function compareMeasuredToPredictedWell(
+  well: WellUvPrediction,
+  measuredWavelengths: number[],
+  measuredValues: number[],
+  options: CompareMeasuredOptions
+): WellSpectralMatchResult | null {
+  if (!well || well.excluded || measuredWavelengths.length < 3 || measuredValues.length < 3) {
+    return null;
+  }
+
+  const conv = Math.max(0, Math.min(1, options.conversionFraction));
+  const safeMin = Math.max(well.solvent.cutoffNm + 10, options.minWlNm ?? well.solvent.cutoffNm + 10);
+  const safeMax = Math.min(UV_PRED_WAVELENGTHS[UV_PRED_WAVELENGTHS.length - 1], options.maxWlNm ?? 700);
+  const interp = interpolateOnPredGrid(measuredWavelengths, measuredValues);
+
+  const activeIndices: number[] = [];
+  const measVec: number[] = [];
+  let measuredPeakAu = 0;
+  let measuredPeakWlNm: number | null = null;
+
+  for (let i = 0; i < UV_PRED_WAVELENGTHS.length; i++) {
+    const wl = UV_PRED_WAVELENGTHS[i];
+    if (wl < safeMin || wl > safeMax) continue;
+    const mv = interp[i];
+    if (mv == null) continue;
+    activeIndices.push(i);
+    measVec.push(mv);
+    if (mv > measuredPeakAu) {
+      measuredPeakAu = mv;
+      measuredPeakWlNm = wl;
+    }
+  }
+
+  if (activeIndices.length < 5) return null;
+
+  const mixAtConv = (c: number): number[] =>
+    activeIndices.map((idx) => well.reactantAbs[idx] * (1 - c) + well.productMixAbs[idx] * c);
+
+  const curPredVec = mixAtConv(conv);
+  const reacVec = mixAtConv(0);
+  const prodVec = mixAtConv(1);
+
+  let predictedPeakAu = 0;
+  let predictedPeakWlNm: number | null = null;
+  for (let k = 0; k < activeIndices.length; k++) {
+    if (curPredVec[k] > predictedPeakAu) {
+      predictedPeakAu = curPredVec[k];
+      predictedPeakWlNm = UV_PRED_WAVELENGTHS[activeIndices[k]];
+    }
+  }
+
+  const curMetrics = computeCurveMetrics(measVec, curPredVec);
+  const reacMetrics = computeCurveMetrics(measVec, reacVec);
+  const prodMetrics = computeCurveMetrics(measVec, prodVec);
+
+  // Sweep conversion 0% -> 100% in 2% steps to estimate best-fit conversion
+  let bestFitConv = 0;
+  let bestFitScore = -1;
+  let bestFitMetrics = reacMetrics;
+  if (well.hasReactionPrediction) {
+    for (let step = 0; step <= 50; step++) {
+      const c = step / 50;
+      const m = computeCurveMetrics(measVec, mixAtConv(c));
+      // Combined shape + variance-explained objective
+      const obj = 0.65 * m.cosine + 0.35 * m.rSquared;
+      if (obj > bestFitScore) {
+        bestFitScore = obj;
+        bestFitConv = c;
+        bestFitMetrics = m;
+      }
+    }
+  }
+
+  const cosinePct = Math.round(curMetrics.cosine * 1000) / 10;
+  const bestFitCosinePct = Math.round(bestFitMetrics.cosine * 1000) / 10;
+  const reactantCosinePct = Math.round(reacMetrics.cosine * 1000) / 10;
+  const productCosinePct = Math.round(prodMetrics.cosine * 1000) / 10;
+  const bestFitConversionPct = Math.round(bestFitConv * 100);
+  const deltaLambdaNm =
+    measuredPeakWlNm != null && predictedPeakWlNm != null
+      ? Math.round(measuredPeakWlNm - predictedPeakWlNm)
+      : null;
+
+  // Residual trace at current conversion across full grid (using optimal scale)
+  const residuals: Array<number | null> = UV_PRED_WAVELENGTHS.map((wl, i) => {
+    const mv = interp[i];
+    if (mv == null || wl < safeMin || wl > safeMax) return null;
+    const pv = (well.reactantAbs[i] * (1 - conv) + well.productMixAbs[i] * conv) * curMetrics.optimalScale;
+    return Math.round((mv - pv) * 10000) / 10000;
+  });
+
+  // Plain-English verdict tailored for bench chemists
+  let verdict: SpectralMatchVerdict = 'divergent';
+  let verdictLabel = 'Divergent Band';
+  let verdictExplanation =
+    'Experimental peak shape or position differs noticeably from the predicted mixture—could indicate a different chromophore, side product, or solvent shift.';
+
+  const predDistinguishable = Math.abs(productCosinePct - reactantCosinePct) >= 3 || well.diagnosticCue === 'red-shift' || well.diagnosticCue === 'new-peak' || well.diagnosticCue === 'loss';
+
+  if (measuredPeakAu < 0.02 || predictedPeakAu < 0.01) {
+    verdict = 'weak-signal';
+    verdictLabel = 'Weak Signal';
+    verdictExplanation =
+      'Absorbance above the solvent cutoff is very low (< 0.02 AU), so shape matching is noisy—use a less diluted sample or longer pathlength.';
+  } else if (bestFitCosinePct >= 85 && bestFitMetrics.rSquared >= 0.65) {
+    if (!well.hasReactionPrediction || !predDistinguishable) {
+      verdict = 'reactant-match';
+      verdictLabel = 'Strong Shape Match';
+      verdictExplanation = `Experimental spectrum closely matches predicted chromophores (${bestFitCosinePct.toFixed(0)}% cosine), though reactants and products overlap in UV.`;
+    } else if (bestFitConversionPct >= 55 && bestFitCosinePct >= reactantCosinePct + 1.5) {
+      verdict = 'product-match';
+      verdictLabel = 'Product Match';
+      verdictExplanation = `Closely matches the predicted product mixture (best fit ~${bestFitConversionPct}% conversion, ${bestFitCosinePct.toFixed(0)}% shape match vs ${reactantCosinePct.toFixed(0)}% for starting materials).`;
+    } else if (bestFitConversionPct >= 20 && bestFitCosinePct >= reactantCosinePct + 1.0) {
+      verdict = 'partial-conversion';
+      verdictLabel = 'Partial Conversion';
+      verdictExplanation = `Best explained by a partial reaction mixture (~${bestFitConversionPct}% conversion, ${bestFitCosinePct.toFixed(0)}% shape match).`;
+    } else {
+      verdict = 'reactant-match';
+      verdictLabel = 'Matches Reactants';
+      verdictExplanation = `Experimental curve matches unreacted starting materials (${reactantCosinePct.toFixed(0)}% match; little predicted product shift observed).`;
+    }
+  } else if (bestFitCosinePct >= 70) {
+    verdict = bestFitConversionPct >= 25 && well.hasReactionPrediction ? 'partial-conversion' : 'divergent';
+    verdictLabel = bestFitConversionPct >= 25 && well.hasReactionPrediction ? 'Moderate Match' : 'Shifted / Partial Match';
+    verdictExplanation = `Moderate shape overlap (${bestFitCosinePct.toFixed(0)}% cosine${deltaLambdaNm != null ? `, Δλ ${deltaLambdaNm >= 0 ? '+' : ''}${deltaLambdaNm} nm` : ''})—check for minor side products or ~10–20 nm empirical λ_max offset.`;
+  }
+
+  return {
+    wellIndex: well.wellIndex,
+    wellLabel: well.wellLabel,
+    spectrumId: options.spectrumId || '',
+    spectrumName: options.spectrumName || '',
+    windowMinNm: safeMin,
+    windowMaxNm: safeMax,
+    pointsCompared: activeIndices.length,
+    cosinePct,
+    pearsonR: Math.round(curMetrics.pearsonR * 1000) / 1000,
+    rSquared: Math.round(curMetrics.rSquared * 1000) / 1000,
+    nRmsePct: Math.round(curMetrics.nRmsePct * 10) / 10,
+    optimalScale: Math.round(curMetrics.optimalScale * 10000) / 10000,
+    measuredPeakWlNm,
+    measuredPeakAu: Math.round(measuredPeakAu * 1000) / 1000,
+    predictedPeakWlNm,
+    deltaLambdaNm,
+    bestFitConversionPct,
+    bestFitCosinePct,
+    bestFitRSquared: Math.round(bestFitMetrics.rSquared * 1000) / 1000,
+    reactantCosinePct,
+    productCosinePct,
+    verdict,
+    verdictLabel,
+    verdictExplanation,
+    residuals,
+  };
+}
+
+export type SpectralMatchMappingMode = 'auto' | 'order';
+
+export interface PlateSpectralMatchSummary {
+  byContainerId: Record<number, WellSpectralMatchResult>;
+  assignedSpectrumIdByContainerId: Record<number, string>;
+  matchedCount: number;
+  productMatchCount: number;
+  partialCount: number;
+  reactantMatchCount: number;
+  divergentCount: number;
+  meanBestCosinePct: number | null;
+}
+
+export interface NamedMeasuredSpectrum {
+  id: string;
+  name: string;
+  originalName?: string;
+  values: number[];
+}
+
+const BLANK_NAME_RE = /(?:^|[^a-z0-9])(blank|blnk|solvent|background|zero|dmso\s*ref|water\s*ref)(?=$|[^a-z])/i;
+
+export function isLikelyBlankSpectrumName(name: string): boolean {
+  return BLANK_NAME_RE.test(name || '');
+}
+
+/**
+ * Applies optional blank subtraction and high-wavelength (650-700 nm) baseline zeroing
+ * to a raw experimental spectrum before visual overlay and quantitative matching.
+ */
+export function preprocessMeasuredForMatch(
+  wavelengths: number[],
+  values: number[],
+  options?: { blankValues?: number[] | null; zeroBaseline?: boolean }
+): number[] {
+  const n = values.length;
+  const blank = options?.blankValues && options.blankValues.length === n ? options.blankValues : null;
+  const out = new Array<number>(n);
+  for (let i = 0; i < n; i++) {
+    const v = Number(values[i]);
+    const b = blank ? Number(blank[i]) : 0;
+    out[i] = Number.isFinite(v) ? v - (Number.isFinite(b) ? b : 0) : 0;
+  }
+
+  if (options?.zeroBaseline && wavelengths.length === n) {
+    let sum = 0;
+    let cnt = 0;
+    for (let i = 0; i < n; i++) {
+      if (wavelengths[i] >= 650 && wavelengths[i] <= 720) {
+        sum += out[i];
+        cnt++;
+      }
+    }
+    if (cnt > 0) {
+      const offset = sum / cnt;
+      for (let i = 0; i < n; i++) {
+        out[i] -= offset;
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Extracts a 54-well container index (0..53, row A..F x col 1..9) from a spectrum name if present.
+ * Recognizes:
+ * - Standard or zero-padded well labels: "A1", "A01", "Well_B03", "P1-C4", "P1_C4", "wellA1", "A1dil10", "A1x10"
+ * - Row/col notation: "r1c2", "R02_C05"
+ */
+export function parseWellContainerIdFromName(rawName: string): number | null {
+  const s = (rawName || '').trim();
+  if (!s || isLikelyBlankSpectrumName(s)) return null;
+
+  // Strip optional plate prefix (e.g. P1-, P2_, Plate1_, Exp_P1_) so P1 isn't confused with anything
+  const stripped = s.replace(/(?:^|[^A-Za-z0-9])(?:plate|p)\s*\d+\s*[-_:\s]*/gi, ' ');
+
+  // 1. Standard / zero-padded well token: A1..F9 or A01..F09 (allowing prefixes like WellA1 or suffixes like A1dil10 / A1x10)
+  const wellRe = /(?:^|[^A-Za-z0-9]|well|vial|rxn)([A-Fa-f])\s*[-_]?0?([1-9])(?=$|[^A-Za-z0-9]|dil|x\d)/i;
+  const m = stripped.match(wellRe);
+  if (m) {
+    const rowIdx = m[1].toUpperCase().charCodeAt(0) - 65; // A=0..F=5
+    const colIdx = parseInt(m[2], 10) - 1; // 1=0..9=8
+    if (rowIdx >= 0 && rowIdx < 6 && colIdx >= 0 && colIdx < 9) {
+      return rowIdx * 9 + colIdx;
+    }
+  }
+
+  // 2. Explicit row/col format: R1C2, r02_c05
+  const rcRe = /(?:^|[^A-Za-z0-9])r0?([1-6])\s*[-_]?c0?([1-9])(?=$|[^0-9])/i;
+  const rc = stripped.match(rcRe);
+  if (rc) {
+    const rowIdx = parseInt(rc[1], 10) - 1;
+    const colIdx = parseInt(rc[2], 10) - 1;
+    return rowIdx * 9 + colIdx;
+  }
+
+  return null;
+}
+
+/**
+ * Extracts a numeric vial/sample index (0..54) from names like "0", "1", "vial_12", "Sample 5", "W03", "Rxn_14".
+ */
+function parseNumericVialIndexFromName(rawName: string): number | null {
+  const s = (rawName || '').trim();
+  if (!s || isLikelyBlankSpectrumName(s)) return null;
+
+  // Bare integer ("0", "01", "12", "54")
+  if (/^\d{1,2}$/.test(s)) {
+    const n = parseInt(s, 10);
+    return n <= 54 ? n : null;
+  }
+
+  // Strip trailing duplicate marker like " (#2)" or dilution tokens like "10x", "50mM", "280nm"
+  const cleaned = s
+    .replace(/\s*\(#\d+\)\s*$/, '')
+    .replace(/(?:^|[^A-Za-z0-9])\d+(?:\.\d+)?\s*(?:x|fold|mm|um|ul|ml|nm|au|pct|%|c|min|h|hr)(?=$|[^A-Za-z0-9])/gi, ' ')
+    .replace(/(?:^|[^A-Za-z0-9])20\d{2}[-_/]?\d{2}[-_/]?\d{2}(?=$|[^A-Za-z0-9])/g, ' ');
+
+  // Explicit keyword + number: vial_0, Sample 1, well 3, rxn_12, S1, W12, #4
+  const kwMatch = cleaned.match(/(?:^|[^A-Za-z0-9])(?:vial|well|sample|rxn|reaction|cond|pos|slot|id|s|w|#)\s*[-_#:]?\s*0?(\d{1,2})(?=$|[^0-9])/i);
+  if (kwMatch) {
+    const n = parseInt(kwMatch[1], 10);
+    return n <= 54 ? n : null;
+  }
+
+  return null;
+}
+
+/**
+ * Resolves a 1-to-1 mapping of plate containerId (0..53) -> spectrumId using:
+ * - manual overrides (always take precedence)
+ * - 'auto': A1..F9 / A01..F09 / WellA1 / A1dil10 labels first, then numeric vial IDs (0-based or 1-based auto-detected)
+ * - 'order': maps non-blank spectra sequentially onto active (non-excluded) wells on the plate
+ */
+export function resolvePlateWellSpectra(
+  wells: WellUvPrediction[],
+  measuredSpectra: NamedMeasuredSpectrum[],
+  options?: {
+    mappingMode?: SpectralMatchMappingMode;
+    blankId?: string | null;
+    manualByContainerId?: Record<number, string>;
+  }
+): Record<number, string> {
+  const assigned: Record<number, string> = {};
+  const mode = options?.mappingMode ?? 'auto';
+  const blankId = options?.blankId || '';
+  const manual = options?.manualByContainerId || {};
+
+  const nonBlank = measuredSpectra.filter(
+    (s) => s.id !== blankId && !isLikelyBlankSpectrumName(s.originalName || s.name)
+  );
+  const activeWells = wells.filter((w) => !w.excluded);
+
+  if (mode === 'order') {
+    const count = Math.min(activeWells.length, nonBlank.length);
+    for (let i = 0; i < count; i++) {
+      assigned[activeWells[i].containerId] = nonBlank[i].id;
+    }
+  } else {
+    // Pass 1: Match by A1..F9 / A01..F09 / R1C1 well labels
+    const usedSpecIds = new Set<string>();
+    for (const s of nonBlank) {
+      const cid =
+        parseWellContainerIdFromName(s.originalName || s.name) ??
+        parseWellContainerIdFromName(s.name);
+      if (cid != null && assigned[cid] == null) {
+        const w = activeWells.find((aw) => aw.containerId === cid);
+        if (w) {
+          assigned[cid] = s.id;
+          usedSpecIds.add(s.id);
+        }
+      }
+    }
+
+    // Pass 2: For any unmatched spectra, check numeric vial / sample numbering (0..53 or 1..54)
+    const remainingSpecs = nonBlank.filter((s) => !usedSpecIds.has(s.id));
+    if (remainingSpecs.length > 0 && Object.keys(assigned).length === 0) {
+      const parsedNums: Array<{ spec: NamedMeasuredSpectrum; num: number }> = [];
+      for (const s of remainingSpecs) {
+        const n =
+          parseNumericVialIndexFromName(s.originalName || s.name) ??
+          parseNumericVialIndexFromName(s.name);
+        if (n != null) parsedNums.push({ spec: s, num: n });
+      }
+      if (parsedNums.length > 0) {
+        const hasZero = parsedNums.some((p) => p.num === 0);
+        const zeroBased = hasZero;
+        for (const { spec, num } of parsedNums) {
+          const cid = zeroBased ? num : num - 1;
+          if (cid >= 0 && cid < 54 && assigned[cid] == null) {
+            const w = activeWells.find((aw) => aw.containerId === cid);
+            if (w) {
+              assigned[cid] = spec.id;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Apply explicit per-well manual overrides
+  for (const [k, specId] of Object.entries(manual)) {
+    const cid = Number(k);
+    if (Number.isInteger(cid) && specId) {
+      assigned[cid] = specId;
+    }
+  }
+
+  return assigned;
+}
+
+/**
+ * Matches every well on a plate against a loaded experimental NanoDrop dataset
+ * and returns per-well quantitative scores plus plate-wide stats.
+ */
+export function matchMeasuredDatasetToPlate(
+  plateUv: PlateUvSummary,
+  measuredWavelengths: number[],
+  measuredSpectra: NamedMeasuredSpectrum[],
+  options: {
+    conversionFraction: number;
+    minWlNm?: number;
+    maxWlNm?: number;
+    mappingMode?: SpectralMatchMappingMode;
+    blankId?: string | null;
+    zeroBaseline?: boolean;
+    manualByContainerId?: Record<number, string>;
+  }
+): PlateSpectralMatchSummary {
+  const byContainerId: Record<number, WellSpectralMatchResult> = {};
+  if (!measuredWavelengths.length || !measuredSpectra.length) {
+    return {
+      byContainerId,
+      assignedSpectrumIdByContainerId: {},
+      matchedCount: 0,
+      productMatchCount: 0,
+      partialCount: 0,
+      reactantMatchCount: 0,
+      divergentCount: 0,
+      meanBestCosinePct: null,
+    };
+  }
+
+  const assignedSpectrumIdByContainerId = resolvePlateWellSpectra(plateUv.wells, measuredSpectra, {
+    mappingMode: options.mappingMode,
+    blankId: options.blankId,
+    manualByContainerId: options.manualByContainerId,
+  });
+
+  const specById = new Map<string, NamedMeasuredSpectrum>();
+  for (const s of measuredSpectra) specById.set(s.id, s);
+  const blankSpec = options.blankId ? specById.get(options.blankId) || null : null;
+
+  let sumCos = 0;
+  let matchedCount = 0;
+  let productMatchCount = 0;
+  let partialCount = 0;
+  let reactantMatchCount = 0;
+  let divergentCount = 0;
+
+  for (const w of plateUv.wells) {
+    if (w.excluded) continue;
+    const specId = assignedSpectrumIdByContainerId[w.containerId];
+    if (!specId) continue;
+    const spec = specById.get(specId);
+    if (!spec) continue;
+    const procVals = preprocessMeasuredForMatch(measuredWavelengths, spec.values, {
+      blankValues: blankSpec?.values || null,
+      zeroBaseline: options.zeroBaseline,
+    });
+    const res = compareMeasuredToPredictedWell(w, measuredWavelengths, procVals, {
+      conversionFraction: options.conversionFraction,
+      minWlNm: options.minWlNm,
+      maxWlNm: options.maxWlNm,
+      spectrumId: spec.id,
+      spectrumName: spec.name,
+    });
+    if (!res) continue;
+    byContainerId[w.containerId] = res;
+    matchedCount++;
+    sumCos += res.bestFitCosinePct;
+    if (res.verdict === 'product-match') productMatchCount++;
+    else if (res.verdict === 'partial-conversion') partialCount++;
+    else if (res.verdict === 'reactant-match') reactantMatchCount++;
+    else if (res.verdict === 'divergent') divergentCount++;
+  }
+
+  return {
+    byContainerId,
+    assignedSpectrumIdByContainerId,
+    matchedCount,
+    productMatchCount,
+    partialCount,
+    reactantMatchCount,
+    divergentCount,
+    meanBestCosinePct: matchedCount > 0 ? Math.round((sumCos / matchedCount) * 10) / 10 : null,
+  };
+}
+
+

@@ -156,19 +156,32 @@ function parseNanoDropXml(fileName: string, content: string): ParsedNanoDropData
         allWavelengthSet.add(wl);
         if (!sampleTitle && cells.length >= 3) {
           const t = getCellText(cells[2]);
-          if (t && !/^sample\s*(id|name)?$/i.test(t)) sampleTitle = t;
+          if (t && !/^sample\s*(id|name)?$/i.test(t) && !/^\d{1,2}[:/-]\d{1,2}/.test(t)) {
+            sampleTitle = t;
+          }
         }
         if (!sampleTime && cells.length >= 4) {
           const ts = getCellText(cells[3]);
           if (ts) sampleTime = ts;
+        }
+      } else if (!sampleTitle && r < 12) {
+        // Check Thermo NanoDrop XML header rows (e.g. ["Sample ID", "Well_A1"] or ["Sample Name", "A01"])
+        if (/^sample\s*(id|name)?$/i.test(wlRaw) && absRaw && !/^sample\s*(id|name)?$/i.test(absRaw)) {
+          sampleTitle = absRaw;
+        } else if (cells.length >= 3) {
+          const c2 = getCellText(cells[2]);
+          if (/^sample\s*(id|name)?$/i.test(absRaw) && c2) {
+            sampleTitle = c2;
+          }
         }
       }
     }
 
     if (map.size > 0) {
       const wsNameAttr = ws.getAttribute('ss:Name') || ws.getAttribute('Name') || '';
+      const cleanWsName = /^sheet\s*\d+$/i.test(wsNameAttr) ? '' : wsNameAttr;
       rawSamples.push({
-        name: sampleTitle || wsNameAttr || `Sample_${wsIdx + 1}`,
+        name: sampleTitle || cleanWsName || wsNameAttr || `Sample_${wsIdx + 1}`,
         timestamp: sampleTime || undefined,
         sourceFile: fileName,
         map,

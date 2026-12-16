@@ -66,11 +66,15 @@ export const UvVisView: React.FC = () => {
           onRunCommand={noopCommand}
           onToast={toast}
           onDatasetChange={setMeasuredDataset}
+          externalDataset={measuredDataset}
         />
       </div>
 
       <div style={{ display: uvMode === 'predict' ? 'block' : 'none' }}>
-        <PlateUvPredictorPanel measuredDataset={measuredDataset} />
+        <PlateUvPredictorPanel
+          measuredDataset={measuredDataset}
+          onMeasuredDatasetChange={setMeasuredDataset}
+        />
       </div>
     </div>
   );

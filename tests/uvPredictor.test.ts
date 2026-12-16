@@ -1,11 +1,17 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import {
   calibrateEpsilonScaleFromMeasured,
+  compareMeasuredToPredictedWell,
   getSolventUvCutoff,
+  isLikelyBlankSpectrumName,
+  matchMeasuredDatasetToPlate,
+  parseWellContainerIdFromName,
   predictMoleculeUvProfile,
   predictWellReactions,
   predictWellUv,
   predictPlateUv,
+  preprocessMeasuredForMatch,
+  resolvePlateWellSpectra,
   extractWellForPrediction,
   UV_PRED_WAVELENGTHS,
 } from '../src/engine/predictor';
@@ -241,4 +247,212 @@ describe('RDKit Chromophore & Beer-Lambert Plate UV-Vis Predictor', () => {
     expect(recalibrated.sizingRefAu).toBeCloseTo(7.5, 0);
     expect(recalibrated.recommendedDilution).toBe(10);
   });
+
+  it('quantitatively matches experimental spectra against predicted mixtures (scale-invariant conversion fit, reactant match, divergent peak, and plate auto-match)', () => {
+    const base = exampleState();
+    const state: RunState = {
+      ...base,
+      reactionSolvent: 'MeCN',
+      reagents: [
+        { ...base.reagents[0], code: 'A', name: 'Benzaldehyde', smiles: 'O=Cc1ccccc1' },
+        { ...base.reagents[1], code: 'B', name: 'Aniline', smiles: 'Nc1ccccc1' },
+      ],
+    };
+    const row: RunRow = {
+      global_index: 0,
+      plate_number: 0,
+      container_id: 0,
+      solvent_volume: 500,
+      total_volume: 700,
+      recipe: [
+        { code: 'A', name: 'Benzaldehyde', target_concentration: 50, transfer_volume: 100, equivalence: 1 },
+        { code: 'B', name: 'Aniline', target_concentration: 50, transfer_volume: 100, equivalence: 1 },
+      ],
+    };
+
+    const ext = extractWellForPrediction(state, row);
+    const rxnPred = predictWellReactions(rdkit, ext.substrates, ext.condition);
+    const well = predictWellUv(rdkit, state, row, 0, rxnPred, { pathlengthCm: 0.1 });
+
+    // 1. Synthetic experimental spectrum at 75% conversion measured at 10x dilution (scale-invariance test)
+    const exp75Dil10 = UV_PRED_WAVELENGTHS.map(
+      (_, i) => (0.25 * well.reactantAbs[i] + 0.75 * well.productMixAbs[i]) / 10
+    );
+    const match75 = compareMeasuredToPredictedWell(well, UV_PRED_WAVELENGTHS, exp75Dil10, {
+      conversionFraction: 0.75,
+      spectrumId: 's1',
+      spectrumName: 'Well_A1_10x',
+    });
+    expect(match75).not.toBeNull();
+    expect(match75!.cosinePct).toBeGreaterThan(99);
+    expect(match75!.rSquared).toBeGreaterThan(0.98);
+    expect(match75!.nRmsePct).toBeLessThan(2);
+    expect(Math.abs(match75!.bestFitConversionPct - 75)).toBeLessThanOrEqual(4);
+    expect(match75!.deltaLambdaNm).toBe(0);
+    expect(match75!.verdict).toBe('product-match');
+
+    // 2. Unreacted starting-material spectrum (0% conversion)
+    const exp0 = UV_PRED_WAVELENGTHS.map((_, i) => well.reactantAbs[i] / 10);
+    const match0 = compareMeasuredToPredictedWell(well, UV_PRED_WAVELENGTHS, exp0, {
+      conversionFraction: 0.5,
+      spectrumId: 's2',
+      spectrumName: 'Well_A1_t0',
+    });
+    expect(match0).not.toBeNull();
+    expect(match0!.bestFitConversionPct).toBeLessThanOrEqual(6);
+    expect(match0!.reactantCosinePct).toBeGreaterThan(99);
+    expect(match0!.verdict).toBe('reactant-match');
+
+    // 3. Unpredicted visible chromophore band at 520 nm -> divergent
+    const expDivergent = UV_PRED_WAVELENGTHS.map((wl) => 0.8 * Math.exp(-0.5 * Math.pow((wl - 520) / 22, 2)));
+    const matchDiv = compareMeasuredToPredictedWell(well, UV_PRED_WAVELENGTHS, expDivergent, {
+      conversionFraction: 0.5,
+      spectrumId: 's3',
+      spectrumName: 'Well_A1_side',
+    });
+    expect(matchDiv).not.toBeNull();
+    expect(matchDiv!.verdict).toBe('divergent');
+    expect(matchDiv!.measuredPeakWlNm).toBe(520);
+    expect(Math.abs(matchDiv!.deltaLambdaNm!)).toBeGreaterThan(100);
+
+    // 4. Plate-wide auto-matching by well label (A1)
+    const mockRun = { rows: [row], plates: 1, totalConditions: 1 } as unknown as RunResult;
+    const plateUv = predictPlateUv(rdkit, state, mockRun, 0, { 0: rxnPred }, { pathlengthCm: 0.1 });
+    const plateMatch = matchMeasuredDatasetToPlate(
+      plateUv,
+      UV_PRED_WAVELENGTHS,
+      [{ id: 's1', name: 'Plate1_A1_10x', values: exp75Dil10 }],
+      { conversionFraction: 0.5 }
+    );
+    expect(plateMatch.matchedCount).toBe(1);
+    expect(plateMatch.productMatchCount).toBe(1);
+    expect(plateMatch.meanBestCosinePct).toBeGreaterThan(99);
+    expect(plateMatch.byContainerId[0].bestFitConversionPct).toBeGreaterThanOrEqual(70);
+  });
+
+  it('matches real-world NanoDrop sample names (zero-padded, glued, numeric vials, by-order with SKIP wells) and applies blank/baseline preprocessing', () => {
+    // 1. Flexible well-label parser
+    expect(parseWellContainerIdFromName('A1')).toBe(0);
+    expect(parseWellContainerIdFromName('A01')).toBe(0);
+    expect(parseWellContainerIdFromName('WellA1')).toBe(0);
+    expect(parseWellContainerIdFromName('P1-B03')).toBe(9 + 2); // B3 = 11
+    expect(parseWellContainerIdFromName('C4dil10')).toBe(18 + 3); // C4 = 21
+    expect(parseWellContainerIdFromName('A2x10')).toBe(1);
+    expect(parseWellContainerIdFromName('R2C5')).toBe(9 + 4); // B5 = 13
+    expect(parseWellContainerIdFromName('Blank_DMSO')).toBeNull();
+    expect(parseWellContainerIdFromName('D2O')).toBeNull();
+    expect(parseWellContainerIdFromName('C2H5OH')).toBeNull();
+    expect(parseWellContainerIdFromName('A10')).toBeNull();
+    expect(isLikelyBlankSpectrumName('Blank_DMSO')).toBe(true);
+
+    // Build a 3-well plate where A1 (cid=0) is SKIP and A2 (cid=1), A3 (cid=2) are active
+    const base = exampleState();
+    const state: RunState = {
+      ...base,
+      reactionSolvent: 'MeCN',
+      reagents: [
+        { ...base.reagents[0], code: 'A', name: 'Benzaldehyde', smiles: 'O=Cc1ccccc1' },
+        { ...base.reagents[1], code: 'B', name: 'Aniline', smiles: 'Nc1ccccc1' },
+      ],
+    };
+    const mkRow = (cid: number, excluded = false): RunRow => ({
+      global_index: cid,
+      plate_number: 0,
+      container_id: cid,
+      excluded,
+      solvent_volume: 500,
+      total_volume: 700,
+      recipe: [
+        { code: 'A', name: 'Benzaldehyde', target_concentration: 50, transfer_volume: 100, equivalence: 1 },
+        { code: 'B', name: 'Aniline', target_concentration: 50, transfer_volume: 100, equivalence: 1 },
+      ],
+    });
+    const rows = [mkRow(0, true), mkRow(1, false), mkRow(2, false)];
+    const ext = extractWellForPrediction(state, rows[1]);
+    const rxnPred = predictWellReactions(rdkit, ext.substrates, ext.condition);
+    const mockRun = { rows, plates: 1, totalConditions: 2 } as unknown as RunResult;
+    const plateUv = predictPlateUv(rdkit, state, mockRun, 0, { 1: rxnPred, 2: rxnPred }, { pathlengthCm: 0.1 });
+
+    const wellA2 = plateUv.wells[1];
+    const cleanExp75 = UV_PRED_WAVELENGTHS.map(
+      (_, i) => (0.25 * wellA2.reactantAbs[i] + 0.75 * wellA2.productMixAbs[i]) / 10
+    );
+    const blankCurve = UV_PRED_WAVELENGTHS.map((wl) => (wl < 250 ? 0.35 : 0.04));
+    // Add blank + 0.18 AU pedestal baseline drift to simulate raw un-blanked NanoDrop XML
+    const driftedRawExp = cleanExp75.map((v, i) => v + blankCurve[i] + 0.18);
+
+    // 2. Preprocess blank + 650-720 nm baseline zeroing recovers the clean spectrum
+    const cleaned = preprocessMeasuredForMatch(UV_PRED_WAVELENGTHS, driftedRawExp, {
+      blankValues: blankCurve,
+      zeroBaseline: true,
+    });
+    expect(cleaned[cleaned.length - 1]).toBeCloseTo(0, 3);
+    const peakIdx = UV_PRED_WAVELENGTHS.findIndex((wl) => wl === wellA2.diagnosticWlNm);
+    if (peakIdx >= 0) {
+      expect(cleaned[peakIdx]).toBeCloseTo(cleanExp75[peakIdx], 2);
+    }
+
+    // 3. Auto mode matches zero-padded & glued names (A02, A3dil10) and skips Blank
+    const byName = resolvePlateWellSpectra(plateUv.wells, [
+      { id: 'b0', name: 'DMSO_Blank', values: blankCurve },
+      { id: 's1', name: 'A02', values: driftedRawExp },
+      { id: 's2', name: 'A3dil10', values: driftedRawExp },
+    ]);
+    expect(byName[0]).toBeUndefined(); // A1 is SKIP
+    expect(byName[1]).toBe('s1');
+    expect(byName[2]).toBe('s2');
+
+    // 4. Auto mode matches 0-based numeric vial names (vial_0 -> SKIP A1, vial_1 -> A2, vial_2 -> A3)
+    const byZeroVial = resolvePlateWellSpectra(plateUv.wells, [
+      { id: 'v0', name: 'vial_0', values: cleanExp75 },
+      { id: 'v1', name: 'vial_1', values: cleanExp75 },
+      { id: 'v2', name: 'vial_2', values: cleanExp75 },
+    ]);
+    expect(byZeroVial[0]).toBeUndefined();
+    expect(byZeroVial[1]).toBe('v1');
+    expect(byZeroVial[2]).toBe('v2');
+
+    // 5. Auto mode matches 1-based Sample numbering (Sample 2 -> cid 1 = A2)
+    const byOneSample = resolvePlateWellSpectra(plateUv.wells, [
+      { id: 'n1', name: 'Sample 1', values: cleanExp75 },
+      { id: 'n2', name: 'Sample 2', values: cleanExp75 },
+      { id: 'n3', name: 'Sample 3', values: cleanExp75 },
+    ]);
+    expect(byOneSample[1]).toBe('n2');
+    expect(byOneSample[2]).toBe('n3');
+
+    // 6. Match-by-Order pairs arbitrary non-blank names sequentially onto active wells (skipping A1)
+    const orderMatch = matchMeasuredDatasetToPlate(
+      plateUv,
+      UV_PRED_WAVELENGTHS,
+      [
+        { id: 'b0', name: 'Solvent_Blank', values: blankCurve },
+        { id: 'x1', name: 'my_custom_run_alpha', values: driftedRawExp },
+        { id: 'x2', name: 'my_custom_run_beta', values: driftedRawExp },
+      ],
+      {
+        conversionFraction: 0.75,
+        mappingMode: 'order',
+        blankId: 'b0',
+        zeroBaseline: true,
+      }
+    );
+    expect(orderMatch.assignedSpectrumIdByContainerId[1]).toBe('x1');
+    expect(orderMatch.assignedSpectrumIdByContainerId[2]).toBe('x2');
+    expect(orderMatch.matchedCount).toBe(2);
+    expect(orderMatch.byContainerId[1].cosinePct).toBeGreaterThan(99);
+    expect(orderMatch.byContainerId[1].verdict).toBe('product-match');
+
+    // 7. Manual per-well override takes precedence
+    const manualAssigned = resolvePlateWellSpectra(
+      plateUv.wells,
+      [
+        { id: 'x1', name: 'custom_one', values: cleanExp75 },
+        { id: 'x2', name: 'custom_two', values: cleanExp75 },
+      ],
+      { mappingMode: 'auto', manualByContainerId: { 1: 'x2' } }
+    );
+    expect(manualAssigned[1]).toBe('x2');
+  });
 });
+

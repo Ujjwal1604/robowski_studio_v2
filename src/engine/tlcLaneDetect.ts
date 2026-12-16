@@ -1524,6 +1524,83 @@ function fitPlateEdgeLine(
 }
 
 /**
+ * Find the top or bottom plate edge by walking outward from the silica (working px). The edge is the
+ * first band, going outward, where nearly every column across the middle of the plate is dark for
+ * several rows in a row: the black holder or background. Origin dots, streaks and handwriting cover
+ * only part of the width, so they never qualify. Returns null when no such band exists.
+ */
+function findPlateEdgeFromInside(
+  g: Float32Array,
+  w: number,
+  h: number,
+  xA: number,
+  xB: number,
+  hiY: number,
+  side: 'top' | 'bottom'
+): { yMid: number; slope: number; medRes: number } | null {
+  // Only for a clearly bright plate (UV 254 / White). Under UV 366 the silica itself is dark, so a
+  // dark band inside the plate could pass for the holder.
+  if (hiY < 90) return null;
+  const x0 = Math.max(xA, Math.round(w * 0.2));
+  const x1 = Math.min(xB, Math.round(w * 0.8));
+  if (x1 <= x0 + 10) return null;
+  const nCols = 41;
+  const cols: number[] = [];
+  for (let k = 0; k < nCols; k++) cols.push(Math.round(x0 + (k / (nCols - 1)) * (x1 - x0)));
+  // The holder band is near-black; ordinary shading or stains on the silica never get this dark.
+  const thrDark = 0.3 * hiY;
+  const dir = side === 'top' ? -1 : 1;
+  const yStart = side === 'top' ? Math.round(h * 0.3) : Math.round(h * 0.7);
+  const yEnd = side === 'top' ? 0 : h - 1;
+  const needRows = Math.max(3, Math.round(h * 0.004));
+
+  // 1. Coarse: first run of rows (walking outward) that is dark across >= 85% of the columns.
+  let run = 0;
+  let bandInner = -1;
+  for (let y = yStart; side === 'top' ? y >= yEnd : y <= yEnd; y += dir) {
+    let dark = 0;
+    for (const x of cols) if (g[y * w + x] < thrDark) dark++;
+    if (dark >= 0.85 * nCols) {
+      run++;
+      if (run >= needRows) {
+        bandInner = y - dir * (needRows - 1);
+        break;
+      }
+    } else {
+      run = 0;
+    }
+  }
+  if (bandInner < 0) return null;
+
+  // 2. Fine: per column, the first dark row (walking outward) near that band, so the fit follows plate tilt.
+  const slack = Math.round(h * 0.03);
+  const pts: Array<{ x: number; y: number }> = [];
+  const nFine = 31;
+  const fineRun = 4;
+  for (let k = 0; k < nFine; k++) {
+    const x = Math.round(x0 + (k / (nFine - 1)) * (x1 - x0));
+    const from = Math.max(0, Math.min(h - 1, bandInner - dir * slack));
+    const to = Math.max(0, Math.min(h - 1, bandInner + dir * slack));
+    for (let y = from; side === 'top' ? y >= to : y <= to; y += dir) {
+      let ok = true;
+      for (let j = 0; j < fineRun; j++) {
+        const yy = y + dir * j;
+        if (yy < 0 || yy >= h || g[yy * w + x] >= thrDark) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        // Edge = last silica row before the dark band, matching the outside-in scan's convention.
+        pts.push({ x, y: y - dir });
+        break;
+      }
+    }
+  }
+  return fitPlateEdgeLine(pts, w);
+}
+
+/**
  * Left, right, top, and bottom edge of the bright plate against the dark background (working px),
  * or full bounds when the plate has no visible dark border.
  */
@@ -1607,6 +1684,13 @@ export function findPlateExtent(ch: Float32Array[], w: number, h: number): Plate
     }
     topFit = fitPlateEdgeLine(topPts, w);
     botFit = fitPlateEdgeLine(botPts, w);
+    // The outside-in scan above needs the photo's own top/bottom strip to be dark. Flat-fielded
+    // exports often show a bright, speckled background beyond the black holder instead, so the
+    // edge is missed and the holder band can then pass for a row of origin dots. Fall back to
+    // scanning from the middle of the silica outward to the first band that is dark all the way
+    // across (a row of origin dots never is), whatever lies beyond it.
+    if (!topFit) topFit = findPlateEdgeFromInside(g, w, h, xA, xB, hiY, 'top');
+    if (!botFit) botFit = findPlateEdgeFromInside(g, w, h, xA, xB, hiY, 'bottom');
     if (topFit && botFit && botFit.yMid - topFit.yMid < h * 0.45) {
       topFit = null;
       botFit = null;
@@ -1879,4 +1963,103 @@ export function autoDetectLanes(img: RasterImage, frameWidth: number = LANE_FRAM
   const det = detectLaneRows(img);
   if (!det.lower && !det.upper) return { det, cfg: null as TlcLaneConfig | null };
   return { det, cfg: laneConfigFromDetection(det, frameWidth) };
+}
+
+// ---------------------------------------------------------------- multi-channel detection
+
+export type LaneDetectChannel = 'UV254' | 'UV366' | 'White';
+
+/**
+ * Run lane detection on every loaded channel image plus a fused composite of all of them, and keep
+ * the most trustworthy result. All images must share one size (the caller renders them at the same
+ * working width). This is the exact routine behind the app's "Auto-detect lanes" button, kept here so
+ * the batch evaluation script runs the same code.
+ */
+export function detectLanesFromChannels(
+  images: Array<{ key: LaneDetectChannel; img: RasterImage }>
+): { det: LaneDetection; label: string } | null {
+  const LABEL: Record<LaneDetectChannel, string> = { UV254: 'UV 254', UV366: 'UV 366', White: 'White' };
+  let best: { det: LaneDetection; label: string } | null = null;
+  for (const { key, img } of images) {
+    const det = detectLaneRows(img, img.width);
+    if (!best || det.confidence > best.det.confidence) best = { det, label: LABEL[key] };
+  }
+
+  // Fused composite (UV254 + UV366 + White) so plates whose origin dots are split across channels
+  // still get full comb & origin detection.
+  if (images.length >= 2) {
+    const compW = images[0].img.width;
+    const compH = images[0].img.height;
+    const nPx = compW * compH;
+    const compData = new Uint8ClampedArray(nPx * 4);
+    const chNorms = images.map(({ key, img }) => {
+      const d = img.data;
+      const samples: number[] = [];
+      const yA = Math.floor(compH * 0.2);
+      const yB = Math.ceil(compH * 0.8);
+      const xA = Math.floor(compW * 0.2);
+      const xB = Math.ceil(compW * 0.8);
+      const st = Math.max(1, Math.floor((yB - yA) / 24));
+      const sx = Math.max(1, Math.floor((xB - xA) / 24));
+      for (let y = yA; y < yB; y += st) {
+        for (let x = xA; x < xB; x += sx) {
+          const o = (y * compW + x) * 4;
+          const v =
+            key === 'UV254'
+              ? d[o + 1]
+              : key === 'UV366'
+              ? Math.max(d[o], d[o + 1], d[o + 2])
+              : 0.299 * d[o] + 0.587 * d[o + 1] + 0.114 * d[o + 2];
+          samples.push(v);
+        }
+      }
+      samples.sort((a, b) => a - b);
+      const bg =
+        key === 'UV366'
+          ? samples[Math.floor(samples.length * 0.25)] ?? 18
+          : samples[Math.floor(samples.length * 0.75)] ?? 220;
+      return { key, data: d, bg };
+    });
+
+    for (let i = 0; i < nPx; i++) {
+      const o = i * 4;
+      let max1 = 0;
+      let max2 = 0;
+      for (let c = 0; c < chNorms.length; c++) {
+        const cn = chNorms[c];
+        let dev = 0;
+        if (cn.key === 'UV254') {
+          dev = Math.max(0, cn.bg - cn.data[o + 1]);
+        } else if (cn.key === 'UV366') {
+          dev = Math.max(0, Math.max(cn.data[o], cn.data[o + 1], cn.data[o + 2]) - cn.bg);
+        } else {
+          const luma = 0.299 * cn.data[o] + 0.587 * cn.data[o + 1] + 0.114 * cn.data[o + 2];
+          dev = Math.max(0, cn.bg - luma);
+        }
+        if (dev > max1) {
+          max2 = max1;
+          max1 = dev;
+        } else if (dev > max2) {
+          max2 = dev;
+        }
+      }
+      const fusedDrop = Math.min(220, max1 + 0.25 * max2);
+      compData[o] = 18;
+      compData[o + 1] = Math.max(0, Math.round(230 - fusedDrop));
+      compData[o + 2] = 18;
+      compData[o + 3] = 255;
+    }
+
+    const compDet = detectLaneRows({ data: compData, width: compW, height: compH }, compW);
+    const compSeen = (compDet.lower?.seen ?? 0) + (compDet.upper?.seen ?? 0);
+    const bestSeen = best ? (best.det.lower?.seen ?? 0) + (best.det.upper?.seen ?? 0) : 0;
+    if (
+      !best ||
+      compDet.confidence > best.det.confidence ||
+      (compDet.ok && compSeen > bestSeen + 2 && compDet.confidence >= best.det.confidence - 0.05)
+    ) {
+      best = { det: compDet, label: 'Composite' };
+    }
+  }
+  return best;
 }

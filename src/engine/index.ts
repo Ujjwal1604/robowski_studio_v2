@@ -34,6 +34,7 @@ export * from './elnSpreadsheet';
 export * from './predictor';
 export * from './comparison';
 export * from './tlcAnalysisPipeline';
+export * from './tlcGroundTruth';
 
 import * as constants from './constants';
 import * as combinations from './combinations';

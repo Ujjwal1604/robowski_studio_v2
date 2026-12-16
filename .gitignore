@@ -30,3 +30,6 @@ python_backend/robowski_folder.txt
 python_backend/robowski_repo.txt
 python_backend/watch_folders.txt
 python_backend/custom_plates.json
+
+# Exported TLC ground-truth sets (large, contain plate pixels) and harness reports
+tlc_ground_truth/

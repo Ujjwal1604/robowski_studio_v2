@@ -47,6 +47,11 @@ import {
   hasCompositeChannels,
   extractDensitogram,
   DEFAULT_MIN_SPOT_WIDTH_FRAC,
+  verifiedGroundTruthLanes,
+  buildGroundTruthPlate,
+  buildGroundTruthFile,
+  scoreGroundTruth,
+  formatGroundTruthReport,
   spotProminenceForDensitogramCutoff,
   tlcHalf,
   tlcFront,
@@ -92,7 +97,7 @@ import {
   TlcDensitogramData,
 } from '../../types';
 import { putTlcImage, getTlcImage, deleteTlcSetImages, deleteAllSetImages, getAllSetImages } from '../../context/tlcStorage';
-import { detectLaneRows, laneConfigFromDetection } from '../../engine/tlcLaneDetect';
+import { detectLanesFromChannels, laneConfigFromDetection } from '../../engine/tlcLaneDetect';
 import { fetchAiTlcVisionQc, TlcVisionQcResult, TlcVisionQcLaneSummary } from '../../services/aiService';
 import { TlcFullPlateView } from './TlcFullPlateView';
 import { parseWellQuery } from '../ui/CommandPalette';
@@ -405,6 +410,9 @@ const TlcWellCell: React.FC<TlcWellCellProps> = React.memo(({
 
   const rcol = (i: number) => PAL[i % PAL.length];
 
+  // Lane whose spots the user has checked / edited (customSpots set, including an empty list)
+  const laneChecked = Array.isArray(panels[0]?.lane?.customSpots);
+
   // Merge detected spots across all displayed channel panels for the cell's Rf summary
   const primarySpots = useMemo(() => {
     const withSpots = panels.filter((p) => Array.isArray(p.spots));
@@ -484,16 +492,33 @@ const TlcWellCell: React.FC<TlcWellCellProps> = React.memo(({
             whiteSpace: 'nowrap',
           }}
           title={
-            primarySpots.length
-              ? `Detected Spots: ${primarySpots.map((s) => `Rf ${s.rf.toFixed(2)}`).join(', ')}`
-              : 'No spots detected'
+            (laneChecked ? 'Lane checked by you (counts as ground truth)\n' : '') +
+            (primarySpots.length
+              ? `Spots: ${primarySpots
+                  .map((s) => `Rf ${s.rf.toFixed(2)}${s.source === 'manual' ? ' (placed by you)' : s.source === 'adjusted' ? ' (moved by you)' : ''}`)
+                  .join(', ')}`
+              : 'No spots')
           }
         >
+          {laneChecked && (
+            <b style={{ color: '#059669', marginRight: '3px' }}>✓</b>
+          )}
           {primarySpots.length ? (
             <span>
               <b style={{ color: '#ec4899', marginRight: '3px' }}>Rf</b>
               <span style={{ color: '#be185d' }}>
-                {primarySpots.slice(0, 4).map((s) => s.rf.toFixed(2)).join(', ')}
+                {primarySpots.slice(0, 4).map((s, i) => (
+                  <React.Fragment key={i}>
+                    {i > 0 ? ', ' : ''}
+                    {s.source === 'manual' ? (
+                      <span style={{ color: '#b45309', fontWeight: 700 }}>✋{s.rf.toFixed(2)}</span>
+                    ) : s.source === 'adjusted' ? (
+                      <span style={{ color: '#7e22ce', fontWeight: 700 }}>↕{s.rf.toFixed(2)}</span>
+                    ) : (
+                      s.rf.toFixed(2)
+                    )}
+                  </React.Fragment>
+                ))}
               </span>
             </span>
           ) : (
@@ -661,6 +686,8 @@ export const TlcView: React.FC = () => {
 
   // Modal spot dragging & fine interaction state for zoomed-in lane
   const [isDraggingModalSpot, setIsDraggingModalSpot] = useState(false);
+  // Time the last spot drag ended (the click that follows a drag must not add a new spot)
+  const modalDragEndedAtRef = useRef(0);
   const dragModalSpotRef = useRef<{
     laneId: number;
     spotIndex: number;
@@ -1240,11 +1267,9 @@ export const TlcView: React.FC = () => {
       return;
     }
     try {
-      let best: { det: ReturnType<typeof detectLaneRows>; label: string } | null = null;
       const renderedImages: Array<{ key: TlcChannelKey; img: ImageData }> = [];
       let compW = 0;
       let compH = 0;
-
       for (const k of keys) {
         const bmp = activePlateSet.imgs[k]!.bmp;
         const w = compW || Math.min(bmp.width, 1300);
@@ -1259,89 +1284,10 @@ export const TlcView: React.FC = () => {
         const ctx = cv.getContext('2d', { willReadFrequently: true });
         if (!ctx) continue;
         ctx.drawImage(bmp, 0, 0, w, h);
-        const imgData = ctx.getImageData(0, 0, w, h);
-        renderedImages.push({ key: k, img: imgData });
-        const det = detectLaneRows(imgData, w);
-        if (!best || det.confidence > best.det.confidence) {
-          best = { det, label: TLC_LABEL[k] };
-        }
+        renderedImages.push({ key: k, img: ctx.getImageData(0, 0, w, h) });
       }
-
-      // Also test a fused multi-channel Composite image (UV254 + UV366 + White) so plates whose
-      // origin dots are split across channels still get full comb & origin detection.
-      if (renderedImages.length >= 2 && compW > 0 && compH > 0) {
-        const nPx = compW * compH;
-        const compData = new Uint8ClampedArray(nPx * 4);
-        const chNorms = renderedImages.map(({ key, img }) => {
-          const d = img.data;
-          // Estimate clean plate background from interior samples
-          const samples: number[] = [];
-          const yA = Math.floor(compH * 0.2);
-          const yB = Math.ceil(compH * 0.8);
-          const xA = Math.floor(compW * 0.2);
-          const xB = Math.ceil(compW * 0.8);
-          const st = Math.max(1, Math.floor((yB - yA) / 24));
-          const sx = Math.max(1, Math.floor((xB - xA) / 24));
-          for (let y = yA; y < yB; y += st) {
-            for (let x = xA; x < xB; x += sx) {
-              const o = (y * compW + x) * 4;
-              const v =
-                key === 'UV254'
-                  ? d[o + 1]
-                  : key === 'UV366'
-                  ? Math.max(d[o], d[o + 1], d[o + 2])
-                  : 0.299 * d[o] + 0.587 * d[o + 1] + 0.114 * d[o + 2];
-              samples.push(v);
-            }
-          }
-          samples.sort((a, b) => a - b);
-          const bg =
-            key === 'UV366'
-              ? samples[Math.floor(samples.length * 0.25)] ?? 18
-              : samples[Math.floor(samples.length * 0.75)] ?? 220;
-          return { key, data: d, bg };
-        });
-
-        for (let i = 0; i < nPx; i++) {
-          const o = i * 4;
-          let max1 = 0;
-          let max2 = 0;
-          for (let c = 0; c < chNorms.length; c++) {
-            const cn = chNorms[c];
-            let dev = 0;
-            if (cn.key === 'UV254') {
-              dev = Math.max(0, cn.bg - cn.data[o + 1]);
-            } else if (cn.key === 'UV366') {
-              dev = Math.max(0, Math.max(cn.data[o], cn.data[o + 1], cn.data[o + 2]) - cn.bg);
-            } else {
-              const luma = 0.299 * cn.data[o] + 0.587 * cn.data[o + 1] + 0.114 * cn.data[o + 2];
-              dev = Math.max(0, cn.bg - luma);
-            }
-            if (dev > max1) {
-              max2 = max1;
-              max1 = dev;
-            } else if (dev > max2) {
-              max2 = dev;
-            }
-          }
-          const fusedDrop = Math.min(220, max1 + 0.25 * max2);
-          compData[o] = 18;
-          compData[o + 1] = Math.max(0, Math.round(230 - fusedDrop));
-          compData[o + 2] = 18;
-          compData[o + 3] = 255;
-        }
-
-        const compDet = detectLaneRows({ data: compData, width: compW, height: compH }, compW);
-        const compSeen = (compDet.lower?.seen ?? 0) + (compDet.upper?.seen ?? 0);
-        const bestSeen = best ? (best.det.lower?.seen ?? 0) + (best.det.upper?.seen ?? 0) : 0;
-        if (
-          !best ||
-          compDet.confidence > best.det.confidence ||
-          (compDet.ok && compSeen > bestSeen + 2 && compDet.confidence >= best.det.confidence - 0.05)
-        ) {
-          best = { det: compDet, label: 'Composite' };
-        }
-      }
+      // Same routine the batch lane-evaluation script runs (engine/tlcLaneDetect.ts).
+      const best = detectLanesFromChannels(renderedImages);
 
       if (!best || (!best.det.lower && !best.det.upper)) {
         toast('Could not find the origin dots. Try a plate image where they show clearly (UV 254 works best).');
@@ -2397,7 +2343,25 @@ export const TlcView: React.FC = () => {
   };
 
   // Canvas Mouse Down: Start spot dragging or handle Alt-delete
+  // Right-click on the zoomed lane near a spot: delete that spot (browser menu kept elsewhere)
+  const handleCanvasContextMenu = (e: React.MouseEvent<any>) => {
+    if (inspectPanels.length === 0 || !bigCanvasRef.current) return;
+    const ph = 1.0 * inspectPanels[0].lane.length;
+    const rect = bigCanvasRef.current.getBoundingClientRect();
+    const mouseY = e.clientY - rect.top;
+    const spots = modalActiveSpots;
+    let best = -1;
+    for (let i = 0; i < spots.length; i++) {
+      const d = Math.abs(ph - spots[i].pos - mouseY);
+      if (d <= 12 && (best < 0 || d < Math.abs(ph - spots[best].pos - mouseY))) best = i;
+    }
+    if (best < 0) return;
+    e.preventDefault();
+    handleDeleteSpotInModal(best);
+  };
+
   const handleCanvasMouseDown = (e: React.MouseEvent<any>) => {
+    if (e.button === 2) return;
     if (e.shiftKey || inspectPanels.length === 0 || !bigCanvasRef.current) return;
     const primary = inspectPanels[0];
     const l = primary.lane;
@@ -2432,37 +2396,56 @@ export const TlcView: React.FC = () => {
     }
   };
 
-  // Click on Canvas to Pin a Spot Marker, Shift+Click to Add Spot, Alt+Click to Delete Spot
+  // Click on the lane / densitogram: add a real (saved) spot there.
+  // Clicking on or next to an existing spot does nothing (that spot is dragged instead).
+  // Alt+Click deletes a nearby spot. Ctrl/Cmd+Click drops a temporary measuring pin (not saved).
   const handleCanvasClick = (e: React.MouseEvent<any>) => {
     if (justDraggedCutoffRef.current || draggingCutoff) {
       justDraggedCutoffRef.current = false;
       return;
     }
-    if (hoverRf === null || hoverY === null || !inspectPanels[0]) return;
-    // Shift + Click: Add manual spot at exact hover Rf
-    if (e.shiftKey) {
-      handleAddSpotInModal(hoverRf);
+    if (!inspectPanels[0]) return;
+    if (Date.now() - modalDragEndedAtRef.current < 400) return;
+    const spots = modalActiveSpots;
+    const ph = 1.0 * inspectPanels[0].lane.length;
+    // Use the hover readout when present; otherwise (click without a prior mouse move) read the
+    // position straight from the click on the lane picture.
+    let clickRf = hoverRf;
+    let clickY = hoverY;
+    if ((clickRf === null || clickY === null) && bigCanvasRef.current && e.currentTarget === bigCanvasRef.current) {
+      const rect = bigCanvasRef.current.getBoundingClientRect();
+      const y = e.clientY - rect.top;
+      const lane0 = inspectPanels[0].lane;
+      const get = (st: TlcSet, k: TlcChannelKey, ln: TlcLane) => extractLaneProfile(st, k, ln, coreFraction);
+      const o = tlcOrigin(inspectPanels[0].s, lane0, get);
+      const f = tlcFront(inspectPanels[0].s, lane0, get);
+      clickY = y;
+      clickRf = Math.max(0, Math.min(1, (ph - y - o) / Math.max(1, f - o)));
+    }
+    if (clickRf === null || clickY === null) return;
+    const nearIdx = spots.findIndex((sp) => Math.abs(ph - sp.pos - clickY!) <= 12);
+
+    // Ctrl/Cmd + Click: temporary measuring pin (toggle)
+    if (e.ctrlKey || e.metaKey) {
+      const existingIdx = pinnedMarkers.findIndex((m) => Math.abs(m.rf - clickRf!) < 0.02);
+      if (existingIdx >= 0) {
+        setPinnedMarkers((prev) => prev.filter((_, idx) => idx !== existingIdx));
+      } else {
+        const nextId = Date.now();
+        const label = `Pin ${pinnedMarkers.length + 1}`;
+        setPinnedMarkers((prev) => [...prev, { id: nextId, rf: clickRf!, label, y: clickY! }]);
+      }
       return;
     }
-    // Alt + Click: Delete spot if near
+    // Alt + Click: delete the spot under the cursor
     if (e.altKey) {
-      const spots = modalActiveSpots;
-      const ph = 1.0 * inspectPanels[0].lane.length;
-      const clickedIdx = spots.findIndex((sp) => Math.abs(ph - sp.pos - hoverY) <= 12);
-      if (clickedIdx >= 0) {
-        handleDeleteSpotInModal(clickedIdx);
-        return;
-      }
+      if (nearIdx >= 0) handleDeleteSpotInModal(nearIdx);
+      return;
     }
-    // Default: Pin / unpin marker
-    const existingIdx = pinnedMarkers.findIndex((m) => Math.abs(m.rf - hoverRf) < 0.02);
-    if (existingIdx >= 0) {
-      setPinnedMarkers((prev) => prev.filter((_, idx) => idx !== existingIdx));
-    } else {
-      const nextId = Date.now();
-      const label = `Spot ${pinnedMarkers.length + 1}`;
-      setPinnedMarkers((prev) => [...prev, { id: nextId, rf: hoverRf, label, y: hoverY }]);
-    }
+    // Plain (or Shift) click on empty lane: add a real spot. A click that lands on a spot
+    // (including the click that ends a drag) never adds a duplicate.
+    if (nearIdx >= 0) return;
+    handleAddSpotInModal(clickRf);
   };
 
   // Export current TLC plate analysis data as CSV or JSON
@@ -2507,6 +2490,81 @@ export const TlcView: React.FC = () => {
 
   // Download Batch tlc_rf_table.csv
   const handleDownloadRfCsv = () => handleExportAnalysis('csv', 'current');
+
+  // ---- Spot-detection ground truth (verified lanes = lanes with custom/accepted spots) ----
+  const [gtReportText, setGtReportText] = useState<string | null>(null);
+  const [gtBusy, setGtBusy] = useState(false);
+  const gtVerifiedCount = verifiedGroundTruthLanes(activePlateSet).length;
+
+  const buildCurrentGroundTruth = () => {
+    const get = (s: TlcSet, k: TlcChannelKey, l: TlcLane) => extractLaneProfile(s, k, l, coreFraction);
+    const gtPlate = buildGroundTruthPlate({
+      set: activePlateSet,
+      plateIndex: plate,
+      coreFraction,
+      getProfile: get,
+    });
+    return buildGroundTruthFile(
+      [gtPlate],
+      {
+        detectorMode: activePlateSet.spotDetectorMode || '2d',
+        spotProminence,
+        minSpotWidthFrac: activePlateSet.minSpotWidthFrac,
+        coreFraction,
+      },
+      state.name || run?.runName || currentSet.name || undefined
+    );
+  };
+
+  const handleExportGroundTruth = async () => {
+    if (!gtVerifiedCount) {
+      toast('No verified lanes on this plate yet: edit, clear, or "Accept as truth" a lane\'s spots first.');
+      return;
+    }
+    setGtBusy(true);
+    try {
+      const file = buildCurrentGroundTruth();
+      const nLanes = file.plates[0]?.lanes.length || 0;
+      let blob = new Blob([JSON.stringify(file)], { type: 'application/json' });
+      let ext = 'tlcgt.json';
+      if (typeof (window as any).CompressionStream === 'function') {
+        const gz = blob.stream().pipeThrough(new (window as any).CompressionStream('gzip'));
+        blob = await new Response(gz).blob();
+        ext = 'tlcgt.json.gz';
+      }
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      const runTitle = state.name || run?.runName || currentSet.name || 'tlc_plate';
+      a.download = buildExportFilename(runTitle, `${currentSet.name || 'set'}_plate_${plate + 1}_ground_truth`, ext);
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      toast(`Exported ${nLanes} verified lane(s) as ground truth (${(blob.size / 1e6).toFixed(1)} MB).`);
+    } catch (err: any) {
+      toast(`Ground-truth export failed: ${err.message || err}`);
+    } finally {
+      setGtBusy(false);
+    }
+  };
+
+  const handleScoreGroundTruth = () => {
+    if (!gtVerifiedCount) {
+      toast('No verified lanes on this plate yet: edit, clear, or "Accept as truth" a lane\'s spots first.');
+      return;
+    }
+    setGtBusy(true);
+    try {
+      const file = buildCurrentGroundTruth();
+      const report = scoreGroundTruth([{ name: `plate ${plate + 1}`, data: file }]);
+      setGtReportText(formatGroundTruthReport(report, 12));
+    } catch (err: any) {
+      toast(`Scoring failed: ${err.message || err}`);
+    } finally {
+      setGtBusy(false);
+    }
+  };
 
   // Undo history stack for lane configurations (per set + plate)
   const [cfgHistoryByPlate, setCfgHistoryByPlate] = useState<Record<string, TlcLaneConfig[]>>({});
@@ -2955,6 +3013,22 @@ export const TlcView: React.FC = () => {
     },
     [inspectWell, activePlateSet.cfg, modalActiveSpots, handleSnapshotHistory]
   );
+
+  // The open lane in the zoomed modal, and whether the user has already verified its spots
+  const modalLane = useMemo(() => {
+    if (inspectWell === null || !activePlateSet.cfg) return null;
+    const laneId = tlcLane(inspectWell, 'column');
+    return activePlateSet.cfg.lanes.find((l) => l.id === laneId) || null;
+  }, [inspectWell, activePlateSet.cfg]);
+  const modalLaneVerified = Array.isArray(modalLane?.customSpots);
+
+  // "These spots are correct": lock the lane's current spots as ground truth for detector scoring
+  const handleAcceptTruthInModal = useCallback(() => {
+    if (!modalLane || Array.isArray(modalLane.customSpots)) return;
+    handleSnapshotHistory();
+    handleUpdateLane(modalLane.id, { customSpots: modalActiveSpots.map((sp) => ({ ...sp })) }, true);
+    toast(`Lane ${modalLane.id} marked as checked (${modalActiveSpots.length} spot${modalActiveSpots.length === 1 ? '' : 's'}).`);
+  }, [modalLane, modalActiveSpots, handleSnapshotHistory]);
 
   const handleNudgeSpotInModal = useCallback(
     (spotIndex: number, deltaRf: number) => {
@@ -3541,6 +3615,7 @@ export const TlcView: React.FC = () => {
 
     const handleWindowMouseUp = () => {
       const drag = dragModalSpotRef.current;
+      if (drag) modalDragEndedAtRef.current = Date.now();
       if (drag && activePlateSet?.cfg) {
         const lane = activePlateSet.cfg.lanes.find((l) => l.id === drag.laneId);
         if (lane && lane.customSpots) {
@@ -3643,6 +3718,36 @@ export const TlcView: React.FC = () => {
                 </button>
               </div>
 
+              <div
+                style={{
+                  display: 'inline-flex',
+                  borderRadius: '6px',
+                  border: '1px solid var(--border)',
+                  background: 'var(--soft, #f8fafc)',
+                }}
+              >
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={gtBusy}
+                  onClick={handleScoreGroundTruth}
+                  title="Score the 2D, densitogram and 1D spot detectors against this plate's verified lanes (lanes whose spots you edited, cleared, or accepted as truth)"
+                  style={{ borderRadius: '5px 0 0 5px', margin: 0, fontSize: '11px', padding: '4px 8px' }}
+                >
+                  🎯 Score detectors ({gtVerifiedCount} verified)
+                </button>
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={gtBusy}
+                  onClick={handleExportGroundTruth}
+                  title="Export verified lanes (pixels + spots) as a ground-truth file for `npm run tlc:eval`"
+                  style={{ borderRadius: '0 5px 5px 0', margin: 0, fontSize: '11px', padding: '4px 8px', borderLeft: '1px solid var(--border)' }}
+                >
+                  Export ground truth
+                </button>
+              </div>
+
               {sets.length > 1 && (
                 <div
                   style={{
@@ -3675,6 +3780,35 @@ export const TlcView: React.FC = () => {
             </div>
           )}
         </div>
+
+        {gtReportText && (
+          <div
+            style={{
+              position: 'relative',
+              margin: '4px 0 12px 0',
+              padding: '10px 12px',
+              border: '1px solid var(--border)',
+              borderRadius: '6px',
+              background: 'var(--soft, #f8fafc)',
+            }}
+          >
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => setGtReportText(null)}
+              style={{ position: 'absolute', top: 6, right: 6, fontSize: '11px', padding: '2px 8px' }}
+              title="Close detector score"
+            >
+              ✕
+            </button>
+            <div style={{ fontSize: '12px', fontWeight: 700, marginBottom: 6 }}>
+              Spot detector score vs. your verified lanes (this plate)
+            </div>
+            <pre style={{ margin: 0, fontSize: '11px', lineHeight: 1.45, overflowX: 'auto', whiteSpace: 'pre' }}>
+              {gtReportText}
+            </pre>
+          </div>
+        )}
 
         {/* Set Tabs */}
         <div className="tlcsets" role="group" aria-label="TLC sets" style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '10px' }}>
@@ -5517,6 +5651,7 @@ export const TlcView: React.FC = () => {
                           ref={bigCanvasRef}
                           onMouseMove={handleCanvasMouseMove}
                           onMouseDown={handleCanvasMouseDown}
+                          onContextMenu={handleCanvasContextMenu}
                           onMouseLeave={() => {
                             if (!isDraggingModalSpot) {
                               setHoverRf(null);
@@ -5581,6 +5716,7 @@ export const TlcView: React.FC = () => {
                             const handleStartDrag = (e: React.MouseEvent) => {
                               e.stopPropagation();
                               e.preventDefault();
+                              if (e.button === 2) return;
                               if (e.altKey) {
                                 handleDeleteSpotInModal(idx);
                                 return;
@@ -5702,7 +5838,12 @@ export const TlcView: React.FC = () => {
                                     e.stopPropagation();
                                     if (e.altKey) handleDeleteSpotInModal(idx);
                                   }}
-                                  title={`Spot #${idx + 1} (${sp.source || 'auto'}${(!sp.source || sp.source === 'auto') && typeof sp.confidence === 'number' ? `, ${confStyle.pct}% ${confStyle.label}` : ''}): Rf ${sp.rf.toFixed(2)}\n• Drag vertically to slide Rf\n• Alt+Click to remove spot`}
+                                  onContextMenu={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    handleDeleteSpotInModal(idx);
+                                  }}
+                                  title={`Spot #${idx + 1} (${sp.source || 'auto'}${(!sp.source || sp.source === 'auto') && typeof sp.confidence === 'number' ? `, ${confStyle.pct}% ${confStyle.label}` : ''}): Rf ${sp.rf.toFixed(2)}\n• Drag vertically to slide Rf\n• × or right-click to remove spot`}
                                   style={{
                                     position: 'absolute',
                                     right: 'calc(100% + 6px)',
@@ -5742,6 +5883,31 @@ export const TlcView: React.FC = () => {
                                   </span>
                                   <span>
                                     #{idx + 1} {sp.rf.toFixed(2)}
+                                  </span>
+                                  <span
+                                    role="button"
+                                    aria-label={`Remove spot ${idx + 1}`}
+                                    title="Remove this spot"
+                                    onMouseDown={(e) => {
+                                      e.stopPropagation();
+                                      e.preventDefault();
+                                    }}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleDeleteSpotInModal(idx);
+                                    }}
+                                    style={{
+                                      marginLeft: '2px',
+                                      padding: '0 2px',
+                                      borderRadius: '2px',
+                                      cursor: 'pointer',
+                                      fontSize: '11px',
+                                      lineHeight: 1,
+                                      color: isDragged || isHovered ? '#7f1d1d' : '#f87171',
+                                      background: isDragged || isHovered ? 'rgba(255,255,255,0.55)' : 'transparent',
+                                    }}
+                                  >
+                                    ×
                                   </span>
                                 </div>
                               </div>
@@ -6894,7 +7060,7 @@ export const TlcView: React.FC = () => {
                             fontWeight: 600,
                           }}
                           onClick={() => handleAddSpotInModal(0.50)}
-                          title="Add a new custom/manual spot pick at Rf 0.50 (or Shift+Click anywhere on the TLC lane)"
+                          title="Add a new custom/manual spot pick at Rf 0.50 (or just click anywhere on the TLC lane)"
                         >
                           + Add Spot (Rf 0.50)
                         </button>
@@ -7154,7 +7320,7 @@ export const TlcView: React.FC = () => {
                                     className="ib sm"
                                     style={{ color: '#ef4444', fontSize: '12px', padding: '2px 6px', cursor: 'pointer', background: 'transparent', border: 'none' }}
                                     onClick={() => handleDeleteSpotInModal(idx)}
-                                    title="Delete this spot pick (Alt+Click on lane also deletes)"
+                                    title="Delete this spot pick (right-click on the lane also deletes)"
                                   >
                                     ✕
                                   </button>
@@ -7200,8 +7366,8 @@ export const TlcView: React.FC = () => {
                         >
                           <span style={{ color: '#facc15', fontWeight: 700 }}>💡 Controls:</span>
                           <span>• <strong>Drag</strong> spot handle or line vertically on the TLC lane to slide Rf in real time</span>
-                          <span>• <strong>Shift+Click</strong> on lane to drop a new manual spot</span>
-                          <span>• <strong>Alt+Click</strong> on spot to delete</span>
+                          <span>• <strong>Click</strong> on the lane to add a spot (Ctrl+click = temporary pin)</span>
+                          <span>• <strong>Right-click</strong> a spot (or click its <strong>×</strong>) to delete</span>
                           <span>• All custom picks persist across views, heatmap, and CSV/JSON exports</span>
                         </div>
                       </div>
@@ -7300,7 +7466,7 @@ export const TlcView: React.FC = () => {
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <span style={{ fontSize: '12px', fontWeight: 600 }}>
-                        Manual Pin Markers (Click on lane or densitometer to add / remove):
+                        Measuring pins (Ctrl + click on the lane to add / remove · not saved):
                       </span>
                       {pinnedMarkers.length > 0 && (
                         <button
@@ -7323,6 +7489,27 @@ export const TlcView: React.FC = () => {
                             style={{ background: '#fef9c3', color: '#854d0e', fontWeight: 600 }}
                           >
                             {m.label}: Rf = {m.rf.toFixed(2)}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                handleAddSpotInModal(m.rf);
+                                setPinnedMarkers((prev) => prev.filter((p) => p.id !== m.id));
+                              }}
+                              style={{
+                                border: '1px solid #a16207',
+                                borderRadius: '4px',
+                                background: 'transparent',
+                                cursor: 'pointer',
+                                marginLeft: '6px',
+                                padding: '0 4px',
+                                color: '#854d0e',
+                                fontSize: '10px',
+                                fontWeight: 700,
+                              }}
+                              title="Turn this pin into a real, saved spot"
+                            >
+                              → make spot
+                            </button>
                             <button
                               type="button"
                               onClick={() => setPinnedMarkers((prev) => prev.filter((p) => p.id !== m.id))}
@@ -7349,7 +7536,7 @@ export const TlcView: React.FC = () => {
                       </div>
                     ) : (
                       <div style={{ fontSize: '11px', color: 'var(--mut)' }}>
-                        Click anywhere on the TLC strip or densitogram to pin custom reference spots.
+                        Click the lane to add a spot. Ctrl + click drops a temporary measuring pin instead.
                       </div>
                     )}
                   </div>
@@ -7381,6 +7568,35 @@ export const TlcView: React.FC = () => {
                 </div>
               )}
             </div>
+
+            {gtReportText && (
+              <div
+                style={{
+                  position: 'relative',
+                  margin: '0 20px 12px 20px',
+                  padding: '10px 12px',
+                  border: '1px solid var(--line2)',
+                  borderRadius: '6px',
+                  background: 'var(--soft, #f8fafc)',
+                }}
+              >
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => setGtReportText(null)}
+                  style={{ position: 'absolute', top: 6, right: 6, fontSize: '11px', padding: '2px 8px' }}
+                  title="Close detector score"
+                >
+                  ✕
+                </button>
+                <div style={{ fontSize: '12px', fontWeight: 700, marginBottom: 6 }}>
+                  Spot detector score vs. your checked lanes (this plate)
+                </div>
+                <pre style={{ margin: 0, fontSize: '11px', lineHeight: 1.45, overflowX: 'auto', whiteSpace: 'pre' }}>
+                  {gtReportText}
+                </pre>
+              </div>
+            )}
 
             <div
               className="modal-foot"
@@ -7415,6 +7631,44 @@ export const TlcView: React.FC = () => {
                   title="Export full TLC plate analysis data as JSON"
                 >
                   📦 Export Plate JSON
+                </button>
+              </div>
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                {modalLaneVerified ? (
+                  <span
+                    style={{ fontSize: '12px', fontWeight: 700, color: '#059669' }}
+                    title="This lane's spots are saved as the correct answer. Use Reset to Auto to undo."
+                  >
+                    ✓ Lane checked
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={handleAcceptTruthInModal}
+                    style={{ borderColor: '#10b981', color: '#059669', fontWeight: 700 }}
+                    title="The spots shown are correct: save them as the right answer for this lane (used to score the detectors)"
+                  >
+                    ✓ Accept as truth
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={gtBusy}
+                  onClick={handleScoreGroundTruth}
+                  title="Compare the 3 spot-finding methods against every lane you have checked on this plate"
+                >
+                  🎯 Score detectors ({gtVerifiedCount} checked)
+                </button>
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={gtBusy}
+                  onClick={handleExportGroundTruth}
+                  title="Save the checked lanes to a file, to score several plates together later"
+                >
+                  Export ground truth
                 </button>
               </div>
               <button type="button" className="btn pri" onClick={() => setInspectWell(null)}>

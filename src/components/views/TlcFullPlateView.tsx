@@ -1462,6 +1462,19 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
     [lanes, onUpdateLane, onSnapshotHistory, getLaneEffectiveSpots]
   );
 
+  // Freeze the lane's current (auto) spots as user-verified ground truth for the detector harness
+  const handleAcceptSpotsAsTruth = useCallback(
+    (laneId: number) => {
+      if (!onUpdateLane) return;
+      const lane = lanes.find((l) => l.id === laneId);
+      if (!lane || lane.customSpots !== undefined) return;
+      if (onSnapshotHistory) onSnapshotHistory();
+      const { spots } = getLaneEffectiveSpots(lane);
+      onUpdateLane(laneId, { customSpots: spots.map((sp) => ({ ...sp })) });
+    },
+    [lanes, onUpdateLane, onSnapshotHistory, getLaneEffectiveSpots]
+  );
+
   const handleResetLaneSpotsToAuto = useCallback(
     (laneId: number) => {
       if (!onUpdateLane) return;
@@ -1730,7 +1743,19 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
   };
 
   // Mouse Down: select lane, start spot drag, add spot (Shift), delete spot (Alt), or drag lane
+  // Right-click on a spot: delete it (the browser menu is suppressed only when a spot is hit)
+  const handleContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (pickMode) return;
+    const spotHit = findSpotAtPoint(e.clientX, e.clientY);
+    if (!spotHit) return;
+    e.preventDefault();
+    handleDeleteSpotFromLane(spotHit.laneId, spotHit.spotIndex);
+    setSelectedLaneId(spotHit.laneId);
+  };
+
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    // Right button is handled by handleContextMenu (never starts a drag)
+    if (e.button === 2) return;
     const hit = findLaneAtPoint(e.clientX, e.clientY);
 
     // Pick mode: a click picks the detected spot nearest to the click, and never moves a lane
@@ -2846,6 +2871,23 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
                     + Add Spot (Rf 0.50)
                   </button>
 
+                  {selectedLane.customSpots === undefined && (
+                    <button
+                      type="button"
+                      style={{
+                        ...hudBtn,
+                        background: '#334155',
+                        color: '#6ee7b7',
+                        borderColor: '#065f46',
+                        padding: '3px 8px',
+                      }}
+                      onClick={() => handleAcceptSpotsAsTruth(selectedLane.id)}
+                      title="The detected spots are correct: lock them for this lane and count the lane as verified ground truth for detector scoring"
+                    >
+                      ✓ Accept as truth
+                    </button>
+                  )}
+
                   {selectedLane.customSpots !== undefined && (
                     <button
                       type="button"
@@ -2942,7 +2984,7 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
                                 borderColor: 'rgba(239, 68, 68, 0.4)',
                               }}
                               onClick={() => handleDeleteSpotFromLane(selectedLane.id, idx)}
-                              title="Delete this spot (or Alt+Click on the canvas)"
+                              title="Delete this spot (or right-click it on the photo)"
                             >
                               ✕
                             </button>
@@ -3012,7 +3054,7 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
               <div style={{ fontSize: '10px', color: '#38bdf8', display: 'flex', gap: '12px', flexWrap: 'wrap', borderTop: '1px solid rgba(255,255,255,0.06)', paddingTop: '4px' }}>
                 <span>💡 <b>Interactive Controls:</b> Click &amp; drag any spot centroid ring on the photograph to slide its Rf</span>
                 <span><b>Shift+Click</b> on lane to place new spot</span>
-                <span><b>Alt+Click</b> on spot to delete</span>
+                <span><b>Right-click</b> on spot to delete</span>
               </div>
             </div>
           )}
@@ -3794,6 +3836,7 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
               onMouseUp={handleMouseUp}
               onMouseLeave={handleMouseLeave}
               onDoubleClick={handleDoubleClick}
+              onContextMenu={handleContextMenu}
               style={{
                 position: 'absolute',
                 inset: 0,

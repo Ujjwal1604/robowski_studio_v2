@@ -29,6 +29,8 @@ import {
   saveConfirmedPlates,
   loadDraftState,
   saveDraftState,
+  loadDraftTlcSets,
+  saveDraftTlcSets,
   loadSavedTheme,
   saveTheme,
 } from './storage';
@@ -206,7 +208,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [page, setPage] = useState<number>(0);
   const [filterBad, setFilterBad] = useState<boolean>(false);
   // Spot-detection sensitivity shared by the TLC view, CSV export and the plate heatmap.
-  const [spotProminence, setSpotProminence] = useState<number>(0.28);
+  const [spotProminence, setSpotProminence] = useState<number>(() => {
+    const p = loadDraftTlcSets()?.[0]?.spotProminence;
+    return typeof p === 'number' && Number.isFinite(p) ? p : 0.28;
+  });
   const [vialFocus, setVialFocus] = useState<{ label: string; rows: Set<number> } | null>(null);
   const [targetWell, setTargetWell] = useState<{ wellIndex: number; plateIndex?: number; setUid?: string; source?: 'palette' | 'heatmap' | 'combinations' | 'advisor' } | null>(null);
   const [runFilter, setRunFilter] = useState<string>('all');
@@ -220,7 +225,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Storage
   const [runsList, setRunsList] = useState<SavedRun[]>(loadSavedRuns);
   const [lib, setLib] = useState<LibraryReagent[]>(loadSavedLib);
-  const [tlcSets, setTlcSets] = useState<TlcSet[]>([defaultTlcSet()]);
+  // TLC sets are auto-saved (like the run draft) so lanes and hand-placed spots survive a page reload
+  const [tlcSets, setTlcSets] = useState<TlcSet[]>(() => {
+    const draft = loadDraftTlcSets();
+    if (draft) {
+      try {
+        return draft.map((s: any) => Core.deserializeTlcSetMeta(s));
+      } catch {
+        // fall through to an empty set
+      }
+    }
+    return [defaultTlcSet()];
+  });
 
   // Global Personal Lab PC Python Backend state
   const [backendUrl, setBackendUrl] = useState<string>(() => Core.getPythonBackendUrl());
@@ -237,6 +253,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     libRef.current = lib;
   }, [lib]);
+
+  // Auto-save TLC sets (debounced, and flushed when the page is closed or reloaded)
+  const tlcDraftRef = useRef<{ sets: TlcSet[]; prom: number }>({ sets: tlcSets, prom: 0.28 });
+  const tlcDraftTimerRef = useRef<any>(null);
+  const flushTlcDraft = useCallback(() => {
+    if (tlcDraftTimerRef.current) {
+      clearTimeout(tlcDraftTimerRef.current);
+      tlcDraftTimerRef.current = null;
+    }
+    const { sets, prom } = tlcDraftRef.current;
+    try {
+      saveDraftTlcSets(sets.map((s) => Core.serializeTlcSet(s, prom)));
+    } catch {
+      // never block the UI on a storage error
+    }
+  }, []);
+  useEffect(() => {
+    tlcDraftRef.current = { sets: tlcSets, prom: spotProminence };
+    if (tlcDraftTimerRef.current) clearTimeout(tlcDraftTimerRef.current);
+    tlcDraftTimerRef.current = setTimeout(flushTlcDraft, 500);
+  }, [tlcSets, spotProminence, flushTlcDraft]);
+  useEffect(() => {
+    window.addEventListener('pagehide', flushTlcDraft);
+    window.addEventListener('beforeunload', flushTlcDraft);
+    return () => {
+      window.removeEventListener('pagehide', flushTlcDraft);
+      window.removeEventListener('beforeunload', flushTlcDraft);
+      flushTlcDraft();
+    };
+  }, [flushTlcDraft]);
 
   const activeTlcStatus: 'ready' | 'pending' = useMemo(() => {
     const hasImgs = tlcSets.some((s) => Core.tlcSetHasAnyImages(s));

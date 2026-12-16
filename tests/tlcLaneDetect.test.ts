@@ -630,6 +630,51 @@ describe('laneConfigFromDetection', () => {
     }
   });
 
+  it('finds the upper origin row when a bright speckled background sits beyond the black holder band', () => {
+    // Flat-fielded exports: outside the holder the background is blown-up, clumpy bright noise, so the
+    // photo's top strip is not dark. Upper dots at y=356 (frame px) and faint (white light); black holder
+    // band 60..180; coarse speckle above it.
+    const { img, truth, s } = plate({ missingUpper: [1, 4, 7, 10, 13, 16, 19, 22, 25] });
+    const { data, width: w } = img;
+    let seed = 99;
+    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    const yBlack = Math.round(60 * s);
+    const ySilica = Math.round(180 * s);
+    const blk = Math.max(2, Math.round(14 * s));
+    const clumps: number[] = [];
+    for (let i = 0; i < Math.ceil(w / blk) * Math.ceil(yBlack / blk + 1); i++) clumps.push(rnd() < 0.35 ? 20 + rnd() * 40 : 140 + rnd() * 110);
+    const nbx = Math.ceil(w / blk);
+    for (let y = 0; y < ySilica; y++) {
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        if (y < yBlack) {
+          const v = clumps[Math.floor(y / blk) * nbx + Math.floor(x / blk)];
+          data[o] = v * 0.9;
+          data[o + 1] = v;
+          data[o + 2] = v * 0.8;
+        } else {
+          data[o] = 4;
+          data[o + 1] = 6;
+          data[o + 2] = 4;
+        }
+      }
+    }
+    // Fade the upper origin dots toward the silica level, like faint dots under white light.
+    const yU = Math.round(356 * s);
+    const r = Math.round(30 * s);
+    for (let y = yU - r; y <= yU + r; y++)
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4 + 1;
+        data[o] = 170 - (170 - data[o]) * 0.35;
+      }
+    const det = detectLaneRows(img);
+    const k = det.workWidth / img.width;
+    const pitch = 75.2 * s;
+    expect(det.upper).toBeTruthy();
+    expect(Math.abs(det.upper!.y0 / k - truth.upper.y0)).toBeLessThan(0.35 * pitch);
+    expect(Math.abs(det.upper!.x0 / k - truth.upper.x0)).toBeLessThan(0.25 * pitch);
+  });
+
   it('does not mistake the plate edge for origin dots when the outer dots are faint', () => {
     const { img, truth } = plate({ border: true, edgeGhosts: true, missing: [0, 1, 2, 4, 6, 7, 8, 9, 13, 14, 15, 17, 18, 19, 20, 21, 24, 25, 26] }) as any;
     const det = detectLaneRows(img);

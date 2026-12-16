@@ -469,47 +469,38 @@ function extractRawChannelStrip(
 }
 
 /**
- * Extracts a full-RGB 1D chromatographic profile AND caches 2D lateral strip metrics
- * (`lateralExcess`, `edgeRatio`, `coreRgb`, `bgRgb`, `offPlate`, `borderStraddle`, `automiddleOffsets`) on the TlcSet.
- * - Uses unclipped float32 sampling when a lab `.npy` image is loaded.
- * - Automatically skips duplicate blank-silica flat-fielding on pre-flat-fielded `uni_linint_corrected_*` images.
- * - Optionally follows curved/drifting lanes when `automiddleEnabled` is turned on.
+ * Analysis-ready lane strip: exactly the pixels (after optional blank-silica flat-fielding) and
+ * centerline offsets that `analyzeLaneStripRgb` receives for this lane/channel.
  */
-function getProfileCacheSignature(): string {
-  return getBlankSilicaSignature();
+export interface PreparedLaneStrip {
+  rgba: Float32Array | Uint8ClampedArray;
+  width: number;
+  length: number;
+  /** Effective core fraction passed to analyzeLaneStripRgb (pre-run probes widen it) */
+  coreFraction: number;
+  isGutter: boolean;
+  centerOffsets?: Float32Array;
 }
 
-export function extractLaneProfile2d(
+/**
+ * Straightens, flat-fields and (optionally) centerline-tracks one lane strip. Returns null when no
+ * image is loaded for the channel or (for bitmap images) no DOM canvas is available.
+ * Shared by extractLaneProfile2d and the ground-truth exporter so both see identical pixels.
+ */
+export function prepareLaneStripForAnalysis(
   set: TlcSet,
   key: TlcChannelKey,
   lane: TlcLane,
   coreFraction: number = 0.35
-): number[] {
-  const bSig = getProfileCacheSignature();
-  if ((set as any)._blankSig !== bSig) {
-    if (set.imgs?.[key]?.bmp || set.imgs?.[key]?.floatRgb) {
-      set.prof = {};
-      (set as any)._prof2d = {};
-    }
-    (set as any)._blankSig = bSig;
-  }
-
-  const ck = `${key}:${lane.id}:${coreFraction.toFixed(2)}`;
-  const cached2d = (set as any)._prof2d as Record<string, Lane2dMetrics> | undefined;
-  if (set.prof && set.prof[ck] && (cached2d?.[ck] || (!set.imgs?.[key]?.bmp && !set.imgs?.[key]?.floatRgb))) {
-    return set.prof[ck];
-  }
-
+): PreparedLaneStrip | null {
   const im = set.imgs?.[key];
-  if (!im || (!im.bmp && !im.floatRgb)) {
-    return set.prof?.[ck] || [];
-  }
+  if (!im || (!im.bmp && !im.floatRgb)) return null;
 
   const W = Math.max(1, Math.round(lane.width));
   const L = Math.max(1, Math.round(lane.length));
 
   let stripRgba = extractRawChannelStrip(set, key, lane, W, L);
-  if (!stripRgba) return set.prof?.[ck] || [];
+  if (!stripRgba) return null;
 
   // Apply once-per-camera blank silica flat-field calibration when available & enabled,
   // EXCEPT on lab-calibrated `uni_linint_corrected_*` images (which are already flat-fielded!).
@@ -560,6 +551,52 @@ export function extractLaneProfile2d(
     });
     stripRgba = primaryCopy;
   }
+
+  return {
+    rgba: stripRgba,
+    width: W,
+    length: L,
+    coreFraction: effCore,
+    isGutter: lane.id >= 1000,
+    centerOffsets,
+  };
+}
+
+/**
+ * Extracts a full-RGB 1D chromatographic profile AND caches 2D lateral strip metrics
+ * (`lateralExcess`, `edgeRatio`, `coreRgb`, `bgRgb`, `offPlate`, `borderStraddle`, `automiddleOffsets`) on the TlcSet.
+ * - Uses unclipped float32 sampling when a lab `.npy` image is loaded.
+ * - Automatically skips duplicate blank-silica flat-fielding on pre-flat-fielded `uni_linint_corrected_*` images.
+ * - Optionally follows curved/drifting lanes when `automiddleEnabled` is turned on.
+ */
+function getProfileCacheSignature(): string {
+  return getBlankSilicaSignature();
+}
+
+export function extractLaneProfile2d(
+  set: TlcSet,
+  key: TlcChannelKey,
+  lane: TlcLane,
+  coreFraction: number = 0.35
+): number[] {
+  const bSig = getProfileCacheSignature();
+  if ((set as any)._blankSig !== bSig) {
+    if (set.imgs?.[key]?.bmp || set.imgs?.[key]?.floatRgb) {
+      set.prof = {};
+      (set as any)._prof2d = {};
+    }
+    (set as any)._blankSig = bSig;
+  }
+
+  const ck = `${key}:${lane.id}:${coreFraction.toFixed(2)}`;
+  const cached2d = (set as any)._prof2d as Record<string, Lane2dMetrics> | undefined;
+  if (set.prof && set.prof[ck] && (cached2d?.[ck] || (!set.imgs?.[key]?.bmp && !set.imgs?.[key]?.floatRgb))) {
+    return set.prof[ck];
+  }
+
+  const prep = prepareLaneStripForAnalysis(set, key, lane, coreFraction);
+  if (!prep) return set.prof?.[ck] || [];
+  const { rgba: stripRgba, width: W, length: L, coreFraction: effCore, centerOffsets } = prep;
 
   const { profile, metrics } = analyzeLaneStripRgb(
     stripRgba,

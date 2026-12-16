@@ -6,6 +6,7 @@ const RUNS_KEY = 'rs.runs';
 const LIB_KEY = 'rs.lib';
 const PLATES_OK_KEY = 'rs.platesOk';
 const DRAFT_KEY = 'rs.draft2';
+const DRAFT_TLC_KEY = 'rs.draftTlc1';
 const THEME_KEY = 'rs.theme';
 
 export function loadSavedRuns(): SavedRun[] {
@@ -73,6 +74,31 @@ export function saveDraftState(st: RunState): void {
   try {
     localStorage.setItem(DRAFT_KEY, JSON.stringify(st));
   } catch (e) {}
+}
+
+/**
+ * Auto-saved TLC sets of the current (unsaved) workspace: lane grids, hand-placed / checked spots,
+ * origin/front settings and image names. The photos themselves live in IndexedDB keyed by set uid,
+ * so restoring these records lets the TLC tab reload its images after a page refresh.
+ */
+export function loadDraftTlcSets(): any[] | null {
+  try {
+    const saved = localStorage.getItem(DRAFT_TLC_KEY);
+    if (!saved) return null;
+    const arr = JSON.parse(saved);
+    return Array.isArray(arr) && arr.length > 0 ? arr : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+export function saveDraftTlcSets(serializedSets: any[]): boolean {
+  try {
+    localStorage.setItem(DRAFT_TLC_KEY, JSON.stringify(serializedSets));
+    return true;
+  } catch (e) {
+    return false;
+  }
 }
 
 export function loadSavedTheme(): 'light' | 'dark' {

@@ -5467,7 +5467,7 @@ export const TlcView: React.FC = () => {
                           justifyContent: 'center',
                           alignItems: 'stretch',
                           background: '#090d0c',
-                          padding: '20px 16px',
+                          padding: '20px 16px 20px 104px',
                           borderRadius: '8px',
                           border: '1px solid rgba(255,255,255,0.12)',
                           boxShadow: '0 4px 16px rgba(0,0,0,0.5)',
@@ -5563,7 +5563,7 @@ export const TlcView: React.FC = () => {
                           }}
                         />
 
-                        {/* Interactive Spot Guide Lines & Drag Grab Handles */}
+                        {/* Interactive Spot Caliper Reticles & External Left-Gutter Drag Handles */}
                         {(() => {
                           const primary = inspectPanels[0];
                           const spots = modalActiveSpots;
@@ -5571,8 +5571,26 @@ export const TlcView: React.FC = () => {
                           const l = primary.lane;
                           const ph = inspectHeight;
 
+                          // Prevent gutter Rf badges from overlapping on closely spaced spots while keeping lane ticks at exact pixel Y
+                          const sortedMeta = spots
+                            .map((sp, idx) => ({ sp, idx, y: ph - sp.pos }))
+                            .sort((a, b) => a.y - b.y);
+                          const minGap = 17;
+                          const labelYByIdx = new Map<number, number>();
+                          let lastLabelY = -Infinity;
+                          for (const item of sortedMeta) {
+                            let ly = Math.max(9, Math.min(ph - 9, item.y));
+                            if (ly - lastLabelY < minGap) {
+                              ly = Math.min(ph - 9, lastLabelY + minGap);
+                            }
+                            labelYByIdx.set(item.idx, ly);
+                            lastLabelY = ly;
+                          }
+
                           return spots.map((sp, idx) => {
                             const y = ph - sp.pos;
+                            const labelY = labelYByIdx.get(idx) ?? y;
+                            const dy = labelY - y;
                             const isHovered = hoveredModalSpotIdx === idx;
                             const isDragged = isDraggingModalSpot && dragModalSpotRef.current?.spotIndex === idx;
                             const confStyle = getSpotConfidenceStyle(sp.confidence);
@@ -5583,6 +5601,30 @@ export const TlcView: React.FC = () => {
                               : sp.source === 'adjusted'
                               ? '#a855f7'
                               : confStyle.color;
+
+                            const handleStartDrag = (e: React.MouseEvent) => {
+                              e.stopPropagation();
+                              e.preventDefault();
+                              if (e.altKey) {
+                                handleDeleteSpotInModal(idx);
+                                return;
+                              }
+                              const zeroDist = tlcOrigin(primary.s, l, (st, k, ln) => extractLaneProfile(st, k, ln, coreFraction));
+                              const frontPos = tlcFront(primary.s, l, (st, k, ln) => extractLaneProfile(st, k, ln, coreFraction));
+                              const span = Math.max(1, frontPos - zeroDist);
+                              dragModalSpotRef.current = {
+                                laneId: l.id,
+                                spotIndex: idx,
+                                startPos: sp.pos,
+                                startRf: sp.rf,
+                                originDist: zeroDist,
+                                spanDist: span,
+                                laneLength: ph,
+                                initialSpots: JSON.parse(JSON.stringify(spots)),
+                              };
+                              setIsDraggingModalSpot(true);
+                              handleSnapshotHistory();
+                            };
 
                             return (
                               <div
@@ -5599,111 +5641,139 @@ export const TlcView: React.FC = () => {
                                   pointerEvents: 'none',
                                 }}
                               >
-                                {/* Full-width spot horizontal guideline */}
+                                {/* Left & Right Edge Caliper Ticks (leaves spot center completely unobstructed) */}
                                 <div
                                   style={{
                                     position: 'absolute',
                                     left: 0,
-                                    right: 0,
-                                    top: '-1px',
-                                    height: isDragged || isHovered ? '2.5px' : '1.5px',
+                                    width: '7px',
+                                    top: isDragged || isHovered ? '-1px' : '-0.75px',
+                                    height: isDragged || isHovered ? '2px' : '1.5px',
                                     background: spotColor,
-                                    boxShadow: isDragged
-                                      ? '0 0 10px #facc15, 0 0 4px #000'
-                                      : isHovered
-                                      ? `0 0 6px ${spotColor}`
-                                      : '0 0 2px rgba(0,0,0,0.8)',
+                                    boxShadow: '0 0 2px rgba(0,0,0,0.9)',
+                                    pointerEvents: 'none',
+                                  }}
+                                />
+                                <div
+                                  style={{
+                                    position: 'absolute',
+                                    right: 0,
+                                    width: '7px',
+                                    top: isDragged || isHovered ? '-1px' : '-0.75px',
+                                    height: isDragged || isHovered ? '2px' : '1.5px',
+                                    background: spotColor,
+                                    boxShadow: '0 0 2px rgba(0,0,0,0.9)',
                                     pointerEvents: 'none',
                                   }}
                                 />
 
-                                {/* Grab Handle / Pill at Center */}
+                                {/* Whisper-thin dashed center alignment guide (brightens only on hover/drag) */}
                                 <div
-                                  onMouseDown={(e) => {
-                                    e.stopPropagation();
-                                    e.preventDefault();
-                                    if (e.altKey) {
-                                      handleDeleteSpotInModal(idx);
-                                      return;
-                                    }
-                                    const zeroDist = tlcOrigin(primary.s, l, (st, k, ln) => extractLaneProfile(st, k, ln, coreFraction));
-                                    const frontPos = tlcFront(primary.s, l, (st, k, ln) => extractLaneProfile(st, k, ln, coreFraction));
-                                    const span = Math.max(1, frontPos - zeroDist);
-                                    dragModalSpotRef.current = {
-                                      laneId: l.id,
-                                      spotIndex: idx,
-                                      startPos: sp.pos,
-                                      startRf: sp.rf,
-                                      originDist: zeroDist,
-                                      spanDist: span,
-                                      laneLength: ph,
-                                      initialSpots: JSON.parse(JSON.stringify(spots)),
-                                    };
-                                    setIsDraggingModalSpot(true);
-                                    handleSnapshotHistory();
+                                  style={{
+                                    position: 'absolute',
+                                    left: '8px',
+                                    right: '8px',
+                                    top: '-0.5px',
+                                    height: '0px',
+                                    borderTop: `1px dashed ${spotColor}`,
+                                    opacity: isDragged ? 0.92 : isHovered ? 0.78 : 0.3,
+                                    pointerEvents: 'none',
                                   }}
+                                />
+
+                                {/* Tiny Leader Line connecting Gutter Handle to Exact Pixel Y on Lane Edge */}
+                                {Math.abs(dy) < 1.5 ? (
+                                  <div
+                                    style={{
+                                      position: 'absolute',
+                                      right: '100%',
+                                      width: '6px',
+                                      top: '-0.5px',
+                                      height: '1px',
+                                      background: spotColor,
+                                      opacity: isDragged || isHovered ? 1 : 0.75,
+                                      pointerEvents: 'none',
+                                    }}
+                                  />
+                                ) : (
+                                  <svg
+                                    width="8"
+                                    height={Math.ceil(Math.abs(dy)) + 4}
+                                    style={{
+                                      position: 'absolute',
+                                      right: '100%',
+                                      top: `${Math.min(0, dy) - 2}px`,
+                                      overflow: 'visible',
+                                      pointerEvents: 'none',
+                                    }}
+                                  >
+                                    <line
+                                      x1="1"
+                                      y1={dy < 0 ? 2 : Math.abs(dy) + 2}
+                                      x2="8"
+                                      y2={dy < 0 ? Math.abs(dy) + 2 : 2}
+                                      stroke={spotColor}
+                                      strokeWidth={isDragged || isHovered ? 1.4 : 1}
+                                      opacity={isDragged || isHovered ? 1 : 0.7}
+                                    />
+                                  </svg>
+                                )}
+
+                                {/* Compact Draggable Rf Handle in Left Margin Gutter (Outside TLC Image) */}
+                                <div
+                                  onMouseDown={handleStartDrag}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    if (e.altKey) {
-                                      handleDeleteSpotInModal(idx);
-                                    }
+                                    if (e.altKey) handleDeleteSpotInModal(idx);
                                   }}
                                   title={`Spot #${idx + 1} (${sp.source || 'auto'}${(!sp.source || sp.source === 'auto') && typeof sp.confidence === 'number' ? `, ${confStyle.pct}% ${confStyle.label}` : ''}): Rf ${sp.rf.toFixed(2)}\n• Drag vertically to slide Rf\n• Alt+Click to remove spot`}
                                   style={{
                                     position: 'absolute',
-                                    left: '50%',
-                                    top: '-8px',
-                                    transform: 'translateX(-50%)',
-                                    height: '16px',
-                                    minWidth: '28px',
-                                    padding: '0 5px',
-                                    borderRadius: '8px',
-                                    background: isDragged ? '#facc15' : isHovered ? '#ffffff' : spotColor,
-                                    color: isDragged || isHovered || sp.source === 'manual' || ((!sp.source || sp.source === 'auto') && (confStyle.tier === 'medium' || confStyle.tier === 'very-high' || confStyle.tier === 'low')) ? '#0f172a' : '#ffffff',
-                                    boxShadow: '0 2px 6px rgba(0,0,0,0.8), 0 0 0 1px rgba(0,0,0,0.4)',
+                                    right: 'calc(100% + 6px)',
+                                    top: `${dy}px`,
+                                    transform: 'translateY(-50%)',
+                                    height: '15px',
+                                    padding: '0 4px',
+                                    borderRadius: '3px',
+                                    background: isDragged
+                                      ? '#facc15'
+                                      : isHovered
+                                      ? spotColor
+                                      : 'rgba(9,13,12,0.92)',
+                                    border: `1px solid ${spotColor}`,
+                                    color:
+                                      isDragged || isHovered
+                                        ? '#090d0c'
+                                        : spotColor,
+                                    boxShadow: isDragged
+                                      ? '0 0 8px rgba(250,204,21,0.55)'
+                                      : '0 1px 3px rgba(0,0,0,0.65)',
                                     cursor: 'ns-resize',
-                                    display: 'flex',
+                                    display: 'inline-flex',
                                     alignItems: 'center',
-                                    justifyContent: 'center',
+                                    gap: '3px',
                                     fontSize: '9px',
-                                    fontWeight: 800,
+                                    fontWeight: 700,
                                     fontFamily: 'monospace',
+                                    lineHeight: 1,
+                                    whiteSpace: 'nowrap',
                                     userSelect: 'none',
                                     pointerEvents: 'auto',
                                   }}
                                 >
-                                  {sp.source === 'manual' ? '✋' : sp.source === 'adjusted' ? '✨' : '●'}
-                                </div>
-
-                                {/* Rf Tag on Left edge */}
-                                <div
-                                  style={{
-                                    position: 'absolute',
-                                    left: '2px',
-                                    top: '-16px',
-                                    background: 'rgba(0,0,0,0.85)',
-                                    border: `1px solid ${spotColor}`,
-                                    color: spotColor,
-                                    fontSize: '9px',
-                                    fontWeight: 700,
-                                    fontFamily: 'monospace',
-                                    padding: '0 4px',
-                                    borderRadius: '2px',
-                                    pointerEvents: 'none',
-                                    whiteSpace: 'nowrap',
-                                  }}
-                                >
-                                  #{idx + 1} Rf {sp.rf.toFixed(2)}
-                                  {(!sp.source || sp.source === 'auto') && typeof sp.confidence === 'number'
-                                    ? ` · ${confStyle.pct}%`
-                                    : ''}
+                                  <span style={{ opacity: 0.7, fontSize: '8px' }}>
+                                    {sp.source === 'manual' ? 'M' : sp.source === 'adjusted' ? '↕' : '•'}
+                                  </span>
+                                  <span>
+                                    #{idx + 1} {sp.rf.toFixed(2)}
+                                  </span>
                                 </div>
                               </div>
                             );
                           });
                         })()}
 
-                        {/* Live Cursor Crosshair Bar across lane */}
+                        {/* Live Cursor Crosshair Bar across lane (readout placed outside in left gutter) */}
                         {hoverY !== null && (
                           <div
                             style={{
@@ -5711,9 +5781,9 @@ export const TlcView: React.FC = () => {
                               left: 0,
                               right: 0,
                               top: `${hoverY}px`,
-                              height: '1px',
-                              background: isDraggingModalSpot ? '#facc15' : hoverSpot ? '#f43f5e' : '#38bdf8',
-                              boxShadow: isDraggingModalSpot ? '0 0 8px #facc15' : hoverSpot ? '0 0 6px #f43f5e' : '0 0 4px #38bdf8',
+                              height: '0px',
+                              borderTop: `1px solid ${isDraggingModalSpot ? '#facc15' : hoverSpot ? '#f43f5e' : '#38bdf8'}`,
+                              opacity: isDraggingModalSpot ? 0.95 : 0.72,
                               pointerEvents: 'none',
                               zIndex: 30,
                             }}
@@ -5721,25 +5791,30 @@ export const TlcView: React.FC = () => {
                             <span
                               style={{
                                 position: 'absolute',
-                                left: '4px',
-                                top: '-16px',
-                                background: 'rgba(0,0,0,0.85)',
+                                right: 'calc(100% + 6px)',
+                                top: '0px',
+                                transform: 'translateY(-50%)',
+                                background: 'rgba(9,13,12,0.94)',
+                                border: `1px solid ${isDraggingModalSpot ? '#facc15' : hoverSpot ? '#f43f5e' : '#38bdf8'}`,
                                 color: isDraggingModalSpot ? '#facc15' : hoverSpot ? '#f43f5e' : '#38bdf8',
-                                fontSize: '10px',
+                                fontSize: '9px',
                                 fontWeight: 700,
                                 fontFamily: 'monospace',
                                 padding: '1px 4px',
-                                borderRadius: '2px',
+                                borderRadius: '3px',
+                                whiteSpace: 'nowrap',
                               }}
                             >
-                              {isDraggingModalSpot ? `Dragging Spot: Rf ${hoverRf?.toFixed(2)}` : hoverSpot && hoverSpot.rfRaw != null && Math.abs(hoverSpot.rf - hoverSpot.rfRaw) >= 0.005
+                              {isDraggingModalSpot
+                                ? `Rf ${hoverRf?.toFixed(2)}`
+                                : hoverSpot && hoverSpot.rfRaw != null && Math.abs(hoverSpot.rf - hoverSpot.rfRaw) >= 0.005
                                 ? `${hoverSpot.rf.toFixed(2)} (${hoverSpot.rfRaw.toFixed(2)})`
                                 : `Rf ${hoverRf?.toFixed(2)}`}
                             </span>
                           </div>
                         )}
 
-                        {/* Render Pinned Markers on Canvas */}
+                        {/* Render Pinned Markers on Canvas (edge ticks + subtle guide + left-gutter tag) */}
                         {pinnedMarkers.map((m) => (
                           <div
                             key={m.id}
@@ -5748,28 +5823,63 @@ export const TlcView: React.FC = () => {
                               left: 0,
                               right: 0,
                               top: `${m.y}px`,
-                              height: '2px',
-                              background: '#7CFC9A',
-                              boxShadow: '0 0 4px #7CFC9A',
+                              height: '0px',
                               pointerEvents: 'none',
                               zIndex: 9,
                             }}
                           >
+                            <div
+                              style={{
+                                position: 'absolute',
+                                left: 0,
+                                width: '7px',
+                                top: '-0.75px',
+                                height: '1.5px',
+                                background: '#7CFC9A',
+                              }}
+                            />
+                            <div
+                              style={{
+                                position: 'absolute',
+                                right: 0,
+                                width: '7px',
+                                top: '-0.75px',
+                                height: '1.5px',
+                                background: '#7CFC9A',
+                              }}
+                            />
+                            <div
+                              style={{
+                                position: 'absolute',
+                                left: '8px',
+                                right: '8px',
+                                top: '-0.5px',
+                                height: '0px',
+                                borderTop: '1px dotted rgba(124,252,154,0.45)',
+                              }}
+                            />
                             <span
                               style={{
                                 position: 'absolute',
-                                left: '4px',
-                                top: '-16px',
-                                background: 'rgba(0,0,0,0.85)',
+                                right: 'calc(100% + 6px)',
+                                top: '0px',
+                                transform: 'translateY(-50%)',
+                                background: 'rgba(9,13,12,0.92)',
+                                border: '1px solid rgba(124,252,154,0.75)',
                                 color: '#7CFC9A',
-                                fontSize: '10px',
+                                fontSize: '9px',
                                 fontWeight: 700,
                                 fontFamily: 'monospace',
                                 padding: '1px 4px',
-                                borderRadius: '2px',
+                                borderRadius: '3px',
+                                whiteSpace: 'nowrap',
+                                maxWidth: '94px',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
                               }}
+                              title={`${m.label}: Rf ${m.rf.toFixed(2)}`}
                             >
-                              {m.label}: Rf {m.rf.toFixed(2)}
+                              {m.label} · {m.rf.toFixed(2)}
                             </span>
                           </div>
                         ))}

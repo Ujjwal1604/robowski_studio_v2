@@ -19,9 +19,6 @@ import {
   TLC_SIGNAL,
   computeFalseColorComposite,
   enhanceWhiteLightRgba,
-  channelAlignCacheSuffix,
-  drawAlignedChannelImage,
-  getReferenceDimensions,
 } from '../../engine';
 import { EdgeFit, EdgeSetting, EdgePick, edgeActive, edgeGain, edgeOffset, correctSpots, edgeSuggestion } from '../../engine/tlcEdge';
 import { TlcEdgePanel } from './TlcEdgePanel';
@@ -636,12 +633,8 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
     }
 
     const bmp = imgEntry.bmp;
-    const refDim = getReferenceDimensions(
-      currentSet,
-      isComposite ? undefined : (activeChannel as TlcChannelKey)
-    );
-    const refW = refDim?.width ?? bmp.width;
-    const refH = refDim?.height ?? bmp.height;
+    const refW = bmp.width;
+    const refH = bmp.height;
     const maxDisplayW = Math.min(1200, containerRef.current?.clientWidth || 1000);
     const scale = maxDisplayW / refW;
     const displayH = Math.round(refH * scale);
@@ -670,8 +663,7 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
         const bmpWhite = currentSet.imgs.White?.bmp;
         const compW = Math.min(refW, Math.min(1800, Math.max(1200, targetW)));
         const compH = Math.max(1, Math.round((refH * compW) / refW));
-        const alignSuffix = channelAlignCacheSuffix(currentSet, ['UV254', 'UV366', 'White']);
-        const rawKey = `${currentSet.uid}_raw_${compW}_${compH}_${currentSet.imgs.UV254?.name || ''}_${currentSet.imgs.UV366?.name || ''}_${currentSet.imgs.White?.name || ''}_${Boolean(bmp254)}_${Boolean(bmp366)}_${Boolean(bmpWhite)}_${alignSuffix}`;
+        const rawKey = `${currentSet.uid}_raw_${compW}_${compH}_${currentSet.imgs.UV254?.name || ''}_${currentSet.imgs.UV366?.name || ''}_${currentSet.imgs.White?.name || ''}_${Boolean(bmp254)}_${Boolean(bmp366)}_${Boolean(bmpWhite)}`;
         const cacheKey = `${rawKey}_g${fluoGain.toFixed(2)}`;
 
         if (compositeCacheKeyRef.current !== cacheKey || !compositeCacheCanvasRef.current) {
@@ -696,7 +688,7 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
                 cCtx.fillStyle =
                   chKey === 'White' ? '#ffffff' : chKey === 'UV254' ? '#00ff00' : '#000000';
                 cCtx.fillRect(0, 0, compW, compH);
-                drawAlignedChannelImage(cCtx, currentSet, chKey, b, compW, compH);
+                cCtx.drawImage(b, 0, 0, compW, compH);
                 return cCtx.getImageData(0, 0, compW, compH).data;
               };
               raw = {
@@ -750,20 +742,9 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
             whiteBoostCacheKeyRef.current = wbKey;
           }
         }
-        bCtx.fillStyle = '#000000';
-        bCtx.fillRect(0, 0, refW, refH);
-        drawAlignedChannelImage(
-          bCtx,
-          currentSet,
-          'White',
-          whiteBoostCacheCanvasRef.current || bmp,
-          refW,
-          refH
-        );
+        bCtx.drawImage(whiteBoostCacheCanvasRef.current || bmp, 0, 0, refW, refH);
       } else {
-        bCtx.fillStyle = '#000000';
-        bCtx.fillRect(0, 0, refW, refH);
-        drawAlignedChannelImage(bCtx, currentSet, activeChannel as TlcChannelKey, bmp, refW, refH);
+        bCtx.drawImage(bmp, 0, 0, refW, refH);
       }
 
       const imgScale = refW / frameW;
@@ -833,8 +814,6 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
     imgEntry,
     currentSet.uid,
     currentSet.imgs,
-    currentSet.channelAlign,
-    currentSet.channelAlignMode,
     activeChannel,
     isComposite,
     fluoGain,
@@ -865,12 +844,8 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
     }
 
     const bmp = imgEntry.bmp;
-    const refDim = getReferenceDimensions(
-      currentSet,
-      isComposite ? undefined : (activeChannel as TlcChannelKey)
-    );
-    const refW = refDim?.width ?? bmp.width;
-    const refH = refDim?.height ?? bmp.height;
+    const refW = bmp.width;
+    const refH = bmp.height;
     const maxDisplayW = Math.min(1200, containerRef.current?.clientWidth || 1000);
     const scale = maxDisplayW / refW;
     const displayH = Math.round(refH * scale);
@@ -1395,11 +1370,7 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
       const mouseX = clientX - rect.left;
       const mouseY = clientY - rect.top;
 
-      const refW =
-        getReferenceDimensions(
-          currentSet,
-          isComposite ? undefined : (activeChannel as TlcChannelKey)
-        )?.width ?? imgEntry.bmp.width;
+      const refW = imgEntry.bmp.width;
       const scale = rect.width / refW;
       const imgScale = refW / frameW;
 
@@ -1628,11 +1599,7 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
       const mouseX = clientX - rect.left;
       const mouseY = clientY - rect.top;
 
-      const refW =
-        getReferenceDimensions(
-          currentSet,
-          isComposite ? undefined : (activeChannel as TlcChannelKey)
-        )?.width ?? imgEntry.bmp.width;
+      const refW = imgEntry.bmp.width;
       const scale = rect.width / refW;
       const imgScale = refW / frameW;
 
@@ -1679,11 +1646,7 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
       const canvas = canvasRef.current;
       if (!canvas) return;
       const rect = canvas.getBoundingClientRect();
-      const refW =
-        getReferenceDimensions(
-          currentSet,
-          isComposite ? undefined : (activeChannel as TlcChannelKey)
-        )?.width ?? imgEntry.bmp.width;
+      const refW = imgEntry.bmp.width;
       const scale = rect.width / refW;
       const imgScale = refW / frameW;
       const targetLane = lanes.find((l) => l.id === dragSpotRef.current!.laneId);
@@ -1719,11 +1682,7 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
       const canvas = canvasRef.current;
       if (!canvas) return;
       const rect = canvas.getBoundingClientRect();
-      const refW =
-        getReferenceDimensions(
-          currentSet,
-          isComposite ? undefined : (activeChannel as TlcChannelKey)
-        )?.width ?? imgEntry.bmp.width;
+      const refW = imgEntry.bmp.width;
       const scale = rect.width / refW;
       const imgScale = refW / frameW;
 
@@ -1780,11 +1739,7 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
       const canvas = canvasRef.current;
       if (l && canvas && imgEntry?.bmp && getProfile && onPickSpot) {
         const rect = canvas.getBoundingClientRect();
-        const refW =
-          getReferenceDimensions(
-            currentSet,
-            isComposite ? undefined : (activeChannel as TlcChannelKey)
-          )?.width ?? imgEntry.bmp.width;
+        const refW = imgEntry.bmp.width;
         const scale = rect.width / refW;
         const imgScale = refW / frameW;
         const th = (l.angle * Math.PI) / 180;
@@ -1836,11 +1791,7 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
       const target = lanes.find((l) => l.id === hit);
       if (target) {
         const rect = canvasRef.current.getBoundingClientRect();
-        const refW =
-          getReferenceDimensions(
-            currentSet,
-            isComposite ? undefined : (activeChannel as TlcChannelKey)
-          )?.width ?? imgEntry.bmp.width;
+        const refW = imgEntry.bmp.width;
         const scale = rect.width / refW;
         const imgScale = refW / frameW;
         const th = (target.angle * Math.PI) / 180;

@@ -41,13 +41,6 @@ import {
   measureSpotLateralWidth2d,
   segmentLaneSpots2d,
 } from './tlcSpots2d';
-import {
-  channelAlignCacheSuffix,
-  drawAlignedChannelImage,
-  getChannelAlignment,
-  getReferenceDimensions,
-  isIdentityAlignment,
-} from './tlcChannelAlign';
 export { DEFAULT_MIN_SPOT_WIDTH_FRAC };
 
 export const LANE_FRAME_WIDTH = 3280;
@@ -444,15 +437,9 @@ function extractRawChannelStrip(
   const im = set.imgs?.[key];
   if (!im) return null;
 
-  const refDim = getReferenceDimensions(set, key);
-
   // Prefer unclipped float32 radiance array directly from .npy when available
   if (im.floatRgb && im.floatWidth && im.floatHeight) {
-    const refW = refDim?.width ?? im.floatWidth;
-    const refH = refDim?.height ?? im.floatHeight;
-    const imgScale = refW / (set.frameW || LANE_FRAME_WIDTH);
-    const align = getChannelAlignment(set, key);
-    const needsAlign = !isIdentityAlignment(align) || refW !== im.floatWidth || refH !== im.floatHeight;
+    const imgScale = im.floatWidth / (set.frameW || LANE_FRAME_WIDTH);
     return sampleFloatRgbLaneStrip(
       im.floatRgb,
       im.floatWidth,
@@ -460,8 +447,7 @@ function extractRawChannelStrip(
       lane,
       imgScale,
       W,
-      L,
-      needsAlign ? { sx: align.sx, sy: align.sy, dx: align.dx, dy: align.dy, refW, refH } : undefined
+      L
     );
   }
 
@@ -474,14 +460,11 @@ function extractRawChannelStrip(
   const ctx = sharedLaneScratchCanvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return null;
 
-  const refW = refDim?.width ?? im.bmp.width;
-  const refH = refDim?.height ?? im.bmp.height;
-
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, W, L);
-  const m = laneMatrix(lane, refW / (set.frameW || LANE_FRAME_WIDTH), 1);
+  const m = laneMatrix(lane, im.bmp.width / (set.frameW || LANE_FRAME_WIDTH), 1);
   ctx.setTransform(m[0], m[1], m[2], m[3], m[4], m[5]);
-  drawAlignedChannelImage(ctx, set, key, im.bmp, refW, refH);
+  ctx.drawImage(im.bmp, 0, 0);
   return ctx.getImageData(0, 0, W, L).data;
 }
 
@@ -492,8 +475,8 @@ function extractRawChannelStrip(
  * - Automatically skips duplicate blank-silica flat-fielding on pre-flat-fielded `uni_linint_corrected_*` images.
  * - Optionally follows curved/drifting lanes when `automiddleEnabled` is turned on.
  */
-function getProfileCacheSignature(set: TlcSet): string {
-  return `${getBlankSilicaSignature()}|${channelAlignCacheSuffix(set, ['UV254', 'UV366', 'White'])}`;
+function getProfileCacheSignature(): string {
+  return getBlankSilicaSignature();
 }
 
 export function extractLaneProfile2d(
@@ -502,7 +485,7 @@ export function extractLaneProfile2d(
   lane: TlcLane,
   coreFraction: number = 0.35
 ): number[] {
-  const bSig = getProfileCacheSignature(set);
+  const bSig = getProfileCacheSignature();
   if ((set as any)._blankSig !== bSig) {
     if (set.imgs?.[key]?.bmp || set.imgs?.[key]?.floatRgb) {
       set.prof = {};
@@ -540,14 +523,11 @@ export function extractLaneProfile2d(
     sharedBlankScratchCanvas.height = L;
     const bCtx = sharedBlankScratchCanvas.getContext('2d', { willReadFrequently: true });
     if (bCtx) {
-      const refDim = getReferenceDimensions(set, key);
-      const refW = refDim?.width ?? blankRef.bmp.width;
-      const refH = refDim?.height ?? blankRef.bmp.height;
       bCtx.setTransform(1, 0, 0, 1, 0, 0);
       bCtx.clearRect(0, 0, W, L);
-      const bm = laneMatrix(lane, refW / (set.frameW || LANE_FRAME_WIDTH), 1);
+      const bm = laneMatrix(lane, blankRef.bmp.width / (set.frameW || LANE_FRAME_WIDTH), 1);
       bCtx.setTransform(bm[0], bm[1], bm[2], bm[3], bm[4], bm[5]);
-      drawAlignedChannelImage(bCtx, set, key, blankRef.bmp, refW, refH);
+      bCtx.drawImage(blankRef.bmp, 0, 0);
       const blankData = bCtx.getImageData(0, 0, W, L);
       stripRgba = applyFlatFieldCorrection(stripRgba, blankData.data, W, L, key);
     }
@@ -607,7 +587,7 @@ export function getLane2dMetrics(
   lane: TlcLane,
   coreFraction: number = 0.35
 ): Lane2dMetrics | undefined {
-  const bSig = getProfileCacheSignature(set);
+  const bSig = getProfileCacheSignature();
   if ((set as any)._blankSig !== bSig && (set.imgs?.[key]?.bmp || set.imgs?.[key]?.floatRgb)) {
     set.prof = {};
     (set as any)._prof2d = {};
@@ -3205,7 +3185,7 @@ export function autoCacheSignature(set: TlcSet): string {
     : 'off';
   const l0 = set.cfg?.lanes[0];
   const laneSig = set.cfg ? `${set.cfg.lanes.length}_${l0?.x0 ?? 0}_${l0?.y0 ?? 0}_${l0?.length ?? 0}` : 'none';
-  return `${imgSig}|pre:${preSig}|${laneSig}|${getProfileCacheSignature(set)}`;
+  return `${imgSig}|pre:${preSig}|${laneSig}|${getProfileCacheSignature()}`;
 }
 
 /**
@@ -6087,18 +6067,15 @@ export function renderFalseColorLane(
   const ctx = c1.getContext('2d', { willReadFrequently: true });
   if (!ctx) return null;
 
-  const refDim = getReferenceDimensions(set);
-
   const extractChannelBytes = (bmp: ImageBitmap, chKey: TlcChannelKey): Uint8ClampedArray => {
-    const refW = refDim?.width ?? bmp.width;
-    const refH = refDim?.height ?? bmp.height;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = chKey === 'White' ? '#ffffff' : chKey === 'UV254' ? '#00ff00' : '#000000';
     ctx.fillRect(0, 0, W, L);
     const kScale = lane.length > 0 ? L / lane.length : 1;
-    const m = laneMatrix(lane, refW / (set.frameW || LANE_FRAME_WIDTH), kScale);
-    ctx.setTransform(m[0], m[1], m[2], m[3], m[4], m[5]);
-    drawAlignedChannelImage(ctx, set, chKey, bmp, refW, refH);
+    const scaleX = W / Math.max(1, lane.width * kScale);
+    const m = laneMatrix(lane, bmp.width / (set.frameW || LANE_FRAME_WIDTH), kScale);
+    ctx.setTransform(m[0] * scaleX, m[1], m[2] * scaleX, m[3], m[4] * scaleX, m[5]);
+    ctx.drawImage(bmp, 0, 0);
     return ctx.getImageData(0, 0, W, L).data;
   };
 

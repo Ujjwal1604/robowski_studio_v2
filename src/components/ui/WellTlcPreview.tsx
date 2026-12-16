@@ -15,8 +15,6 @@ import {
   tlcHalf,
   laneMatrix,
   renderFalseColorLane,
-  drawAlignedChannelImage,
-  getReferenceDimensions,
   tlcFront,
   tlcLane,
   tlcOrigin,
@@ -199,10 +197,7 @@ export const WellTlcPreview: React.FC<WellTlcPreviewProps> = ({
     } else {
       const im = tlcSet.imgs?.[activeMode];
       if (im?.bmp) {
-        const refDim = getReferenceDimensions(tlcSet, activeMode);
-        const refW = refDim?.width ?? im.bmp.width;
-        const refH = refDim?.height ?? im.bmp.height;
-        const m = laneMatrix(lane, refW / (tlcSet.frameW || LANE_FRAME_WIDTH), k);
+        const m = laneMatrix(lane, im.bmp.width / (tlcSet.frameW || LANE_FRAME_WIDTH), k);
         const scaleX = targetW / Math.max(1, lane.width * k);
         ctx.save();
         ctx.setTransform(
@@ -213,7 +208,7 @@ export const WellTlcPreview: React.FC<WellTlcPreviewProps> = ({
           dpr * m[4] * scaleX,
           dpr * m[5]
         );
-        drawAlignedChannelImage(ctx, tlcSet, activeMode, im.bmp, refW, refH);
+        ctx.drawImage(im.bmp, 0, 0);
         ctx.restore();
       }
     }

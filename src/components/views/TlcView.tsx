@@ -61,11 +61,6 @@ import {
   exportLaneConfigCsv,
   getEffectiveLaneSpots,
   renderFalseColorLane,
-  channelAlignCacheSuffix,
-  drawAlignedChannelImage,
-  getChannelAlignment,
-  getReferenceDimensions,
-  isIdentityAlignment,
   pruneLaneProfileCaches,
   getTlcPlateSlice,
   updateTlcPlateSlice,
@@ -294,10 +289,7 @@ function drawLanePanels(
 
     if (!renderedFalseColor && im?.bmp) {
       const srcImg = p.key === 'White' && boostWhiteSpots ? getBoostedWhiteCanvas(im.bmp) : im.bmp;
-      const refDim = getReferenceDimensions(p.s, p.key);
-      const refW = refDim?.width ?? im.bmp.width;
-      const refH = refDim?.height ?? im.bmp.height;
-      const m = laneMatrix(l, refW / (p.s.frameW || LANE_FRAME_WIDTH), k);
+      const m = laneMatrix(l, im.bmp.width / (p.s.frameW || LANE_FRAME_WIDTH), k);
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.beginPath();
@@ -315,7 +307,7 @@ function drawLanePanels(
         dpr * (m[5] + top)
       );
 
-      drawAlignedChannelImage(ctx, p.s, p.key, srcImg, refW, refH);
+      ctx.drawImage(srcImg, 0, 0);
       ctx.restore();
     }
 
@@ -884,7 +876,6 @@ export const TlcView: React.FC = () => {
                     }
                   : {
                       imgs: { ...(slice.imgs || {}), [item.channel]: item.entry },
-                      channelAlign: {},
                       prof: {},
                       frontAuto: {},
                       frontAutoByLane: {},
@@ -914,7 +905,6 @@ export const TlcView: React.FC = () => {
                 pK,
                 {
                   ...pd,
-                  channelAlign: {},
                   prof: {},
                   frontAuto: {},
                   frontAutoByLane: {},
@@ -926,7 +916,6 @@ export const TlcView: React.FC = () => {
           : undefined;
         return {
           ...s,
-          channelAlign: {},
           prof: {},
           frontAuto: {},
           frontAutoByLane: {},
@@ -1211,7 +1200,7 @@ export const TlcView: React.FC = () => {
       setSets((prev) => {
         const next = [...prev];
         next[cur] = updateTlcPlateSlice(next[cur], plate, {
-          ...(loadedCount > 0 ? { imgs: newImgs, channelAlign: {} } : {}),
+          ...(loadedCount > 0 ? { imgs: newImgs } : {}),
           ...(loadedCfg ? { cfg: loadedCfg.cfg, cfgName: loadedCfg.name, cfgText: loadedCfg.text } : {}),
           prof: {},
           frontAuto: {},
@@ -1256,12 +1245,6 @@ export const TlcView: React.FC = () => {
       let compW = 0;
       let compH = 0;
 
-      const refDim = getReferenceDimensions(activePlateSet);
-      if (refDim) {
-        compW = Math.min(refDim.width, 1300);
-        compH = Math.max(1, Math.round((refDim.height * compW) / refDim.width));
-      }
-
       for (const k of keys) {
         const bmp = activePlateSet.imgs[k]!.bmp;
         const w = compW || Math.min(bmp.width, 1300);
@@ -1275,9 +1258,7 @@ export const TlcView: React.FC = () => {
         cv.height = h;
         const ctx = cv.getContext('2d', { willReadFrequently: true });
         if (!ctx) continue;
-        ctx.fillStyle = '#000000';
-        ctx.fillRect(0, 0, w, h);
-        drawAlignedChannelImage(ctx, activePlateSet, k, bmp, w, h);
+        ctx.drawImage(bmp, 0, 0, w, h);
         const imgData = ctx.getImageData(0, 0, w, h);
         renderedImages.push({ key: k, img: imgData });
         const det = detectLaneRows(imgData, w);
@@ -1912,7 +1893,6 @@ export const TlcView: React.FC = () => {
         ? `${blankMeta.UV254?.name || ''},${blankMeta.UV366?.name || ''},${blankMeta.White?.name || ''}`
         : 'off';
       const loadedSig = loaded.map((c) => `${c}:${set.imgs[c]?.name || ''}`).join(',');
-      const alignSig = channelAlignCacheSuffix(set, loaded);
       const sig = [
         set.uid,
         plate,
@@ -1941,7 +1921,6 @@ export const TlcView: React.FC = () => {
         setting.strength,
         run?.rows?.length ?? 0,
         loadedSig,
-        alignSig,
       ].join('|');
 
       const cacheKey = `${set.uid}:p${plate}:l${lane.id}`;
@@ -3175,13 +3154,10 @@ export const TlcView: React.FC = () => {
       if (!im?.bmp || !cfg?.lanes?.length) return null;
 
       const bmp = im.bmp;
-      const refDim = getReferenceDimensions(activePlateSet, targetCh);
-      const refW = refDim?.width ?? bmp.width;
-      const refH = refDim?.height ?? bmp.height;
       const maxW = 1400;
-      const scale = refW > maxW ? maxW / refW : 1;
-      const cw = Math.max(1, Math.round(refW * scale));
-      const ch = Math.max(1, Math.round(refH * scale));
+      const scale = bmp.width > maxW ? maxW / bmp.width : 1;
+      const cw = Math.max(1, Math.round(bmp.width * scale));
+      const ch = Math.max(1, Math.round(bmp.height * scale));
 
       const canvas = document.createElement('canvas');
       canvas.width = cw;
@@ -3189,11 +3165,9 @@ export const TlcView: React.FC = () => {
       const ctx = canvas.getContext('2d');
       if (!ctx) return null;
 
-      ctx.fillStyle = '#000000';
-      ctx.fillRect(0, 0, cw, ch);
-      drawAlignedChannelImage(ctx, activePlateSet, targetCh, bmp, cw, ch);
+      ctx.drawImage(bmp, 0, 0, cw, ch);
 
-      const frameScale = (refW / (activePlateSet.frameW || LANE_FRAME_WIDTH)) * scale;
+      const frameScale = (bmp.width / (activePlateSet.frameW || LANE_FRAME_WIDTH)) * scale;
       const get = (s: TlcSet, k: TlcChannelKey, ln: TlcLane) => extractLaneProfile(s, k, ln, coreFraction);
       const lanesSummary: TlcVisionQcLaneSummary[] = [];
 
@@ -5162,87 +5136,22 @@ export const TlcView: React.FC = () => {
               </button>
             ))}
             {hasCompositeChannels(activePlateSet.imgs, false) && (
-              <>
-                <button
-                  type="button"
-                  className={`btn sm ${fullPlateChannel === 'composite' ? 'pri' : ''}`}
-                  onClick={() => setFullPlateChannel('composite')}
-                  style={{
-                    fontSize: '11px',
-                    padding: '4px 10px',
-                    background: fullPlateChannel === 'composite' ? '#0f766e' : undefined,
-                    borderColor: fullPlateChannel === 'composite' ? '#14b8a6' : undefined,
-                    color: fullPlateChannel === 'composite' ? '#ffffff' : undefined,
-                    fontWeight: 700,
-                  }}
-                  title="False-Color composite across all loaded channels (UV254, UV365, Visible)"
-                >
-                  ✨ Composite ({getLoadedTlcChannels(activePlateSet.imgs, false).map((c) => (c === 'UV254' ? '254' : c === 'UV366' ? '365' : 'Vis')).join('+')}) ✓
-                </button>
-                {(() => {
-                  const isRaw = activePlateSet.channelAlignMode === 'raw';
-                  const loadedChs = getLoadedTlcChannels(activePlateSet.imgs, false);
-                  const shiftedChs = loadedChs
-                    .map((ch) => ({ ch, align: getChannelAlignment(activePlateSet, ch) }))
-                    .filter((x) => !isIdentityAlignment(x.align));
-                  const hasActiveShift = !isRaw && shiftedChs.length > 0;
-                  if (fullPlateChannel !== 'composite' && !hasActiveShift && !isRaw) return null;
-                  const shiftSummary = shiftedChs
-                    .map(
-                      ({ ch, align }) =>
-                        `${ch}: dx ${(align.dx * 100).toFixed(1)}%, dy ${(align.dy * 100).toFixed(1)}%, scale ${align.sx.toFixed(2)}×${align.sy.toFixed(2)}`
-                    )
-                    .join(' | ');
-                  return (
-                    <button
-                      type="button"
-                      className="btn sm"
-                      onClick={() => {
-                        const nextMode: 'auto' | 'raw' = isRaw ? 'auto' : 'raw';
-                        setSets((prev) =>
-                          prev.map((s) =>
-                            s.uid === activePlateSet.uid
-                              ? updateTlcPlateSlice(s, plate, {
-                                  channelAlignMode: nextMode,
-                                  channelAlign: {},
-                                  prof: {},
-                                  frontAuto: {},
-                                  frontAutoByLane: {},
-                                  originAuto: {},
-                                  originAutoByLane: {},
-                                })
-                              : s
-                          )
-                        );
-                        toast(
-                          nextMode === 'raw'
-                            ? 'Composite locked to exact 1:1 raw pixel overlay.'
-                            : 'Automatic cross-channel alignment enabled.'
-                        );
-                      }}
-                      style={{
-                        fontSize: '11px',
-                        padding: '4px 9px',
-                        borderColor: hasActiveShift ? '#f59e0b' : undefined,
-                        color: hasActiveShift ? '#d97706' : undefined,
-                      }}
-                      title={
-                        isRaw
-                          ? 'Raw 1:1 pixel overlay (auto-alignment disabled). Click to re-enable Auto-Align.'
-                          : hasActiveShift
-                          ? `Auto-alignment shift active (${shiftSummary}). Click to switch to exact 1:1 Raw overlay.`
-                          : 'Channels are aligned 1:1. Click to lock Raw 1:1 overlay.'
-                      }
-                    >
-                      {isRaw
-                        ? 'Overlay: 1:1 Raw'
-                        : hasActiveShift
-                        ? 'Auto-Aligned (Use 1:1 Raw)'
-                        : 'Overlay: 1:1 Auto'}
-                    </button>
-                  );
-                })()}
-              </>
+              <button
+                type="button"
+                className={`btn sm ${fullPlateChannel === 'composite' ? 'pri' : ''}`}
+                onClick={() => setFullPlateChannel('composite')}
+                style={{
+                  fontSize: '11px',
+                  padding: '4px 10px',
+                  background: fullPlateChannel === 'composite' ? '#0f766e' : undefined,
+                  borderColor: fullPlateChannel === 'composite' ? '#14b8a6' : undefined,
+                  color: fullPlateChannel === 'composite' ? '#ffffff' : undefined,
+                  fontWeight: 700,
+                }}
+                title="False-Color composite across all loaded channels (UV254, UV365, Visible)"
+              >
+                ✨ Composite ({getLoadedTlcChannels(activePlateSet.imgs, false).map((c) => (c === 'UV254' ? '254' : c === 'UV366' ? '365' : 'Vis')).join('+')}) ✓
+              </button>
             )}
           </div>
 

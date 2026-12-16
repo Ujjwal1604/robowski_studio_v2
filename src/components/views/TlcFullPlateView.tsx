@@ -3711,7 +3711,16 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
 
       {/* Plate Image Display */}
       {imgEntry?.bmp ? (
-        <div style={{ position: 'relative', display: 'inline-block', maxWidth: '100%' }}>
+        <div
+          style={{
+            position: 'relative',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            width: '100%',
+            maxWidth: '100%',
+          }}
+        >
           {pickMode && (
             <div
               style={{
@@ -3720,6 +3729,9 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
                 justifyContent: 'space-between',
                 flexWrap: 'wrap',
                 gap: '8px',
+                width: '100%',
+                maxWidth: '1200px',
+                boxSizing: 'border-box',
                 padding: '6px 12px',
                 background: '#831843',
                 color: '#fdf2f8',
@@ -3841,6 +3853,8 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
               alignItems: 'center',
               justifyContent: 'center',
               flexWrap: 'wrap',
+              width: '100%',
+              maxWidth: '1200px',
               marginTop: '8px',
               fontSize: '11px',
               color: 'var(--mut)',
@@ -3906,6 +3920,7 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
                 justifyContent: 'center',
                 flexWrap: 'wrap',
                 gap: '6px',
+                maxWidth: '1200px',
                 marginTop: '8px',
                 padding: '6px 10px',
                 borderRadius: '8px',

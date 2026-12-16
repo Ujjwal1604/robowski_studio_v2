@@ -2780,9 +2780,216 @@ export function findSpots(profile: number[], o: TlcProfileOptions): TlcSpot[] {
 }
 
 // Get effective spots for a lane: prioritizes user-adjusted/manual custom spots over auto-detected spots
-export function getEffectiveLaneSpots(lane: TlcLane, autoSpots: TlcSpot[]): TlcSpot[] {
+/** One channel's lane trace, enough to measure a spot on it. */
+export interface SpotMeasureTrace {
+  profile: number[];
+  sign: number;
+  origin: number;
+  front: number;
+  radius?: number;
+}
+
+/**
+ * Builds the measuring traces for a lane from per-channel profiles (the same profiles the
+ * spot finder used), so hand-marked spots can be measured on them.
+ */
+export function spotMeasureTraces(
+  profiles: Partial<Record<TlcChannelKey, number[]>>,
+  origin: number,
+  front: number,
+  radius?: number | null
+): SpotMeasureTrace[] {
+  const out: SpotMeasureTrace[] = [];
+  for (const ch of Object.keys(profiles) as TlcChannelKey[]) {
+    const p = profiles[ch];
+    if (p && p.length >= 10) {
+      out.push({ profile: p, sign: TLC_SIGNAL[ch]?.sign ?? -1, origin, front, radius: radius ?? undefined });
+    }
+  }
+  return out;
+}
+
+/**
+ * Measures how dark a spot really is at a given lane position, on the same background-
+ * removed trace the densitogram shows: strength = peak height relative to the tallest point
+ * of the lane (0..1), areaPct = its valley-to-valley area as % of the whole lane.
+ * Across several channels the clearest one wins (largest strength).
+ */
+export function measureSpotOnTraces(
+  pos: number,
+  neighbourPositions: number[],
+  traces: SpotMeasureTrace[]
+): { strength: number; areaPct: number } | null {
+  let best: { strength: number; areaPct: number } | null = null;
+  for (const t of traces) {
+    const n = t.profile.length;
+    if (n < 10 || !(t.front > t.origin)) continue;
+    const { rawSig, chromLo, chromHi } = buildDensitogramSignal(t.profile, {
+      sign: t.sign,
+      origin: t.origin,
+      front: t.front,
+    });
+    let sigMax = 0;
+    let total = 0;
+    for (let k = chromLo; k <= chromHi; k++) {
+      const v = rawSig[k] ?? 0;
+      if (v > sigMax) sigMax = v;
+      if (v > 0) total += v;
+    }
+    if (sigMax <= 0 || total <= 0) continue;
+
+    // Peak near the marked position (hand marks are rarely pixel-exact).
+    const reach = Math.max(3, Math.round((t.radius ?? 24) * 0.35));
+    const p0 = Math.max(chromLo, Math.min(chromHi, Math.round(pos)));
+    let peakPos = p0;
+    let peak = rawSig[p0] ?? 0;
+    for (let k = Math.max(chromLo, p0 - reach); k <= Math.min(chromHi, p0 + reach); k++) {
+      if ((rawSig[k] ?? 0) > peak) {
+        peak = rawSig[k] ?? 0;
+        peakPos = k;
+      }
+    }
+    if (peak <= 0) {
+      const empty = { strength: 0.02, areaPct: 1 };
+      if (!best) best = empty;
+      continue;
+    }
+
+    // Valley-bounded extent: stop at 10% of the peak or at the lowest point towards a neighbour.
+    const lowerNeighbour = Math.max(chromLo, ...neighbourPositions.filter((q) => q < peakPos));
+    const upperNeighbour = Math.min(chromHi, ...neighbourPositions.filter((q) => q > peakPos));
+    const valley = (from: number, to: number) => {
+      let at = from;
+      let vMin = Infinity;
+      const step = to >= from ? 1 : -1;
+      for (let k = from; step > 0 ? k <= to : k >= to; k += step) {
+        if ((rawSig[k] ?? 0) < vMin) {
+          vMin = rawSig[k] ?? 0;
+          at = k;
+        }
+      }
+      return at;
+    };
+    const leftStop = valley(peakPos, Math.round(lowerNeighbour));
+    const rightStop = valley(peakPos, Math.round(upperNeighbour));
+    const cut = peak * 0.1;
+    let lb = peakPos;
+    while (lb > leftStop && (rawSig[lb] ?? 0) > cut) lb--;
+    let rb = peakPos;
+    while (rb < rightStop && (rawSig[rb] ?? 0) > cut) rb++;
+    let area = 0;
+    for (let k = lb; k <= rb; k++) area += Math.max(0, rawSig[k] ?? 0);
+
+    const m = {
+      strength: +Math.min(1, Math.max(0.02, peak / sigMax)).toFixed(3),
+      areaPct: Math.max(1, Math.min(100, Math.round((area / total) * 100))),
+    };
+    if (!best || m.strength > best.strength) best = m;
+  }
+  return best;
+}
+
+/**
+ * The background-removed densitogram signal of each channel (spots positive), as the lane
+ * view shows it, for checks that need to look along the lane.
+ */
+export function laneSignalsForCheck(
+  traces: SpotMeasureTrace[]
+): Array<{ sig: number[]; lo: number; hi: number; max: number; radius: number; clipped: boolean[]; noise: number }> {
+  const out: Array<{ sig: number[]; lo: number; hi: number; max: number; radius: number; clipped: boolean[]; noise: number }> = [];
+  for (const t of traces) {
+    if (t.profile.length < 10 || !(t.front > t.origin)) continue;
+    const { rawSig, chromLo, chromHi } = buildDensitogramSignal(t.profile, {
+      sign: t.sign,
+      origin: t.origin,
+      front: t.front,
+    });
+    let max = 0;
+    for (let k = chromLo; k <= chromHi; k++) max = Math.max(max, rawSig[k] ?? 0);
+    // Over-exposed stretches (the photo is flat at its brightest or darkest value): their edges
+    // look like bumps after background removal, so checks should not trust them.
+    let pMax = -Infinity;
+    let pMin = Infinity;
+    for (const v of t.profile) {
+      if (v > pMax) pMax = v;
+      if (v < pMin) pMin = v;
+    }
+    // Only runs of at least 6 neighbouring samples pinned at the extreme count.
+    const atEdge = t.profile.map((v) => v >= pMax - 0.5 || v <= pMin + 0.5);
+    const clipped = new Array<boolean>(t.profile.length).fill(false);
+    for (let k = 0; k < atEdge.length; ) {
+      if (!atEdge[k]) {
+        k++;
+        continue;
+      }
+      let e = k;
+      while (e + 1 < atEdge.length && atEdge[e + 1]) e++;
+      if (e - k + 1 >= 6) for (let q = k; q <= e; q++) clipped[q] = true;
+      k = e + 1;
+    }
+    // Pixel-to-pixel noise of the photo profile itself (robust): the cleaned signal is often
+    // exactly zero between spots, which would make any blip look significant.
+    const diffs: number[] = [];
+    for (let k = chromLo + 1; k <= chromHi; k++) diffs.push(Math.abs((t.profile[k] ?? 0) - (t.profile[k - 1] ?? 0)));
+    diffs.sort((x, y) => x - y);
+    const noise = diffs.length ? Math.max(1e-6, (diffs[Math.floor(diffs.length / 2)] * 1.4826) / Math.SQRT2) : 1;
+    if (max > 0) out.push({ sig: rawSig, lo: chromLo, hi: chromHi, max, radius: t.radius ?? 24, clipped, noise });
+  }
+  return out;
+}
+
+/** Rf spacing of exported lane traces (101 points from Rf 0.00 to 1.00). */
+export const LANE_TRACE_RF_STEP = 0.01;
+
+/**
+ * The lane's densitogram (background removed, spots positive) resampled onto a fixed Rf grid
+ * from 0 to 1, for export. Lets two plates be compared lane-by-lane without anyone — person
+ * or program — having to decide where the spots are.
+ */
+export function laneTraceOnRfGrid(
+  profile: number[],
+  sign: number,
+  origin: number,
+  front: number,
+  step: number = LANE_TRACE_RF_STEP
+): number[] | null {
+  const n = profile.length;
+  if (n < 10 || !(front > origin + 5)) return null;
+  const { rawSig } = buildDensitogramSignal(profile, { sign, origin, front });
+  const span = front - origin;
+  const count = Math.round(1 / step) + 1;
+  const out = new Array<number>(count);
+  for (let i = 0; i < count; i++) {
+    const x = origin + i * step * span;
+    const k = Math.max(0, Math.min(n - 1, Math.floor(x)));
+    const k2 = Math.min(n - 1, k + 1);
+    const f = Math.max(0, Math.min(1, x - k));
+    const v = (rawSig[k] ?? 0) * (1 - f) + (rawSig[k2] ?? 0) * f;
+    out[i] = Math.round(v * 10) / 10;
+  }
+  return out;
+}
+
+/**
+ * The spots to use for a lane: the user's own list when they have edited it, else the
+ * automatic ones. Hand-marked spots (and auto spots the user dragged) are measured on the
+ * lane traces when given, so a faint spot marked by hand counts as faint — instead of a
+ * fixed made-up darkness.
+ */
+export function getEffectiveLaneSpots(
+  lane: TlcLane,
+  autoSpots: TlcSpot[],
+  measureOn?: SpotMeasureTrace[]
+): TlcSpot[] {
   if (lane.customSpots !== undefined && Array.isArray(lane.customSpots)) {
-    return lane.customSpots;
+    if (!measureOn || !measureOn.length) return lane.customSpots;
+    const all = lane.customSpots;
+    return all.map((sp) => {
+      if (sp.source !== 'manual' && sp.source !== 'adjusted') return sp;
+      const others = all.filter((o) => o !== sp).map((o) => o.pos);
+      const m = measureSpotOnTraces(sp.pos, others, measureOn);
+      return m ? { ...sp, strength: m.strength, areaPct: m.areaPct } : sp;
+    });
   }
   return autoSpots;
 }
@@ -5605,9 +5812,11 @@ export function exportTlcAnalysisCsv(options: TlcAnalysisExportOptions): string 
     frontPx: number;
     spanPx: number;
     spots: TlcSpot[];
+    trace: number[] | null;
   }> = [];
 
   let maxSpotsCount = 0;
+  let anyTrace = false;
 
   for (const s of targetSets) {
     if (!s.cfg) continue;
@@ -5632,6 +5841,9 @@ export function exportTlcAnalysisCsv(options: TlcAnalysisExportOptions): string 
         if (spots.length > maxSpotsCount) {
           maxSpotsCount = spots.length;
         }
+        const prof = getProfile ? getProfile(s, ch, l) : null;
+        const trace = prof ? laneTraceOnRfGrid(prof, TLC_SIGNAL[ch].sign, originPx, frontPx) : null;
+        if (trace) anyTrace = true;
 
         const concs: Record<string, string | number> = {};
         codes.forEach((c) => {
@@ -5652,6 +5864,7 @@ export function exportTlcAnalysisCsv(options: TlcAnalysisExportOptions): string 
           frontPx,
           spanPx,
           spots,
+          trace,
         });
       }
     }
@@ -5679,7 +5892,12 @@ export function exportTlcAnalysisCsv(options: TlcAnalysisExportOptions): string 
   ];
 
   for (let n = 1; n <= spotColsCount; n++) {
-    head.push(`rf_${n}`, `strength_${n}`, `area_pct_${n}`, `pos_px_${n}`);
+    head.push(`rf_${n}`, `strength_${n}`, `area_pct_${n}`, `pos_px_${n}`, `source_${n}`);
+  }
+  // Lane trace (densitogram) on a fixed Rf grid: trace_rf_000 = Rf 0.00 … trace_rf_100 = Rf 1.00
+  const traceCount = Math.round(1 / LANE_TRACE_RF_STEP) + 1;
+  if (anyTrace) {
+    for (let i = 0; i < traceCount; i++) head.push(`trace_rf_${String(i).padStart(3, '0')}`);
   }
 
   const csvRows: string[][] = [head];
@@ -5717,11 +5935,15 @@ export function exportTlcAnalysisCsv(options: TlcAnalysisExportOptions): string 
           +sp.rf.toFixed(3),
           +sp.strength.toFixed(2),
           sp.areaPct != null ? sp.areaPct : '',
-          Math.round(sp.pos)
+          Math.round(sp.pos),
+          sp.source || 'auto'
         );
       } else {
-        rowCells.push('', '', '', '');
+        rowCells.push('', '', '', '', '');
       }
+    }
+    if (anyTrace) {
+      for (let i = 0; i < traceCount; i++) rowCells.push(item.trace ? item.trace[i] : '');
     }
 
     csvRows.push(rowCells.map((v) => (v === null || v === undefined ? '' : String(v))));
@@ -5804,7 +6026,10 @@ export function exportTlcAnalysisJson(options: TlcAnalysisExportOptions): string
               deltaRf = +(sortedByRf[sortedByRf.length - 1].rf - sortedByRf[0].rf).toFixed(3);
             }
 
+            const prof = getProfile ? getProfile(s, ch, l) : null;
+            const traceValues = prof ? laneTraceOnRfGrid(prof, TLC_SIGNAL[ch].sign, originPx, frontPx) : null;
             channelsData[ch] = {
+              ...(traceValues ? { trace: { rfStep: LANE_TRACE_RF_STEP, values: traceValues } } : {}),
               channelKey: ch,
               channelLabel: TLC_SIGNAL[ch]?.label || ch,
               spotCount: spots.length,
@@ -5816,6 +6041,7 @@ export function exportTlcAnalysisJson(options: TlcAnalysisExportOptions): string
                 strength: +sp.strength.toFixed(2),
                 areaPct: sp.areaPct != null ? sp.areaPct : undefined,
                 label: sp.label,
+                source: sp.source || 'auto',
               })),
             };
           });

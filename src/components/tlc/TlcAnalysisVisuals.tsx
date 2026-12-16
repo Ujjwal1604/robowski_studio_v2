@@ -5,6 +5,7 @@ import type { InteractiveChartSpec } from '../../utils/chartExport';
 import {
   compareTwoLanes,
   synthesizeDensitogram,
+  measuredLaneTrace,
   type AnalyzedLane,
   type ClassifiedSpot,
   type PlateAnalysisResult,
@@ -12,6 +13,7 @@ import {
   type RfCluster,
   type SpotRole,
   type TlcChannelNorm,
+  type TlcChannelViewMode,
   type WellPlateDiff,
 } from '../../engine/tlcAnalysisPipeline';
 
@@ -923,6 +925,10 @@ interface LaneComparatorProps {
   onUnpinKey: (key: string) => void;
   onClearPins: () => void;
   onQuickAddBand: (rf: number, role: 'sm' | 'target') => void;
+  /** Channel(s) the measured traces are drawn from. */
+  channelMode?: TlcChannelViewMode;
+  /** Optional line-up of one plate (Plate B) onto the other's Rf scale. */
+  lineUp?: { datasetId: string; map: (rf: number, laneId: number) => number } | null;
 }
 
 export const LaneComparatorStage: React.FC<LaneComparatorProps> = ({
@@ -936,8 +942,12 @@ export const LaneComparatorStage: React.FC<LaneComparatorProps> = ({
   onUnpinKey,
   onClearPins,
   onQuickAddBand,
+  channelMode = 'merged',
+  lineUp = null,
 }) => {
   const [hoverRf, setHoverRf] = useState<number | null>(null);
+  const [traceSource, setTraceSource] = useState<'measured' | 'spots'>('measured');
+  const [lineUpOn, setLineUpOn] = useState(true);
   const stripSvgRef = useRef<SVGSVGElement | null>(null);
   const densiSvgRef = useRef<SVGSVGElement | null>(null);
 
@@ -952,12 +962,21 @@ export const LaneComparatorStage: React.FC<LaneComparatorProps> = ({
     return auto;
   }, [pinnedSlots, selectedSlot, compareSameWellSlot]);
 
+  const allMeasured = displaySlots.length > 0 && displaySlots.every((s) => !!s.analyzed.lane.traceByChannel);
+  const showMeasured = traceSource === 'measured' && allMeasured;
+  const canLineUp = !!lineUp && displaySlots.some((s) => s.datasetId === lineUp.datasetId);
   const densitograms = useMemo(() => {
-    return displaySlots.map((slot) => ({
-      slot,
-      trace: synthesizeDensitogram(slot.analyzed.spots, 201),
-    }));
-  }, [displaySlots]);
+    return displaySlots.map((slot) => {
+      const shift = (rf: number) =>
+        canLineUp && lineUpOn && lineUp && slot.datasetId === lineUp.datasetId
+          ? lineUp.map(rf, slot.analyzed.lane.laneId)
+          : rf;
+      const m = showMeasured ? measuredLaneTrace(slot.analyzed.lane, channelMode) : null;
+      if (m) return { slot, trace: { rfGrid: m.rfGrid.map(shift), total: m.values } };
+      const syn = synthesizeDensitogram(slot.analyzed.spots, 201);
+      return { slot, trace: { rfGrid: syn.rfGrid.map(shift), total: syn.total } };
+    });
+  }, [displaySlots, showMeasured, channelMode, canLineUp, lineUpOn, lineUp]);
 
   const pairwise = useMemo(() => {
     if (displaySlots.length < 2) return [];
@@ -1026,7 +1045,7 @@ export const LaneComparatorStage: React.FC<LaneComparatorProps> = ({
       >
         <div>
           <div style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--fg)' }}>
-            Lane-to-Lane Comparator &amp; Reconstructed Densitogram
+            Lane-to-Lane Comparator &amp; {showMeasured ? 'Measured' : 'Reconstructed'} Densitogram
           </div>
           <div style={{ fontSize: 11.5, color: 'var(--mut)' }}>
             {pinnedSlots.length > 0
@@ -1036,6 +1055,28 @@ export const LaneComparatorStage: React.FC<LaneComparatorProps> = ({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          {allMeasured && (
+            <div
+              className="seg sm"
+              title="Measured: the lane's real densitogram from the photo (in the export). From spots: a smooth curve drawn from the picked spot list."
+            >
+              <button type="button" className={showMeasured ? 'on' : ''} onClick={() => setTraceSource('measured')}>
+                Measured
+              </button>
+              <button type="button" className={!showMeasured ? 'on' : ''} onClick={() => setTraceSource('spots')}>
+                From spots
+              </button>
+            </div>
+          )}
+          {canLineUp && (
+            <label
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5, color: 'var(--fg2)' }}
+              title="Shift Plate B's lanes onto Plate A's Rf scale using the plate line-up"
+            >
+              <input type="checkbox" checked={lineUpOn} onChange={(e) => setLineUpOn(e.target.checked)} />
+              Line up Plate B
+            </label>
+          )}
           {selectedSlot && !isSelectedPinned && pinnedSlots.length < 6 && (
             <button
               type="button"

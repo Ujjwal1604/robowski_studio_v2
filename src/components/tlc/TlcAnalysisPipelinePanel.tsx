@@ -10,6 +10,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { TlcReproFiguresCard } from './TlcReproFiguresCard';
 import {
   analyzeTlcDataset,
   buildDemoReplicateTlcDatasets,
@@ -26,6 +27,7 @@ import {
   type TlcChannelViewMode,
   type TlcPlateDataset,
   type WellOutcome,
+  lineUpRfForLane,
 } from '../../engine/tlcAnalysisPipeline';
 import {
   LaneComparatorStage,
@@ -138,13 +140,25 @@ export const TlcAnalysisPipelinePanel: React.FC = () => {
 
   const reproReport = useMemo(() => {
     if (!analysisA || !analysisB) return null;
-    return evaluatePlateReproducibility(analysisA, analysisB, rfTolerance);
-  }, [analysisA, analysisB, rfTolerance]);
+    return evaluatePlateReproducibility(analysisA, analysisB, rfTolerance, channelMode);
+  }, [analysisA, analysisB, rfTolerance, channelMode]);
+
+  // Lane comparator: draw Plate B's lanes on Plate A's Rf scale using the plate line-up.
+  const comparatorLineUp = useMemo(
+    () =>
+      reproReport && reproReport.alignment.some((al) => al.applied)
+        ? {
+            datasetId: reproReport.datasetIdB,
+            map: (rf: number, laneId: number) => lineUpRfForLane(reproReport, laneId, rf),
+          }
+        : null,
+    [reproReport]
+  );
 
   const multiPlateMatrix = useMemo(() => {
     if (allAnalyses.length < 2) return [];
-    return buildPlateReproducibilityMatrix(allAnalyses, rfTolerance);
-  }, [allAnalyses, rfTolerance]);
+    return buildPlateReproducibilityMatrix(allAnalyses, rfTolerance, channelMode);
+  }, [allAnalyses, rfTolerance, channelMode]);
 
   // Filtered and sorted lanes for Virtual TLC Plate
   const visibleLanes = useMemo<AnalyzedLane[]>(() => {
@@ -980,6 +994,17 @@ export const TlcAnalysisPipelinePanel: React.FC = () => {
               onSelectPair={handleSelectMatrixPair}
             />
 
+            {/* 2b. Figures for slides (static PNG/SVG + interactive HTML) */}
+            {analysisA && analysisB && (
+              <TlcReproFiguresCard
+                report={reproReport}
+                analysisA={analysisA}
+                analysisB={analysisB}
+                channelMode={channelMode}
+                selectedContainerId={selectedContainerId}
+              />
+            )}
+
             {/* 3. Asymmetric Split: Left 54-Well Repro Matrix (w/ Row & Col Marginals) | Right Paired Lane Comparator */}
             <div
               style={{
@@ -1011,6 +1036,8 @@ export const TlcAnalysisPipelinePanel: React.FC = () => {
                   setPinnedRefs((prev) => prev.filter((p) => `${p.datasetId}:${p.containerId}` !== key))
                 }
                 onClearPins={() => setPinnedRefs([])}
+                channelMode={channelMode}
+                lineUp={comparatorLineUp}
                 onQuickAddBand={(rf, role) => {
                   handleAddReferenceBand(rf, role);
                   toast(`Added ${role === 'sm' ? 'SM' : 'Target'} reference band at Rf ${rf.toFixed(2)}.`);
@@ -1362,6 +1389,7 @@ export const TlcAnalysisPipelinePanel: React.FC = () => {
                 setPinnedRefs((prev) => prev.filter((p) => `${p.datasetId}:${p.containerId}` !== key))
               }
               onClearPins={() => setPinnedRefs([])}
+              channelMode={channelMode}
               onQuickAddBand={(rf, role) => {
                 handleAddReferenceBand(rf, role);
                 toast(`Added ${role === 'sm' ? 'SM' : 'Target'} reference band at Rf ${rf.toFixed(2)}.`);

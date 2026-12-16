@@ -10,6 +10,7 @@ import {
   getChannelHistogram,
   getChannelFrontBandProfile,
   getEffectiveLaneSpots,
+  spotMeasureTraces,
   getLane2dMetrics,
   tlcHalf,
   laneMatrix,
@@ -96,7 +97,7 @@ export const CompareLaneThumb: React.FC<CompareLaneThumbProps> = ({
       detectorMode: tlcSet.spotDetectorMode,
       minSpotWidthFrac: tlcSet.minSpotWidthFrac,
     });
-    const spots = getEffectiveLaneSpots(lane, autoSpots);
+    const spots = getEffectiveLaneSpots(lane, autoSpots, spotMeasureTraces(profiles, origin, front, lane.spotRadius));
     return { origin, front, spots };
   }, [tlcSet, lane, availableChannels, activeMode]);
 

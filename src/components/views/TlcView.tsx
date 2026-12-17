@@ -65,6 +65,7 @@ import {
   createDemoTlcDataSet,
   exportLaneConfigCsv,
   getEffectiveLaneSpots,
+  spotMeasureTraces,
   renderFalseColorLane,
   pruneLaneProfileCaches,
   getTlcPlateSlice,
@@ -98,6 +99,8 @@ import {
 } from '../../types';
 import { putTlcImage, getTlcImage, deleteTlcSetImages, deleteAllSetImages, getAllSetImages } from '../../context/tlcStorage';
 import { detectLanesFromChannels, laneConfigFromDetection } from '../../engine/tlcLaneDetect';
+import { spotsFromExportFile } from '../../engine/tlcSpotImport';
+import { checkSpotConsistency, type ConsistencyIssue, type ConsistencyLaneInput } from '../../engine/tlcSpotConsistency';
 import { fetchAiTlcVisionQc, TlcVisionQcResult, TlcVisionQcLaneSummary } from '../../services/aiService';
 import { TlcFullPlateView } from './TlcFullPlateView';
 import { parseWellQuery } from '../ui/CommandPalette';
@@ -613,6 +616,8 @@ export const TlcView: React.FC = () => {
   }>({});
 
   const fileCsvRef = useRef<HTMLInputElement>(null);
+  const spotImportRef = useRef<HTMLInputElement>(null);
+  const [consistencyIssues, setConsistencyIssues] = useState<ConsistencyIssue[] | null>(null);
   const fileImgRef = useRef<HTMLInputElement>(null);
   const fileBlankRef = useRef<HTMLInputElement>(null);
   const filePreRunRef = useRef<HTMLInputElement>(null);
@@ -1144,6 +1149,141 @@ export const TlcView: React.FC = () => {
       }));
       return next;
     });
+  };
+
+  // Put the spots from an earlier TLC analysis export (CSV/JSON) back on this plate.
+  const handleImportSpotsFromExport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const cfg = activePlateSet.cfg;
+    if (!cfg) {
+      toast('Set up the lanes for this plate first (Auto-detect lanes), then load the spots.');
+      return;
+    }
+    try {
+      const text = await file.text();
+      const prof = (st: TlcSet, k: TlcChannelKey, ln: TlcLane) => extractLaneProfile(st, k, ln, coreFraction);
+      const res = spotsFromExportFile(
+        file.name,
+        text,
+        (laneId) => {
+          const ln = cfg.lanes.find((l) => l.id === laneId);
+          if (!ln) return null;
+          return { origin: tlcOrigin(activePlateSet, ln, prof), front: tlcFront(activePlateSet, ln, prof) };
+        },
+        { setName: currentSet.name, plateNumber: plate + 1 }
+      );
+      if (!res.lanes.length) {
+        toast(`No lanes in ${file.name} match this plate's lanes.`);
+        return;
+      }
+      const byLane = new Map(res.lanes.map((l) => [l.laneId, l.spots]));
+      handleSnapshotHistory();
+      setSets((prev) => {
+        const next = [...prev];
+        if (!next[cur]) return next;
+        next[cur] = updateTlcPlateSlice(next[cur], plate, (slice) => {
+          if (!slice.cfg) return {};
+          return {
+            cfg: {
+              ...slice.cfg,
+              lanes: slice.cfg.lanes.map((l) => (byLane.has(l.id) ? { ...l, customSpots: byLane.get(l.id) } : l)),
+            },
+          };
+        });
+        return next;
+      });
+      const shift = res.medianOriginShiftPx;
+      toast(
+        `Loaded ${res.spotCount} spots (${res.handMarkedCount} marked by hand) into ${res.lanes.length} lanes from ${file.name}` +
+          (res.skippedLanes ? `; ${res.skippedLanes} lanes not on this plate were skipped` : '') +
+          '. Ctrl+Z to undo.' +
+          (shift != null && shift > 25
+            ? ` Note: the origin line is ${Math.round(shift)} px away from where it was in that export. Check that this is the same photo.`
+            : '')
+      );
+    } catch (err: any) {
+      toast('Could not load spots: ' + (err?.message || err));
+    }
+  };
+
+  // Lane geometry the consistency check and its fixes need (shown Rf <-> lane pixels).
+  const laneCheckInput = (lane: TlcLane): ConsistencyLaneInput & { origin: number; span: number } => {
+    const set = activePlateSet;
+    const get = (st: TlcSet, k: TlcChannelKey, ln: TlcLane) => extractLaneProfile(st, k, ln, coreFraction);
+    const origin = tlcOrigin(set, lane, get);
+    const front = tlcFront(set, lane, get);
+    const span = Math.max(1, front - origin);
+    const profiles: Partial<Record<TlcChannelKey, number[]>> = {};
+    for (const ch of getLoadedTlcChannels(set.imgs, false)) {
+      const p = get(set, ch, lane);
+      if (p && p.length >= 10) profiles[ch] = p;
+    }
+    const half = tlcHalf(lane);
+    const setting = edgeSettingFor(set, half);
+    const fit = setting.mode === 'off' ? null : getEdgeFits(set)[half] || null;
+    const on = setting.mode !== 'off' && edgeActive(fit, setting);
+    const g = on ? edgeGain(fit, lane.x0, setting.strength) || 1 : 1;
+    const o = on ? edgeOffset(fit, lane.x0, setting.strength) : 0;
+    return {
+      laneId: lane.id,
+      half,
+      spots: getCompositeSpotsForLane(set, lane) || [],
+      traces: spotMeasureTraces(profiles, origin, front, lane.spotRadius || 24),
+      rfToPos: (rf) => origin + (rf * g + o) * span,
+      posToRf: (pos) => ((pos - origin) / span - o) / g,
+      origin,
+      span,
+    };
+  };
+
+  const handleCheckSpotConsistency = () => {
+    const cfg = activePlateSet.cfg;
+    if (!cfg) return;
+    if (!getLoadedTlcChannels(activePlateSet.imgs, false).length) {
+      toast('Load the plate photos first: the check compares your spots with the photo.');
+      return;
+    }
+    const lanes = cfg.lanes.filter((l) => l.id >= 0 && l.id < 54).map(laneCheckInput);
+    const issues = checkSpotConsistency(lanes);
+    setConsistencyIssues(issues);
+    toast(
+      issues.length
+        ? `Found ${issues.length} place${issues.length === 1 ? '' : 's'} where the spot picking differs from the rest of the plate.`
+        : 'Spot picking looks consistent across the plate.'
+    );
+  };
+
+  // Apply the suggested fix for one consistency issue (Ctrl+Z undoes it).
+  const handleFixConsistencyIssue = (issue: ConsistencyIssue) => {
+    const lane = activePlateSet.cfg?.lanes.find((l) => l.id === issue.laneId);
+    if (!lane) return;
+    const geo = laneCheckInput(lane);
+    // Stored spots keep the Rf before edge correction (it is applied again when shown).
+    const base: TlcSpot[] =
+      lane.customSpots !== undefined
+        ? lane.customSpots.map((sp) => ({ ...sp }))
+        : geo.spots.map((sp) => ({ ...sp, rf: sp.rfRaw ?? sp.rf }));
+    let next = base;
+    if (issue.kind === 'missed') {
+      const rf = +((issue.pos - geo.origin) / geo.span).toFixed(3);
+      const moving = issue.movePos !== undefined ? base.find((sp) => Math.abs(sp.pos - issue.movePos!) <= 1) : undefined;
+      next = moving
+        ? base.map((sp) => (sp === moving ? { ...sp, pos: issue.pos, rf, rfRaw: rf, source: 'adjusted' as const } : sp))
+        : [...base, { pos: issue.pos, rf, rfRaw: rf, strength: 0.5, areaPct: 20, source: 'manual' as const }];
+    } else if (issue.kind === 'empty') {
+      next = base.filter((sp) => Math.abs(sp.pos - issue.pos) > 1);
+    } else if (issue.kind === 'split' && issue.pairPos) {
+      const pair = base.filter((sp) => issue.pairPos!.some((q) => Math.abs(sp.pos - q) <= 1));
+      if (pair.length === 2) {
+        const keep = pair[0].strength >= pair[1].strength ? pair[0] : pair[1];
+        next = base.filter((sp) => !pair.includes(sp)).concat([{ ...keep, source: 'adjusted' as const }]);
+      }
+    }
+    next.sort((a, b) => a.pos - b.pos);
+    handleUpdateLane(issue.laneId, { customSpots: next }, true);
+    setConsistencyIssues((prev) => (prev ? prev.filter((i) => i !== issue) : prev));
   };
 
   // Load Lane Config CSV (scoped to active plate)
@@ -1798,7 +1938,9 @@ export const TlcView: React.FC = () => {
         merged.sort((a, b) => a.pos - b.pos);
         autoSpots = merged;
       }
-      const spots = getEffectiveLaneSpots(lane, autoSpots);
+      const spots = getEffectiveLaneSpots(lane, autoSpots, [
+        { profile: d.prof, sign: d.opts.sign, origin: d.opts.origin, front: d.opts.front, radius: d.opts.radius },
+      ]);
       if (!spots.length) return spots;
       const h = tlcHalf(lane);
       const setting = edgeSettingFor(set, h);
@@ -1935,7 +2077,11 @@ export const TlcView: React.FC = () => {
         combined.sort((a, b) => a.rf - b.rf || a.pos - b.pos);
         autoSpots = combined;
       }
-      const spots = getEffectiveLaneSpots(lane, autoSpots);
+      const spots = getEffectiveLaneSpots(
+        lane,
+        autoSpots,
+        spotMeasureTraces(profiles, origin, front, lane.spotRadius || 24)
+      );
       let result: TlcSpot[] = spots;
       if (spots.length && setting.mode !== 'off' && edgeActive(edgeFitRef, setting)) {
         result = correctSpots(
@@ -2168,7 +2314,9 @@ export const TlcView: React.FC = () => {
               detectorMode: s.spotDetectorMode,
               minSpotWidthFrac: s.minSpotWidthFrac,
             });
-            const baseSpots = getEffectiveLaneSpots(l, rawDens.spots);
+            const baseSpots = getEffectiveLaneSpots(l, rawDens.spots, [
+              { profile: prof, sign: TLC_SIGNAL[k].sign, origin, front, radius: l.spotRadius || 24 },
+            ]);
             const corrSpots = isCorr ? correctSpots(baseSpots, gain, offset) : baseSpots;
             newDens[k] = { ...rawDens, spots: corrSpots };
           }
@@ -4025,6 +4173,96 @@ export const TlcView: React.FC = () => {
             style={{ display: 'none' }}
             onChange={handleLoadCsv}
           />
+
+          {hasConfig && (
+            <button
+              type="button"
+              className="btn"
+              title="Read an earlier TLC analysis export (CSV or JSON) of this plate and put all its spots back, including the ones you marked by hand"
+              onClick={() => spotImportRef.current?.click()}
+            >
+              Load Spots from Export
+            </button>
+          )}
+          <input
+            ref={spotImportRef}
+            type="file"
+            accept=".csv,.json,.tsv,.txt"
+            style={{ display: 'none' }}
+            onChange={handleImportSpotsFromExport}
+          />
+          {hasConfig && (
+            <button
+              type="button"
+              className="btn"
+              title="Look at the whole plate at once and list lanes where the spot picking differs from the rest: a clear bump skipped that you marked elsewhere, a mark on blank silica, or one broad/tailing spot marked twice"
+              onClick={handleCheckSpotConsistency}
+            >
+              Check Spot Consistency
+            </button>
+          )}
+          {consistencyIssues && (
+            <div
+              className="card"
+              style={{ flexBasis: '100%', padding: 10, marginTop: 6, maxHeight: 320, overflowY: 'auto' }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                <strong style={{ fontSize: 12.5 }}>
+                  Spot consistency: {consistencyIssues.length ? `${consistencyIssues.length} to review` : 'nothing to review'}
+                </strong>
+                <span style={{ display: 'flex', gap: 6 }}>
+                  <button type="button" className="btn sm" onClick={handleCheckSpotConsistency}>
+                    Check again
+                  </button>
+                  <button type="button" className="btn sm" onClick={() => setConsistencyIssues(null)}>
+                    Close
+                  </button>
+                </span>
+              </div>
+              {consistencyIssues.slice(0, 80).map((issue, i) => (
+                <div
+                  key={`${issue.laneId}_${issue.kind}_${issue.pos}_${i}`}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '4px 0',
+                    borderTop: i ? '1px solid var(--line2)' : undefined,
+                    fontSize: 12,
+                  }}
+                >
+                  <strong className="mono" style={{ minWidth: 30 }}>
+                    {wellLabel(containerOfLane(issue.laneId))}
+                  </strong>
+                  <span style={{ flex: 1, color: 'var(--fg2)' }}>{issue.message}</span>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => handleOpenWellModalFromPlate(containerOfLane(issue.laneId))}
+                  >
+                    Open lane
+                  </button>
+                  <button type="button" className="btn sm pri" onClick={() => handleFixConsistencyIssue(issue)}>
+                    {issue.kind === 'missed'
+                      ? issue.movePos !== undefined
+                        ? 'Move spot here'
+                        : 'Add spot'
+                      : issue.kind === 'empty'
+                        ? 'Remove spot'
+                        : 'Make one spot'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    title="Keep it as it is"
+                    onClick={() => setConsistencyIssues((prev) => (prev ? prev.filter((x) => x !== issue) : prev))}
+                  >
+                    Keep
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
 
           {hasConfig && (
             <button

@@ -16,6 +16,7 @@ import {
   tlcHalf,
   hasCompositeChannels,
   getEffectiveLaneSpots,
+  spotMeasureTraces,
   TLC_SIGNAL,
   computeFalseColorComposite,
   enhanceWhiteLightRgba,
@@ -557,6 +558,7 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
       }
 
       let autoSpots: TlcSpot[] = [];
+      let measureTraces: ReturnType<typeof spotMeasureTraces> = [];
       if (getProfile) {
         // Always detect across all loaded channels so switching UV254/UV366/White/Composite
         // changes only the background photo, never the plate's detected compound list.
@@ -579,6 +581,7 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
               if (fBg) frontBandByChannel[ch] = fBg;
             }
           }
+          measureTraces = spotMeasureTraces(profiles, oVal, fVal, l.spotRadius || 24);
           autoSpots = findMultiChannelSpots({
             profiles,
             origin: oVal,
@@ -593,7 +596,7 @@ export const TlcFullPlateView: React.FC<TlcFullPlateViewProps> = React.memo(({
           });
         }
       }
-      const baseSpots = getEffectiveLaneSpots(l, autoSpots);
+      const baseSpots = getEffectiveLaneSpots(l, autoSpots, measureTraces);
       const spots = isCorrecting ? correctSpots(baseSpots, gain, offset) : baseSpots;
       return {
         spots,

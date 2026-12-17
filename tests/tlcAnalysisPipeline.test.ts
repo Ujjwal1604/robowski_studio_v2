@@ -1,3 +1,11 @@
+import {
+  buildReproFigureData,
+  figurePeaks,
+  plateOverviewSvg,
+  reproInteractiveHtml,
+  shortPlateName,
+  wellFigureSvg,
+} from '../src/engine/tlcReproFigures';
 import { describe, expect, it } from 'vitest';
 import {
   analyzeTlcDataset,
@@ -12,6 +20,8 @@ import {
   exportTlcComparisonCsv,
   parseTlcExportFile,
   resolveLaneSpots,
+  rfEdgeWeight,
+  type TlcPlateDataset,
   synthesizeDensitogram,
 } from '../src/engine/tlcAnalysisPipeline';
 
@@ -239,3 +249,248 @@ describe('TLC Data Analysis & Visual Comparison Pipeline', () => {
   });
 });
 
+describe('plate reproducibility: line-up, origin/front weighting, spot counts', () => {
+  const opts = { channelMode: 'merged' as const, rfTolerance: 0.03, minStrength: 0.15, referenceBands: [] };
+
+  // 54-lane head-to-head plate: lanes 0–26 lower half, 27–53 upper half. Every lane carries
+  // a different but realistic set of spots so the line-up has many anchors.
+  const baseSpots = (lane: number) => {
+    const r = (k: number) => ((lane * 37 + k * 17) % 23) / 23;
+    return [
+      { rf: 0.04, strength: 0.4 }, // origin residue
+      { rf: 0.2 + 0.08 * r(1), strength: 1.0 },
+      { rf: 0.42 + 0.08 * r(2), strength: 0.7 },
+      { rf: 0.66 + 0.08 * r(3), strength: 0.8 },
+    ];
+  };
+  const makePlate = (
+    id: string,
+    spotsFor: (lane: number) => Array<{ rf: number; strength: number }>
+  ): TlcPlateDataset => ({
+    id,
+    label: id,
+    sourceFile: `${id}.csv`,
+    format: 'csv',
+    plateNumber: 1,
+    setName: 'Set 1',
+    channels: ['UV254'],
+    reagentCodes: [],
+    reagentNames: {},
+    lanes: Array.from({ length: 54 }, (_, lane) => ({
+      well: `W${lane}`,
+      containerId: lane,
+      laneId: lane,
+      reactionIndex: lane,
+      reagents: {},
+      solventUl: null,
+      originPx: 140,
+      frontPx: 1000,
+      spanPx: 860,
+      spotsByChannel: {
+        UV254: spotsFor(lane).map((s) => ({
+          rf: +Math.max(0, Math.min(1, s.rf)).toFixed(3),
+          strength: s.strength,
+          areaPct: null,
+          posPx: null,
+          channel: 'UV254' as const,
+          channels: ['UV254' as const],
+        })),
+      },
+    })),
+  });
+  // Plate B ran higher: +0.035 on the lower half, +0.02 on the upper half, plus a solvent
+  // front that is uneven from side to side (up to ±0.02 across each half).
+  const shiftFor = (lane: number) => {
+    const inUpper = lane >= 27;
+    const pos = inUpper ? (lane - 27) / 26 : lane / 26;
+    return (inUpper ? 0.02 : 0.035) + 0.02 * (pos * 2 - 1);
+  };
+  const moved = (lane: number) =>
+    baseSpots(lane).map((s) => (s.rf < 0.08 ? s : { ...s, rf: s.rf + shiftFor(lane) }));
+
+  it('gives origin and front spots less weight than mid-plate spots', () => {
+    expect(rfEdgeWeight(0.5)).toBe(1);
+    expect(rfEdgeWeight(0.15)).toBe(1);
+    expect(rfEdgeWeight(0.02)).toBeCloseTo(0.3, 5);
+    expect(rfEdgeWeight(0.98)).toBeCloseTo(0.3, 5);
+    expect(rfEdgeWeight(0.05)).toBeGreaterThan(0.3);
+    expect(rfEdgeWeight(0.05)).toBeLessThan(1);
+  });
+
+  it('lines up each half separately, including an uneven front, and calls it a shift not a failure', () => {
+    const A = analyzeTlcDataset(makePlate('A', baseSpots), opts);
+    const B = analyzeTlcDataset(makePlate('B', moved), opts);
+    const rep = evaluatePlateReproducibility(A, B, 0.03);
+    expect(rep.verdict).toBe('systematic-drift');
+    expect(rep.driftCorrectedMeanSimPct).toBeGreaterThan(95);
+    expect(rep.driftCorrectedSpotF1Pct).toBeGreaterThan(95);
+    expect(rep.divergentWellCount).toBe(0);
+    const lower = rep.alignment.find((a) => a.group === 'lower')!;
+    const upper = rep.alignment.find((a) => a.group === 'upper')!;
+    expect(lower.shiftAtMidRf).toBeCloseTo(0.035, 2);
+    expect(upper.shiftAtMidRf).toBeCloseTo(0.02, 2);
+    expect(lower.tiltSpanRf).toBeGreaterThan(0.012);
+    expect(rep.alignmentSummary).toContain('lower half');
+    expect(rep.verdictExplanation).toContain('different height');
+  });
+
+  it('does not fail a well over an extra faint spot or an extra spot on the origin/front', () => {
+    const A = analyzeTlcDataset(makePlate('A', baseSpots), opts);
+    const B = analyzeTlcDataset(
+      makePlate('B', (lane) => {
+        const s = baseSpots(lane);
+        if (lane === 5) s.push({ rf: 0.97, strength: 0.7 }); // front artefact
+        if (lane === 6) s.push({ rf: 0.31, strength: 0.18 }); // barely-there spot
+        return s;
+      }),
+      opts
+    );
+    const rep = evaluatePlateReproducibility(A, B, 0.03);
+    expect(rep.byContainerId[5].status).toBe('reproducible');
+    expect(rep.byContainerId[6].status).toBe('reproducible');
+    expect(rep.verdict).toBe('high');
+  });
+
+  it('still flags a lane with a real new spot, even after lining the plates up', () => {
+    const A = analyzeTlcDataset(makePlate('A', baseSpots), opts);
+    const B = analyzeTlcDataset(
+      makePlate('B', (lane) => {
+        const s = moved(lane);
+        if (lane === 10) s.push({ rf: 0.56 + shiftFor(lane), strength: 0.9 }); // new product
+        if (lane === 40) s.splice(2, 1); // a strong spot disappeared
+        return s;
+      }),
+      opts
+    );
+    const rep = evaluatePlateReproducibility(A, B, 0.03);
+    expect(rep.byContainerId[10].status).toBe('divergent');
+    expect(rep.byContainerId[40].status).toBe('divergent');
+    expect(rep.divergentWellCount).toBe(2);
+  });
+});
+
+
+describe('plate reproducibility from lane traces', () => {
+  const opts = { channelMode: 'merged' as const, rfTolerance: 0.03, minStrength: 0.15, referenceBands: [] };
+  const gauss = (rf: number, at: number, h: number, w = 0.025) => h * Math.exp(-((rf - at) ** 2) / (2 * w * w));
+  // A trace on the 101-point Rf grid, with a little deterministic "noise".
+  const traceOf = (peaks: Array<[number, number]>, seed: number) =>
+    Array.from({ length: 101 }, (_, i) => {
+      const rf = i / 100;
+      const noise = (((i * 7919 + seed * 104729) % 97) / 97 - 0.5) * 0.6;
+      return +(peaks.reduce((acc, [at, h]) => acc + gauss(rf, at, h), 0) + noise).toFixed(1);
+    });
+  const lanePeaks = (lane: number): Array<[number, number]> => {
+    const r = (k: number) => ((lane * 37 + k * 17) % 23) / 23;
+    return [
+      [0.2 + 0.1 * r(1), 60],
+      [0.45 + 0.1 * r(2), 35],
+      [0.7 + 0.1 * r(3), 25],
+    ];
+  };
+  const plate = (id: string, peaksFor: (lane: number) => Array<[number, number]>, seed: number): TlcPlateDataset => ({
+    id,
+    label: id,
+    sourceFile: `${id}.csv`,
+    format: 'csv',
+    plateNumber: 1,
+    setName: 'Set 1',
+    channels: ['UV254'],
+    reagentCodes: [],
+    reagentNames: {},
+    lanes: Array.from({ length: 54 }, (_, lane) => ({
+      well: `W${lane}`,
+      containerId: lane,
+      laneId: lane,
+      reactionIndex: lane,
+      reagents: {},
+      solventUl: null,
+      originPx: 140,
+      frontPx: 1000,
+      spanPx: 860,
+      // Spot lists deliberately disagree (as hand-picked lists can); traces should decide.
+      spotsByChannel: {
+        UV254: (seed % 2 ? lanePeaks(lane).slice(0, 2) : lanePeaks(lane)).map(([rf]) => ({
+          rf,
+          strength: 0.3,
+          areaPct: null,
+          posPx: null,
+          channel: 'UV254' as const,
+          channels: ['UV254' as const],
+        })),
+      },
+      traceByChannel: { UV254: traceOf(peaksFor(lane), seed + lane) },
+    })),
+  });
+
+  it('reads lane traces from an exported CSV', () => {
+    const traceHead = Array.from({ length: 101 }, (_, i) => `trace_rf_${String(i).padStart(3, '0')}`);
+    const vals = Array.from({ length: 101 }, (_, i) => (i === 40 ? 50 : 0));
+    const csv = [
+      ['plate', 'set_name', 'well', 'tlc_lane', 'channel', 'rf_1', 'strength_1', ...traceHead].join(','),
+      ['1', 'Set 1', 'A1', '0', 'UV 254 nm', '0.4', '1', ...vals].join(','),
+    ].join('\n');
+    const [ds] = parseTlcExportFile('t.csv', csv);
+    const tr = ds.lanes[0].traceByChannel?.UV254;
+    expect(tr).toHaveLength(101);
+    expect(tr![40]).toBe(50);
+    expect(tr![0]).toBe(0);
+  });
+
+  it('two plates with the same traces are highly reproducible even when the spot lists disagree', () => {
+    const A = analyzeTlcDataset(plate('A', lanePeaks, 0), opts);
+    const B = analyzeTlcDataset(plate('B', lanePeaks, 1), opts);
+    const rep = evaluatePlateReproducibility(A, B, 0.03);
+    expect(rep.traceWellCount).toBe(54);
+    expect(rep.meanTraceSimPct!).toBeGreaterThan(95);
+    expect(rep.verdict).toBe('high');
+    expect(rep.divergentWellCount).toBe(0);
+  });
+
+  it('lines traces up when plate B ran higher, and still catches a lane with a new spot', () => {
+    const shifted = (lane: number) => {
+      const d = lane >= 27 ? 0.04 : 0.025;
+      const peaks = lanePeaks(lane).map(([at, h]) => [at + d, h] as [number, number]);
+      if (lane === 12) peaks.push([0.6 + d, 55]); // new product only on plate B
+      return peaks;
+    };
+    const A = analyzeTlcDataset(plate('A', lanePeaks, 0), opts);
+    const B = analyzeTlcDataset(plate('B', shifted, 2), opts);
+    const rep = evaluatePlateReproducibility(A, B, 0.03);
+    expect(rep.meanTraceAlignedSimPct!).toBeGreaterThan(rep.meanTraceSimPct! + 3);
+    expect(rep.verdict).toBe('systematic-drift');
+    expect(rep.byContainerId[12].status).toBe('divergent');
+    expect(rep.divergentWellCount).toBe(1);
+    const upper = rep.alignment.find((a) => a.group === 'upper')!;
+    expect(upper.shiftAtMidRf).toBeCloseTo(0.04, 2);
+  });
+
+  it('builds slide figures: plate overview, single well and interactive page, with Plate B lined up', () => {
+    const shifted = (lane: number) =>
+      lanePeaks(lane).map(([at, h]) => [at + (lane >= 27 ? 0.04 : 0.025), h] as [number, number]);
+    const A = analyzeTlcDataset(plate('A', lanePeaks, 0), opts);
+    const B = analyzeTlcDataset(plate('B', shifted, 2), opts);
+    const rep = evaluatePlateReproducibility(A, B, 0.03);
+    const data = buildReproFigureData({ report: rep, analysisA: A, analysisB: B, channelMode: 'merged', nameA: 'Run 1 <a>' });
+    expect(data.wells).toHaveLength(54);
+    expect(data.nameA).toBe('Run 1 <a>');
+    // Lined-up B peaks sit on A's peaks; as photographed they do not.
+    const w = data.wells[30];
+    const pkA = figurePeaks(w.a)[0].rf;
+    const near = (c: typeof w.b) => Math.min(...figurePeaks(c).map((p) => Math.abs(p.rf - pkA)));
+    expect(near(w.b)).toBeLessThan(0.015);
+    expect(near(w.bRaw)).toBeGreaterThan(0.025);
+
+    const ov = plateOverviewSvg(data);
+    expect(ov.svg.startsWith('<svg')).toBe(true);
+    expect(ov.svg).toContain('Run 1 &lt;a&gt;');
+    expect(ov.svg).not.toContain('Run 1 <a>');
+    expect((ov.svg.match(/<rect [^>]*rx="8"/g) || []).length).toBe(54);
+    const well = wellFigureSvg(data, w.containerId)!;
+    expect(well.svg).toContain('Trace match');
+    const html = reproInteractiveHtml(data);
+    expect(html).toContain('<!DOCTYPE html>');
+    expect(html).toContain('Line up Plate B');
+    expect(shortPlateName('UJG-R0037_tlc_analysis_plate_1_2026-12-16 (Set 1)')).toBe('UJG-R0037');
+  });
+});

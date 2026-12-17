@@ -11,6 +11,7 @@ import {
   getChannelHistogram,
   getChannelFrontBandProfile,
   getEffectiveLaneSpots,
+  spotMeasureTraces,
   getLane2dMetrics,
   tlcHalf,
   laneMatrix,
@@ -159,7 +160,11 @@ export const WellTlcPreview: React.FC<WellTlcPreviewProps> = ({
       detectorMode: tlcSet.spotDetectorMode,
       minSpotWidthFrac: tlcSet.minSpotWidthFrac,
     });
-    const effectiveSpots = getEffectiveLaneSpots(lane, multiSpots);
+    const effectiveSpots = getEffectiveLaneSpots(
+      lane,
+      multiSpots,
+      spotMeasureTraces(profiles, origin, front, lane.spotRadius)
+    );
 
     return {
       traceKey,

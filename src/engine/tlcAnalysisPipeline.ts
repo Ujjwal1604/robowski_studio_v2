@@ -15,6 +15,8 @@ export interface PipelineSpot {
   channel: TlcChannelNorm;
   channels: TlcChannelNorm[];
   label?: string;
+  /** How the spot was picked in the TLC Map, when the export says so. */
+  source?: 'auto' | 'adjusted' | 'manual';
 }
 
 export interface PipelineLane {
@@ -28,6 +30,11 @@ export interface PipelineLane {
   frontPx: number | null;
   spanPx: number | null;
   spotsByChannel: Partial<Record<TlcChannelNorm, PipelineSpot[]>>;
+  /**
+   * Lane densitogram per channel on an even Rf grid (index i ↔ Rf i·step, step = 0.01),
+   * background removed so spots are positive. Present in exports made by newer versions.
+   */
+  traceByChannel?: Partial<Record<TlcChannelNorm, number[]>>;
 }
 
 export interface TlcPlateDataset {
@@ -231,6 +238,32 @@ export function parseTlcExportFile(fileName: string, content: string): TlcPlateD
   return parseTlcCsvExport(fileName, trimmed);
 }
 
+/** Standard trace grid: 101 points, Rf 0.00 … 1.00. */
+export const TRACE_POINTS = 101;
+
+function readSpotSource(v: unknown): PipelineSpot['source'] {
+  const t = String(v ?? '').trim().toLowerCase();
+  return t === 'manual' || t === 'adjusted' || t === 'auto' ? t : undefined;
+}
+
+/** Reads an exported lane trace and puts it on the standard 101-point Rf grid. */
+function readTraceValues(raw: unknown, rfStep: number | null): number[] | null {
+  if (!Array.isArray(raw) || raw.length < 11) return null;
+  const vals = raw.map((v) => (typeof v === 'number' ? v : toFiniteNum(v)));
+  if (vals.some((v) => v == null || !Number.isFinite(v as number))) return null;
+  const src = vals as number[];
+  const step = rfStep && rfStep > 0 ? rfStep : 1 / (src.length - 1);
+  const out = new Array<number>(TRACE_POINTS);
+  for (let i = 0; i < TRACE_POINTS; i += 1) {
+    const x = i / (TRACE_POINTS - 1) / step;
+    const k = Math.max(0, Math.min(src.length - 1, Math.floor(x)));
+    const k2 = Math.min(src.length - 1, k + 1);
+    const f = Math.max(0, Math.min(1, x - k));
+    out[i] = src[k] * (1 - f) + src[k2] * f;
+  }
+  return out;
+}
+
 function parseTlcJsonExport(fileName: string, text: string): TlcPlateDataset[] {
   let raw: any;
   try {
@@ -294,10 +327,13 @@ function parseTlcJsonExport(fileName: string, text: string): TlcPlateDataset[] {
       }
 
       const spotsByChannel: Partial<Record<TlcChannelNorm, PipelineSpot[]>> = {};
+      const traceByChannel: Partial<Record<TlcChannelNorm, number[]>> = {};
       if (lObj?.channels && typeof lObj.channels === 'object') {
         for (const [chKey, chVal] of Object.entries(lObj.channels as Record<string, any>)) {
           const normCh = normalizeTlcChannel(chVal?.channelKey || chVal?.channelLabel || chKey);
           channelSet.add(normCh);
+          const tr = readTraceValues(chVal?.trace?.values, toFiniteNum(chVal?.trace?.rfStep));
+          if (tr) traceByChannel[normCh] = tr;
           const rawSpots = Array.isArray(chVal?.spots) ? chVal.spots : [];
           spotsByChannel[normCh] = rawSpots
             .map((sp: any) => {
@@ -311,6 +347,7 @@ function parseTlcJsonExport(fileName: string, text: string): TlcPlateDataset[] {
                 channel: normCh,
                 channels: [normCh],
                 label: sp?.label ? String(sp.label) : undefined,
+                source: readSpotSource(sp?.source),
               } as PipelineSpot;
             })
             .filter(Boolean) as PipelineSpot[];
@@ -330,6 +367,7 @@ function parseTlcJsonExport(fileName: string, text: string): TlcPlateDataset[] {
               channel: normCh,
               channels: [normCh],
               label: sp?.label ? String(sp.label) : undefined,
+              source: readSpotSource(sp?.source),
             } as PipelineSpot;
           })
           .filter(Boolean) as PipelineSpot[];
@@ -346,6 +384,7 @@ function parseTlcJsonExport(fileName: string, text: string): TlcPlateDataset[] {
         frontPx: toFiniteNum(lObj?.frontPx),
         spanPx: toFiniteNum(lObj?.migrationSpanPx ?? lObj?.spanPx),
         spotsByChannel,
+        ...(Object.keys(traceByChannel).length ? { traceByChannel } : {}),
       });
     });
 
@@ -424,7 +463,7 @@ function parseTlcCsvExport(fileName: string, text: string): TlcPlateDataset[] {
   });
 
   // Identify numbered spot columns (`rf_1`, `strength_1`, `area_pct_1`, `pos_px_1`, ...)
-  const spotSlots: Array<{ n: number; rfIdx: number; strIdx: number; areaIdx: number; posIdx: number }> = [];
+  const spotSlots: Array<{ n: number; rfIdx: number; strIdx: number; areaIdx: number; posIdx: number; srcIdx: number }> = [];
   const seenN = new Set<number>();
   hLower.forEach((h, idx) => {
     const m = h.match(/^rf_(\d+)$/);
@@ -438,11 +477,20 @@ function parseTlcCsvExport(fileName: string, text: string): TlcPlateDataset[] {
           strIdx: hLower.indexOf(`strength_${n}`),
           areaIdx: hLower.indexOf(`area_pct_${n}`),
           posIdx: hLower.indexOf(`pos_px_${n}`),
+          srcIdx: hLower.indexOf(`source_${n}`),
         });
       }
     }
   });
   spotSlots.sort((a, b) => a.n - b.n);
+
+  // Lane trace columns (`trace_rf_000` … `trace_rf_100`), if the export has them.
+  const traceCols: Array<{ i: number; idx: number }> = [];
+  hLower.forEach((h, idx) => {
+    const m = h.match(/^trace_rf_(\d+)$/);
+    if (m) traceCols.push({ i: parseInt(m[1], 10), idx });
+  });
+  traceCols.sort((a, b) => a.i - b.i);
 
   if (wellCol < 0 && laneCol < 0) {
     throw new Error(
@@ -535,6 +583,7 @@ function parseTlcCsvExport(fileName: string, text: string): TlcPlateDataset[] {
           posPx,
           channel: ch,
           channels: [ch],
+          source: slot.srcIdx >= 0 ? readSpotSource(cells[slot.srcIdx]) : undefined,
         });
       }
     } else if (primaryRfCol >= 0 && cells[primaryRfCol]) {
@@ -555,6 +604,14 @@ function parseTlcCsvExport(fileName: string, text: string): TlcPlateDataset[] {
     }
 
     lane.spotsByChannel[ch] = spots;
+
+    if (traceCols.length >= 11) {
+      const vals = traceCols.map((tc) => toFiniteNum(cells[tc.idx]));
+      const tr = readTraceValues(vals, 1 / (traceCols[traceCols.length - 1].i || 100));
+      if (tr) {
+        lane.traceByChannel = { ...(lane.traceByChannel || {}), [ch]: tr };
+      }
+    }
   }
 
   const datasets: TlcPlateDataset[] = [];
@@ -1423,6 +1480,10 @@ export interface MatchedSpotPair {
   strengthA: number;
   strengthB: number;
   withinTol: boolean;
+  /** Plate B's Rf after lining Plate B up with Plate A (same as rfB when no line-up helped). */
+  rfBLinedUp: number;
+  /** rfBLinedUp − rfA */
+  deltaRfLinedUp: number;
 }
 
 export interface WellReproducibilityCell {
@@ -1447,6 +1508,15 @@ export interface WellReproducibilityCell {
   maxAbsDeltaArea: number | null;
   onlyInARfs: number[];
   onlyInBRfs: number[];
+  /** Lane-trace match without line-up (0..100), when both exports carry lane traces. */
+  traceSimilarityPct: number | null;
+  /** Lane-trace match after lining Plate B up (0..100). */
+  traceAlignedSimPct: number | null;
+  /**
+   * The well's headline match (0..100) for plots: the lined-up lane-trace match when both
+   * exports carry traces, otherwise the better of the raw / lined-up spot-list similarity.
+   */
+  matchPct: number;
 }
 
 export interface PlateReproducibilityReport {
@@ -1488,6 +1558,27 @@ export interface PlateReproducibilityReport {
   byContainerId: Record<number, WellReproducibilityCell>;
   matchedPairs: MatchedSpotPair[];
   discrepantWells: WellReproducibilityCell[];
+  /** How Plate B was lined up with Plate A before the "aligned" scores (one entry per plate half). */
+  alignment: RfAlignment[];
+  /** Plain-language summary of the alignment, e.g. "upper half +0.035 Rf, lower half +0.016 Rf". */
+  alignmentSummary: string;
+  /** Wells where both plates have lane traces (then traces decide the well status). */
+  traceWellCount: number;
+  meanTraceSimPct: number | null;
+  meanTraceAlignedSimPct: number | null;
+  /** Plate headline match (mean of the wells' matchPct) and what it is based on. */
+  matchPct: number;
+  matchBasis: 'traces' | 'spots';
+  rowMeanMatchPct: Array<number | null>;
+  colMeanMatchPct: Array<number | null>;
+  /** Rf agreement of the matched spots after lining Plate B up. */
+  rfBiasLinedUp: number | null;
+  rfSdLinedUp: number | null;
+  rfRmsdLinedUp: number | null;
+  rfPearsonRLinedUp: number | null;
+  rfSlopeLinedUp: number | null;
+  rfInterceptLinedUp: number | null;
+  columnMeanDeltaRfLinedUp: Array<number | null>;
 }
 
 export interface MultiPlateReproMatrixCell {
@@ -1504,11 +1595,13 @@ export interface MultiPlateReproMatrixCell {
   rfBias: number | null;
   verdict: ReproducibilityVerdict;
   verdictLabel: string;
+  matchPct: number;
+  matchBasis: 'traces' | 'spots';
 }
 
 const WELL_REPRO_STATUS_LABELS: Record<WellReproStatus, string> = {
   reproducible: 'Reproducible',
-  drifted: 'Rf Drifted',
+  drifted: 'Matches after line-up',
   divergent: 'Divergent',
   missing: 'Missing Well',
 };
@@ -1605,6 +1698,583 @@ function matchSpotsOptimalGreedy(
 }
 
 /**
+ * How much a spot counts when judging reproducibility.
+ * Spots sitting on the origin (undissolved residue, spotting marks) or riding the solvent
+ * front (front artefacts, co-running junk) are unreliable, so they count less — but are not
+ * ignored, since a polar product that stays on the baseline can still be real.
+ */
+export function rfEdgeWeight(rf: number): number {
+  const EDGE_LOW = 0.1;
+  const EDGE_HIGH = 0.9;
+  const FLOOR = 0.3;
+  if (rf < EDGE_LOW) return FLOOR + (1 - FLOOR) * Math.max(0, (rf - 0.02) / (EDGE_LOW - 0.02));
+  if (rf > EDGE_HIGH) return FLOOR + (1 - FLOOR) * Math.max(0, (0.98 - rf) / (0.98 - EDGE_HIGH));
+  return 1;
+}
+
+/** Combined importance of a spot: faint spots and origin/front spots matter less. */
+export function reproSpotImportance(spot: { rf: number; strength: number }): number {
+  const strengthPart = 0.35 + 0.65 * Math.min(1, Math.max(0, spot.strength) / 0.6);
+  return strengthPart * rfEdgeWeight(spot.rf);
+}
+
+/** A spot strong enough (and away from origin/front) that missing it means the lanes really differ. */
+const KEY_SPOT_IMPORTANCE = 0.85;
+
+/** Rf mapping that lines Plate B up with Plate A: rfB ≈ offset + stretch · rfA. */
+export interface RfAlignment {
+  group: 'lower' | 'upper' | 'all';
+  offset: number;
+  stretch: number;
+  pairCount: number;
+  /** offset + stretch·0.5 − 0.5: how far Plate B's mid-plate spots sit from Plate A's. */
+  shiftAtMidRf: number;
+  applied: boolean;
+  /**
+   * Extra shift that changes smoothly across the plate (uneven solvent front):
+   * tilt0 + tilt1·u + tilt2·u², with u = lane position in this half scaled to −1…+1.
+   */
+  tilt: [number, number, number];
+  /** Lane ids at the two ends of this half (u = −1 and u = +1). */
+  laneRange: [number, number];
+  /** Largest extra tilt shift across this half, in Rf (0 when the front was even). */
+  tiltSpanRf: number;
+}
+
+/** Rf that Plate B's spot would have had on Plate A, using the half fit plus the tilt. */
+export function alignRfToPlateA(rfB: number, laneId: number, al: RfAlignment): number {
+  const u = laneTiltCoord(laneId, al.laneRange);
+  const extra = al.tilt[0] + al.tilt[1] * u + al.tilt[2] * u * u;
+  const full = (rfB - al.offset - extra) / (al.stretch || 1);
+  // Material sitting on the origin, or riding with the solvent front, does not move with a
+  // chamber/plate shift — fade the correction out at both ends.
+  const fade = Math.max(0, Math.min(1, rfB / 0.12, (1 - rfB) / 0.12));
+  return Math.max(0, Math.min(1, rfB + (full - rfB) * fade));
+}
+
+function laneTiltCoord(laneId: number, range: [number, number]): number {
+  const [lo, hi] = range;
+  if (hi <= lo) return 0;
+  return Math.max(-1, Math.min(1, ((laneId - lo) / (hi - lo)) * 2 - 1));
+}
+
+/** Solves a small dense linear system (Gaussian elimination with partial pivoting). */
+function solveSmallLinear(m: number[][], v: number[]): number[] | null {
+  const n = v.length;
+  const a = m.map((row, i) => [...row, v[i]]);
+  for (let c = 0; c < n; c += 1) {
+    let piv = c;
+    for (let r = c + 1; r < n; r += 1) if (Math.abs(a[r][c]) > Math.abs(a[piv][c])) piv = r;
+    if (Math.abs(a[piv][c]) < 1e-12) return null;
+    [a[c], a[piv]] = [a[piv], a[c]];
+    for (let r = 0; r < n; r += 1) {
+      if (r === c) continue;
+      const f = a[r][c] / a[c][c];
+      for (let k = c; k <= n; k += 1) a[r][k] -= f * a[c][k];
+    }
+  }
+  return a.map((row, i) => row[n] / row[i]);
+}
+
+/**
+ * Robust fit of the per-lane leftover shift as a smooth curve across the plate
+ * (constant + slope + curvature in lane position). Needs several lanes; otherwise flat.
+ */
+function fitTilt(laneShifts: Array<{ u: number; shift: number; n: number }>): [number, number, number] {
+  let pts = laneShifts.filter((p) => p.n >= 1);
+  if (pts.length < 5) return [0, 0, 0];
+  const degree = pts.length >= 9 ? 2 : 1;
+  let coef: number[] = [0, 0, 0];
+  for (let iter = 0; iter < 3; iter += 1) {
+    const k = degree + 1;
+    const ata = Array.from({ length: k }, () => new Array<number>(k).fill(0));
+    const atb = new Array<number>(k).fill(0);
+    for (const p of pts) {
+      const basis = [1, p.u, p.u * p.u].slice(0, k);
+      const w = Math.min(3, p.n);
+      for (let i = 0; i < k; i += 1) {
+        atb[i] += w * basis[i] * p.shift;
+        for (let j = 0; j < k; j += 1) ata[i][j] += w * basis[i] * basis[j];
+      }
+    }
+    const sol = solveSmallLinear(ata, atb);
+    if (!sol) return [0, 0, 0];
+    coef = [sol[0], sol[1] ?? 0, sol[2] ?? 0];
+    const res = pts.map((p) => p.shift - (coef[0] + coef[1] * p.u + coef[2] * p.u * p.u));
+    const absRes = res.map(Math.abs).sort((x, y) => x - y);
+    const mad = absRes[Math.floor(absRes.length / 2)] * 1.4826;
+    const cut = Math.max(0.012, 2.5 * mad);
+    const kept = pts.filter((_, i) => Math.abs(res[i]) <= cut);
+    if (kept.length < 5 || kept.length === pts.length) break;
+    pts = kept;
+  }
+  return [roundTo(coef[0], 4), roundTo(coef[1], 4), roundTo(coef[2], 4)];
+}
+
+function laneHalfGroup(laneId: number, useHalves: boolean): 'lower' | 'upper' | 'all' {
+  if (!useHalves) return 'all';
+  return laneId < 27 ? 'lower' : 'upper';
+}
+
+/**
+ * Fits rfB = offset + stretch·rfA from strong, mid-plate spots that pair up between the two
+ * plates (robust: re-matches around the first fit and drops outliers). Falls back to a pure
+ * shift when there are few pairs, and to no change when there are very few.
+ */
+function fitRfAlignment(
+  lanePairs: Array<{ laneId: number; spotsA: ClassifiedSpot[]; spotsB: ClassifiedSpot[] }>,
+  group: 'lower' | 'upper' | 'all',
+  rfTolerance: number
+): RfAlignment {
+  const isAnchor = (s: ClassifiedSpot) => s.strength >= 0.35 && s.rf >= 0.08 && s.rf <= 0.92;
+  const anchors = lanePairs.map((lp) => ({
+    a: lp.spotsA.filter(isAnchor),
+    b: lp.spotsB.filter(isAnchor),
+  }));
+
+  const collect = (offset: number, stretch: number, window: number) => {
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (const { a, b } of anchors) {
+      const mappedA = a.map((s) => ({ ...s, rf: offset + stretch * s.rf }));
+      const m = matchSpotsOptimalGreedy(mappedA, b, window);
+      for (const p of m.pairs) {
+        xs.push(a[p.idxA].rf);
+        ys.push(b[p.idxB].rf);
+      }
+    }
+    return { xs, ys };
+  };
+
+  const median = (v: number[]) => {
+    const s = [...v].sort((p, q) => p - q);
+    return s.length ? (s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2) : 0;
+  };
+
+  const fit = (xs: number[], ys: number[]): { offset: number; stretch: number } => {
+    if (xs.length < 8) return { offset: median(ys.map((y, i) => y - xs[i])), stretch: 1 };
+    let keepX = xs;
+    let keepY = ys;
+    let offset = 0;
+    let stretch = 1;
+    for (let iter = 0; iter < 3; iter += 1) {
+      const lf = pearsonAndLinearFit(keepX, keepY);
+      if (lf.slope === null || lf.intercept === null) {
+        return { offset: median(ys.map((y, i) => y - xs[i])), stretch: 1 };
+      }
+      stretch = Math.max(0.8, Math.min(1.25, lf.slope));
+      offset = lf.intercept + (lf.slope - stretch) * (keepX.reduce((a, b) => a + b, 0) / keepX.length);
+      const res = xs.map((x, i) => ys[i] - (offset + stretch * x));
+      const mad = median(res.map((r) => Math.abs(r - median(res)))) * 1.4826;
+      const cut = Math.max(0.015, 2.5 * mad);
+      const nx: number[] = [];
+      const ny: number[] = [];
+      res.forEach((r, i) => {
+        if (Math.abs(r) <= cut) {
+          nx.push(xs[i]);
+          ny.push(ys[i]);
+        }
+      });
+      if (nx.length < 8) break;
+      keepX = nx;
+      keepY = ny;
+    }
+    return { offset, stretch };
+  };
+
+  // Pass 1: wide window, shift only (robust median) to get close.
+  const first = collect(0, 1, 0.12);
+  const laneIds = lanePairs.map((lp) => lp.laneId);
+  const laneRange: [number, number] = laneIds.length
+    ? [Math.min(...laneIds), Math.max(...laneIds)]
+    : [0, 0];
+  if (first.xs.length < 3) {
+    return {
+      group, offset: 0, stretch: 1, pairCount: first.xs.length, shiftAtMidRf: 0, applied: false,
+      tilt: [0, 0, 0], laneRange, tiltSpanRf: 0,
+    };
+  }
+  const shift0 = median(first.ys.map((y, i) => y - first.xs[i]));
+  // Pass 2: re-match around that shift with a tighter window, then fit shift + stretch.
+  const second = collect(shift0, 1, Math.max(0.05, rfTolerance * 1.7));
+  const { offset, stretch } = fit(second.xs, second.ys);
+  // Pass 3: re-match around the full fit and refit, so stretched plates pair up correctly.
+  const third = collect(offset, stretch, Math.max(0.04, rfTolerance * 1.4));
+  const final = third.xs.length >= 3 ? fit(third.xs, third.ys) : { offset, stretch };
+
+  // Leftover shift per lane (median over that lane's paired strong spots), then a smooth
+  // curve across the plate through those: solvent fronts often run unevenly from side to side.
+  const laneShifts: Array<{ u: number; shift: number; n: number }> = [];
+  lanePairs.forEach((lp, li) => {
+    const { a, b } = anchors[li];
+    const mappedA = a.map((sp) => ({ ...sp, rf: final.offset + final.stretch * sp.rf }));
+    const m = matchSpotsOptimalGreedy(mappedA, b, 0.08);
+    if (!m.pairs.length) return;
+    laneShifts.push({ u: laneTiltCoord(lp.laneId, laneRange), shift: median(m.pairs.map((p) => p.deltaRf)), n: m.pairs.length });
+  });
+  const tilt = fitTilt(laneShifts);
+  let tiltSpanRf = 0;
+  for (let u = -1; u <= 1.0001; u += 0.1) {
+    tiltSpanRf = Math.max(tiltSpanRf, Math.abs(tilt[0] + tilt[1] * u + tilt[2] * u * u));
+  }
+
+  const shiftAtMidRf = final.offset + tilt[0] + final.stretch * 0.5 - 0.5;
+  return {
+    group,
+    offset: roundTo(final.offset, 4),
+    stretch: roundTo(final.stretch, 4),
+    pairCount: third.xs.length,
+    shiftAtMidRf: roundTo(shiftAtMidRf, 4),
+    applied: true,
+    tilt,
+    laneRange,
+    tiltSpanRf: roundTo(tiltSpanRf, 4),
+  };
+}
+
+/** Largest extra per-lane correction on top of the half-plate line-up (Rf units). */
+const MAX_LANE_NUDGE = 0.05;
+
+/**
+ * Small extra per-lane shift on top of the half-plate line-up. Solvent fronts are rarely
+ * perfectly flat, so neighbouring lanes run slightly differently. Uses only strong mid-plate
+ * spots that pair up, needs at least two of them to agree, and is capped at ±MAX_LANE_NUDGE
+ * so a genuinely new or missing spot cannot be "corrected" away. Returns the amount to
+ * subtract from Plate B's (already half-aligned) Rf values.
+ */
+function laneResidualShift(
+  spotsA: ClassifiedSpot[],
+  spotsB: ClassifiedSpot[],
+  alignedRfB: number[],
+  rfTolerance: number
+): number {
+  const isAnchor = (s: { rf: number; strength: number }) => s.strength >= 0.35 && s.rf >= 0.08 && s.rf <= 0.92;
+  const a = spotsA.filter(isAnchor);
+  const bIdx = spotsB.map((_, i) => i).filter((i) => isAnchor({ rf: alignedRfB[i], strength: spotsB[i].strength }));
+  const b = bIdx.map((i) => ({ ...spotsB[i], rf: alignedRfB[i] }));
+  if (a.length < 2 || b.length < 2) return 0;
+  const m = matchSpotsOptimalGreedy(a, b, Math.max(0.045, rfTolerance * 1.6));
+  if (m.pairs.length < 2) return 0;
+  const deltas = m.pairs.map((p) => p.deltaRf).sort((x, y) => x - y);
+  const mid = deltas.length % 2 ? deltas[(deltas.length - 1) / 2] : (deltas[deltas.length / 2 - 1] + deltas[deltas.length / 2]) / 2;
+  // The pairs must agree with each other — otherwise this is a real difference, not a lane shift.
+  const spread = deltas[deltas.length - 1] - deltas[0];
+  if (spread > 0.04) return 0;
+  return Math.max(-MAX_LANE_NUDGE, Math.min(MAX_LANE_NUDGE, mid));
+}
+
+/**
+ * Importance-weighted spot agreement between two lanes (0..100).
+ * Every spot counts by {@link reproSpotImportance}; a pair counts by the smaller of the two.
+ */
+function weightedSpotAgreement(
+  spotsA: ClassifiedSpot[],
+  spotsB: ClassifiedSpot[],
+  tol: number
+): { f1Pct: number; pairs: Array<{ idxA: number; idxB: number; deltaRf: number }>; unmatchedA: number[]; unmatchedB: number[] } {
+  const m = matchSpotsOptimalGreedy(spotsA, spotsB, tol);
+  const wA = spotsA.reduce((acc, s) => acc + reproSpotImportance(s), 0);
+  const wB = spotsB.reduce((acc, s) => acc + reproSpotImportance(s), 0);
+  let matched = 0;
+  for (const p of m.pairs) {
+    const ia = reproSpotImportance(spotsA[p.idxA]);
+    const ib = reproSpotImportance(spotsB[p.idxB]);
+    matched += ia + ib;
+  }
+  const f1Pct = wA + wB <= 1e-9 ? 100 : roundTo((matched / (wA + wB)) * 100, 1);
+  return { f1Pct, ...m };
+}
+
+/** Rf → Plate B's Rf for the same material (inverse of alignRfToPlateA), plus an extra lane nudge. */
+function plateAToBRf(rfA: number, laneId: number, al: RfAlignment, nudge: number): number {
+  const u = laneTiltCoord(laneId, al.laneRange);
+  const extra = al.tilt[0] + al.tilt[1] * u + al.tilt[2] * u * u;
+  const full = al.applied ? al.offset + extra + al.stretch * rfA : rfA;
+  const fade = Math.max(0, Math.min(1, rfA / 0.12, (1 - rfA) / 0.12));
+  return rfA + (full + nudge - rfA) * fade;
+}
+
+function sampleTrace(trace: number[], rf: number): number {
+  const x = Math.max(0, Math.min(trace.length - 1, rf * (trace.length - 1)));
+  const k = Math.floor(x);
+  const k2 = Math.min(trace.length - 1, k + 1);
+  const f = x - k;
+  return trace[k] * (1 - f) + trace[k2] * f;
+}
+
+/**
+ * Shape match (weighted correlation, 0..100) of two lane traces, with Plate B read at
+ * mapB(rf). Origin and front regions count less, the same as for spots.
+ */
+function traceMatchPct(traceA: number[], traceB: number[], mapB: (rfA: number) => number): number | null {
+  let sw = 0;
+  let sa = 0;
+  let sb = 0;
+  const pts: Array<{ w: number; a: number; b: number }> = [];
+  for (let i = 0; i < traceA.length; i += 1) {
+    const rf = i / (traceA.length - 1);
+    if (rf < 0.02 || rf > 0.98) continue;
+    const w = rfEdgeWeight(rf);
+    const a = traceA[i];
+    const b = sampleTrace(traceB, mapB(rf));
+    pts.push({ w, a, b });
+    sw += w;
+    sa += w * a;
+    sb += w * b;
+  }
+  if (sw <= 0) return null;
+  const ma = sa / sw;
+  const mb = sb / sw;
+  let cab = 0;
+  let caa = 0;
+  let cbb = 0;
+  for (const p of pts) {
+    cab += p.w * (p.a - ma) * (p.b - mb);
+    caa += p.w * (p.a - ma) ** 2;
+    cbb += p.w * (p.b - mb) ** 2;
+  }
+  // Two empty (flat) lanes are the same; one flat and one with spots are not.
+  const flatA = caa / sw < 1e-3;
+  const flatB = cbb / sw < 1e-3;
+  if (flatA && flatB) return 100;
+  if (flatA || flatB) return 0;
+  return roundTo(Math.max(0, cab / Math.sqrt(caa * cbb)) * 100, 1);
+}
+
+/** Largest extra per-lane shift searched on top of the plate line-up (Rf units). */
+const TRACE_NUDGE_RANGE = 0.04;
+/** Widest per-lane shift searched when fitting the plate line-up from traces (Rf units). */
+const TRACE_FIT_RANGE = 0.12;
+
+/**
+ * How clearly spots stand out in a trace between origin and front, in units of the trace's
+ * own noise (so channels with different brightness scales compare fairly). ~0 = blank lane.
+ */
+function traceSignal(trace: number[]): number {
+  const vals: number[] = [];
+  for (let i = 0; i < trace.length; i += 1) {
+    const rf = i / (trace.length - 1);
+    if (rf >= 0.05 && rf <= 0.95) vals.push(trace[i]);
+  }
+  if (vals.length < 10) return 0;
+  const sorted = [...vals].sort((x, y) => x - y);
+  const med = sorted[Math.floor(sorted.length / 2)];
+  const diffs: number[] = [];
+  for (let i = 1; i < vals.length; i += 1) diffs.push(Math.abs(vals[i] - vals[i - 1]));
+  diffs.sort((x, y) => x - y);
+  // Point-to-point noise (robust), so broad smears don't count as noise.
+  const noise = Math.max(1e-6, diffs[Math.floor(diffs.length / 2)] * 1.4826 / Math.SQRT2);
+  const top = sorted[Math.floor(sorted.length * 0.98)];
+  return Math.max(0, (top - med) / noise - 3);
+}
+
+/** The channels both lanes have, each weighted by how much real signal it carries. */
+function traceChannels(
+  laneA: PipelineLane,
+  laneB: PipelineLane,
+  channelMode: TlcChannelViewMode
+): Array<{ a: number[]; b: number[]; w: number }> {
+  const ta = laneA.traceByChannel;
+  const tb = laneB.traceByChannel;
+  if (!ta || !tb) return [];
+  const chans = (channelMode === 'merged' ? (['UV254', 'UV366', 'White'] as TlcChannelNorm[]) : [channelMode]).filter(
+    (c) => ta[c] && tb[c]
+  );
+  const items = chans.map((c) => {
+    const sa = traceSignal(ta[c]!);
+    const sb = traceSignal(tb[c]!);
+    // A channel counts by how clear it is on the weaker of the two plates.
+    return { a: ta[c]!, b: tb[c]!, w: Math.min(sa, sb) };
+  });
+  const total = items.reduce((acc, it) => acc + it.w, 0);
+  if (total <= 1e-9) return items.map((it) => ({ ...it, w: 1 / Math.max(1, items.length) }));
+  return items.map((it) => ({ ...it, w: it.w / total }));
+}
+
+function weightedTraceMatch(
+  chans: Array<{ a: number[]; b: number[]; w: number }>,
+  mapB: (rf: number) => number
+): number {
+  let sum = 0;
+  for (const c of chans) sum += c.w * (traceMatchPct(c.a, c.b, mapB) ?? 0);
+  return sum;
+}
+
+/** Best plain shift (faded at origin/front) of Plate B's lane against Plate A's, by trace. */
+function bestTraceShift(
+  chans: Array<{ a: number[]; b: number[]; w: number }>,
+  range: number
+): { shift: number; match: number } {
+  let best = { shift: 0, match: -Infinity, score: -Infinity };
+  for (let d = -range; d <= range + 1e-9; d += 0.005) {
+    const m = weightedTraceMatch(chans, (rf) => rf + d * Math.max(0, Math.min(1, rf / 0.12, (1 - rf) / 0.12)));
+    const score = m - Math.abs(d) * 10;
+    if (score > best.score) best = { shift: d, match: m, score };
+  }
+  return { shift: roundTo(best.shift, 4), match: best.match };
+}
+
+/**
+ * Line-up of one plate half fitted from lane traces: each lane's best shift, then a smooth
+ * curve across the half (offset + side-to-side tilt). Only lanes with a clear trace match
+ * vote, so blank or very different lanes don't drag the fit.
+ */
+function fitTraceAlignment(
+  lanes: Array<{ laneId: number; chans: Array<{ a: number[]; b: number[]; w: number }> }>,
+  group: 'lower' | 'upper' | 'all'
+): RfAlignment | null {
+  const ids = lanes.map((l) => l.laneId);
+  if (!ids.length) return null;
+  const laneRange: [number, number] = [Math.min(...ids), Math.max(...ids)];
+  const votes: Array<{ u: number; shift: number; n: number }> = [];
+  for (const l of lanes) {
+    if (!l.chans.length) continue;
+    const b = bestTraceShift(l.chans, TRACE_FIT_RANGE);
+    if (b.match >= 70) votes.push({ u: laneTiltCoord(l.laneId, laneRange), shift: b.shift, n: 1 });
+  }
+  if (votes.length < 5) return null;
+  const tilt = fitTilt(votes);
+  let tiltSpanRf = 0;
+  const mid = tilt[0];
+  for (let u = -1; u <= 1.0001; u += 0.1) {
+    tiltSpanRf = Math.max(tiltSpanRf, Math.abs(tilt[1] * u + tilt[2] * u * u + tilt[0] - mid));
+  }
+  return {
+    group,
+    offset: 0,
+    stretch: 1,
+    pairCount: votes.length,
+    shiftAtMidRf: roundTo(mid, 4),
+    applied: true,
+    tilt,
+    laneRange,
+    tiltSpanRf: roundTo(tiltSpanRf, 4),
+  };
+}
+
+/**
+ * Raw and lined-up lane-trace match for one well (channels weighted by how much signal they
+ * carry). Returns nulls when either export has no traces.
+ */
+function wellTraceMatch(
+  laneA: PipelineLane,
+  laneB: PipelineLane,
+  channelMode: TlcChannelViewMode,
+  al: RfAlignment
+): { raw: number | null; aligned: number | null } {
+  const chans = traceChannels(laneA, laneB, channelMode);
+  if (!chans.length) return { raw: null, aligned: null };
+  const laneId = laneB.laneId;
+  let bestScore = -Infinity;
+  let bestMatch = 0;
+  for (let nudge = -TRACE_NUDGE_RANGE; nudge <= TRACE_NUDGE_RANGE + 1e-9; nudge += 0.005) {
+    const m = weightedTraceMatch(chans, (rf) => plateAToBRf(rf, laneId, al, nudge));
+    // Prefer small nudges when the match is about equal.
+    const score = m - Math.abs(nudge) * 20;
+    if (score > bestScore) {
+      bestScore = score;
+      bestMatch = m;
+    }
+  }
+  const raw = roundTo(weightedTraceMatch(chans, (rf) => rf), 1);
+  return { raw, aligned: roundTo(Math.max(raw, bestMatch), 1) };
+}
+
+/**
+ * Plate B's Rf at `rfB` moved onto Plate A's scale with the report's plate line-up (the
+ * half-plate fit; a half without its own fit uses the other half's, as the scores do).
+ */
+export function lineUpRfForLane(report: PlateReproducibilityReport, laneId: number, rfB: number): number {
+  const applied = report.alignment.filter((a) => a.applied && a.pairCount >= 6);
+  if (!applied.length) return rfB;
+  const group = report.alignment.some((a) => a.group === 'all') ? 'all' : laneId < 27 ? 'lower' : 'upper';
+  const al = applied.find((a) => a.group === group) ?? applied[0];
+  return alignRfToPlateA(rfB, laneId, al);
+}
+
+/** Gaussian smoothing of a series (sigma in samples). */
+function smoothSeries(v: number[], sigma: number): number[] {
+  if (sigma < 0.3) return [...v];
+  const r = Math.ceil(sigma * 3);
+  const k = Array.from({ length: 2 * r + 1 }, (_, i) => Math.exp(-((i - r) ** 2) / (2 * sigma * sigma)));
+  return v.map((_, i) => {
+    let s = 0;
+    let w = 0;
+    for (let j = -r; j <= r; j += 1) {
+      const q = i + j;
+      if (q < 0 || q >= v.length) continue;
+      s += v[q] * k[j + r];
+      w += k[j + r];
+    }
+    return s / w;
+  });
+}
+
+/**
+ * Removes the slow background under the spots: a rolling minimum (wider than a spot)
+ * followed by a rolling maximum of that ("rolling ball"), then smoothed.
+ */
+function displayBaselineRemoved(v: number[], half: number): number[] {
+  const roll = (arr: number[], f: (a: number, b: number) => number) =>
+    arr.map((_, i) => {
+      let m = arr[i];
+      for (let j = Math.max(0, i - half); j <= Math.min(arr.length - 1, i + half); j += 1) m = f(m, arr[j]);
+      return m;
+    });
+  const base = smoothSeries(roll(roll(v, Math.min), Math.max), half / 2);
+  return v.map((x, i) => Math.max(0, x - Math.min(x, base[i])));
+}
+
+/**
+ * The lane's measured densitogram for display, scaled so its tallest spot is 1 (blank
+ * baseline at 0). In 'merged' mode the channels are combined, each weighted by how clearly
+ * spots stand out in it. Null when the export has no traces for this lane.
+ */
+export function measuredLaneTrace(
+  lane: PipelineLane,
+  channelMode: TlcChannelViewMode
+): { rfGrid: number[]; values: number[] } | null {
+  const tr = lane.traceByChannel;
+  if (!tr) return null;
+  const chans = (channelMode === 'merged' ? (['UV254', 'UV366', 'White'] as TlcChannelNorm[]) : [channelMode]).filter(
+    (c) => tr[c] && tr[c]!.length > 10
+  );
+  if (!chans.length) return null;
+  const n = tr[chans[0]]!.length;
+  // Display only (scores use the raw trace): smooth out camera noise, and take away the slow
+  // background (tailing, UV 366 glow) so spots stand out from a flat baseline.
+  const ptsPerRf = n - 1;
+  const scaled = chans.map((c) => {
+    const t = displayBaselineRemoved(smoothSeries(tr[c]!, 0.012 * ptsPerRf), Math.round(0.07 * ptsPerRf));
+    const inner = t.filter((_, i) => i / (n - 1) >= 0.03 && i / (n - 1) <= 0.97);
+    const top = Math.max(...inner, 0);
+    return { t: t.map((v) => (top > 1e-9 ? Math.max(0, v / top) : 0)), w: Math.max(0.05, traceSignal(tr[c]!)) };
+  });
+  const wSum = scaled.reduce((a, x) => a + x.w, 0);
+  const values = Array.from({ length: n }, (_, i) => scaled.reduce((a, x) => a + x.t[i] * x.w, 0) / wSum);
+  const peak = Math.max(...values.filter((_, i) => i / (n - 1) >= 0.03 && i / (n - 1) <= 0.97), 1e-9);
+  return {
+    rfGrid: values.map((_, i) => i / (n - 1)),
+    values: values.map((v) => Math.min(1.2, v / peak)),
+  };
+}
+
+/** Lane-trace match at or above this counts as the same lane. */
+const TRACE_MATCH_PCT = 85;
+/** With lane traces, the trace decides the well alone (hand-picked spot lists are too noisy to overrule it). */
+const TRACE_SURE_PCT = TRACE_MATCH_PCT;
+
+/**
+ * Same Gaussian similarity as the lane view, but each spot counts by its importance:
+ * origin/front spots count less, and darkness differences between two photos matter less
+ * (spot strength is relative to the darkest spot in its lane, which changes between plates).
+ */
+function edgeWeightedSimilarityPct(spotsA: ClassifiedSpot[], spotsB: ClassifiedSpot[], sigma: number): number {
+  const reweight = (spots: ClassifiedSpot[]) => spots.map((s) => ({ ...s, strength: reproSpotImportance(s) }));
+  return computeChromatogramSimilarityPct(reweight(spotsA), reweight(spotsB), sigma);
+}
+
+/**
  * Evaluates full quantitative reproducibility between Plate A and Plate B:
  * - Similarity %, drift-corrected similarity %, strict & drift-corrected Spot Match F1
  * - Rf bias, SD, RMSD, MAD, Pearson r, linear regression slope/intercept
@@ -1615,7 +2285,8 @@ function matchSpotsOptimalGreedy(
 export function evaluatePlateReproducibility(
   analysisA: PlateAnalysisResult,
   analysisB: PlateAnalysisResult,
-  rfTolerance = 0.03
+  rfTolerance = 0.03,
+  channelMode: TlcChannelViewMode = 'merged'
 ): PlateReproducibilityReport {
   const sigma = Math.max(0.022, rfTolerance);
   const looseWindow = Math.max(rfTolerance * 2.8, 0.09);
@@ -1640,6 +2311,7 @@ export function evaluatePlateReproducibility(
     strictUnmatchedA: number[];
     strictUnmatchedB: number[];
     loosePairs: Array<{ idxA: number; idxB: number; deltaRf: number }>;
+    pairRefs: MatchedSpotPair[];
   }> = [];
 
   for (const cid of allIds) {
@@ -1661,6 +2333,7 @@ export function evaluatePlateReproducibility(
         strictUnmatchedA: [],
         strictUnmatchedB: [],
         loosePairs: [],
+        pairRefs: [],
       });
       continue;
     }
@@ -1668,13 +2341,14 @@ export function evaluatePlateReproducibility(
     const strictMatch = matchSpotsOptimalGreedy(laneA.spots, laneB.spots, rfTolerance);
     const looseMatch = matchSpotsOptimalGreedy(laneA.spots, laneB.spots, looseWindow);
 
+    const pairRefs: MatchedSpotPair[] = [];
     for (const p of looseMatch.pairs) {
       const spA = laneA.spots[p.idxA];
       const spB = laneB.spots[p.idxB];
       const areaA = computeNormalizedSpotAreaPct(spA, laneA.spots);
       const areaB = computeNormalizedSpotAreaPct(spB, laneB.spots);
       const deltaRf = roundTo(spB.rf - spA.rf, 4);
-      matchedPairs.push({
+      const pair: MatchedSpotPair = {
         well,
         containerId: cid,
         rowIdx,
@@ -1689,7 +2363,11 @@ export function evaluatePlateReproducibility(
         strengthA: spA.strength,
         strengthB: spB.strength,
         withinTol: Math.abs(deltaRf) <= rfTolerance + 1e-9,
-      });
+        rfBLinedUp: spB.rf,
+        deltaRfLinedUp: deltaRf,
+      };
+      matchedPairs.push(pair);
+      pairRefs.push(pair);
     }
 
     perWellTemp.push({
@@ -1703,6 +2381,7 @@ export function evaluatePlateReproducibility(
       strictUnmatchedA: strictMatch.unmatchedA,
       strictUnmatchedB: strictMatch.unmatchedB,
       loosePairs: looseMatch.pairs,
+      pairRefs,
     });
   }
 
@@ -1750,7 +2429,63 @@ export function evaluatePlateReproducibility(
     ).r;
   }
 
-  const globalBias = rfBias ?? 0;
+  // Line Plate B up with Plate A. The two halves of a head-to-head plate are developed
+  // from opposite ends, so each half gets its own shift + stretch.
+  const sharedItems = perWellTemp.filter((it) => it.laneA && it.laneB);
+  const useHalves =
+    sharedItems.length > 0 &&
+    sharedItems.every((it) => it.laneA!.lane.laneId >= 0 && it.laneA!.lane.laneId < 54) &&
+    sharedItems.some((it) => it.laneA!.lane.laneId < 27) &&
+    sharedItems.some((it) => it.laneA!.lane.laneId >= 27);
+  const groupOf = (it: (typeof perWellTemp)[number]) => laneHalfGroup(it.laneA!.lane.laneId, useHalves);
+  const groups: Array<'lower' | 'upper' | 'all'> = useHalves ? ['lower', 'upper'] : ['all'];
+  const alignment: RfAlignment[] = groups.map((g) =>
+    fitRfAlignment(
+      sharedItems
+        .filter((it) => groupOf(it) === g)
+        .map((it) => ({ laneId: it.laneA!.lane.laneId, spotsA: it.laneA!.spots, spotsB: it.laneB!.spots })),
+      g,
+      rfTolerance
+    )
+  );
+  // With lane traces in both exports, fit the line-up from the traces instead: they don't
+  // depend on where anyone placed the spots.
+  const traceLanes = sharedItems
+    .map((it) => ({ it, chans: traceChannels(it.laneA!.lane, it.laneB!.lane, channelMode) }))
+    .filter((x) => x.chans.length > 0);
+  if (traceLanes.length >= sharedItems.length * 0.5) {
+    groups.forEach((g, gi) => {
+      const fitted = fitTraceAlignment(
+        traceLanes.filter((x) => groupOf(x.it) === g).map((x) => ({ laneId: x.it.laneA!.lane.laneId, chans: x.chans })),
+        g
+      );
+      if (fitted) alignment[gi] = fitted;
+    });
+  }
+  // A half with too few pairs borrows the other half's fit rather than staying unaligned.
+  const usable = alignment.filter((a) => a.applied && a.pairCount >= 6);
+  const alignFor = (g: 'lower' | 'upper' | 'all'): RfAlignment => {
+    const own = alignment.find((a) => a.group === g);
+    if (own && own.applied && own.pairCount >= 6) return own;
+    if (usable.length) return usable[0];
+    return (
+      own ?? {
+        group: g, offset: 0, stretch: 1, pairCount: 0, shiftAtMidRf: 0, applied: false,
+        tilt: [0, 0, 0], laneRange: [0, 0], tiltSpanRf: 0,
+      }
+    );
+  };
+
+  const halfName = { lower: 'lower half', upper: 'upper half', all: 'plate' } as const;
+  const alignmentSummary = alignment
+    .filter((a) => a.applied)
+    .map(
+      (a) =>
+        `${halfName[a.group]} ${a.shiftAtMidRf >= 0 ? '+' : '−'}${Math.abs(a.shiftAtMidRf).toFixed(3)} Rf` +
+        (Math.abs(a.stretch - 1) >= 0.03 ? ` (stretch ×${a.stretch.toFixed(2)})` : '') +
+        (a.tiltSpanRf >= 0.01 ? `, varying by up to ${a.tiltSpanRf.toFixed(3)} Rf from side to side` : '')
+    )
+    .join(', ');
 
   // Second pass: per-well reproducibility cells, drift-corrected metrics, and row/col marginals
   const wells: WellReproducibilityCell[] = [];
@@ -1765,8 +2500,14 @@ export function evaluatePlateReproducibility(
   let totalSpotsB = 0;
   let strictMatchedCount = 0;
   let driftCorrectedMatchedCount = 0;
+  let weightTotal = 0;
+  let weightMatchedRaw = 0;
+  let weightMatchedAligned = 0;
 
   const sims: number[] = [];
+  let traceWellCount = 0;
+  const traceRawSims: number[] = [];
+  const traceAlignedSims: number[] = [];
   const driftCorrectedSims: number[] = [];
 
   const rowSimSums = new Array<number>(6).fill(0);
@@ -1815,6 +2556,9 @@ export function evaluatePlateReproducibility(
         maxAbsDeltaArea: null,
         onlyInARfs: laneA ? laneA.spots.map((s) => s.rf) : [],
         onlyInBRfs: laneB ? laneB.spots.map((s) => s.rf) : [],
+        traceSimilarityPct: null,
+        traceAlignedSimPct: null,
+        matchPct: 0,
       };
       wells.push(cell);
       byContainerId[cid] = cell;
@@ -1830,23 +2574,54 @@ export function evaluatePlateReproducibility(
     const spotCountDiff = spotsB.length - spotsA.length;
     if (spotCountDiff === 0) exactCountMatches += 1;
 
-    const similarityPct = computeChromatogramSimilarityPct(spotsA, spotsB, sigma);
-    const shiftedB: ClassifiedSpot[] = spotsB.map((sp) => ({
-      ...sp,
-      rf: Math.max(0, Math.min(1, sp.rf - globalBias)),
-    }));
-    const driftCorrectedSimPct = computeChromatogramSimilarityPct(spotsA, shiftedB, sigma);
-
-    const shiftedStrict = matchSpotsOptimalGreedy(spotsA, shiftedB, rfTolerance);
-    driftCorrectedMatchedCount += shiftedStrict.pairs.length;
+    const similarityPct = edgeWeightedSimilarityPct(spotsA, spotsB, sigma);
+    const al = alignFor(groupOf(item));
+    const halfAlignedB = spotsB.map((sp) => alignRfToPlateA(sp.rf, laneB.lane.laneId, al));
+    const laneNudge = laneResidualShift(spotsA, spotsB, halfAlignedB, rfTolerance);
+    // Candidate line-ups for this lane: none, the half-plate fit, and the half-plate fit plus
+    // this lane's own (capped, agreement-checked) nudge. A lane that did not move should not be
+    // penalised by its half's shift, so the best-agreeing candidate is used.
+    const candidates: ClassifiedSpot[][] = [
+      spotsB,
+      spotsB.map((sp, i) => ({ ...sp, rf: halfAlignedB[i] })),
+      spotsB.map((sp, i) => ({ ...sp, rf: Math.max(0, Math.min(1, halfAlignedB[i] - laneNudge)) })),
+    ];
+    const rawAgree = weightedSpotAgreement(spotsA, spotsB, rfTolerance);
+    let shiftedB = candidates[0];
+    let alignedAgree = rawAgree;
+    let driftCorrectedSimPct = similarityPct;
+    for (const cand of candidates.slice(1)) {
+      const ag = weightedSpotAgreement(spotsA, cand, rfTolerance);
+      const sim = edgeWeightedSimilarityPct(spotsA, cand, sigma);
+      if (ag.f1Pct + sim > alignedAgree.f1Pct + driftCorrectedSimPct + 0.5) {
+        alignedAgree = ag;
+        shiftedB = cand;
+        driftCorrectedSimPct = sim;
+      }
+    }
+    item.loosePairs.forEach((lp, k) => {
+      const ref = item.pairRefs[k];
+      if (!ref) return;
+      ref.rfBLinedUp = roundTo(shiftedB[lp.idxB].rf, 4);
+      ref.deltaRfLinedUp = roundTo(ref.rfBLinedUp - ref.rfA, 4);
+    });
+    const wTotal =
+      spotsA.reduce((acc, s) => acc + reproSpotImportance(s), 0) +
+      spotsB.reduce((acc, s) => acc + reproSpotImportance(s), 0);
+    weightTotal += wTotal;
+    weightMatchedRaw += (rawAgree.f1Pct / 100) * wTotal;
+    weightMatchedAligned += (alignedAgree.f1Pct / 100) * wTotal;
+    driftCorrectedMatchedCount += alignedAgree.pairs.length;
 
     const strictMatched = item.strictPairs.length;
     strictMatchedCount += strictMatched;
 
-    const spotF1Pct =
-      spotsA.length + spotsB.length === 0
-        ? 100
-        : roundTo(((2 * strictMatched) / (spotsA.length + spotsB.length)) * 100, 1);
+    const spotF1Pct = rawAgree.f1Pct;
+    // A strong mid-plate spot with no partner means the lanes really differ; a faint spot
+    // or one on the origin/front only lowers the score a little.
+    const keyUnmatched = (agree: typeof rawAgree, bSpots: ClassifiedSpot[]) =>
+      agree.unmatchedA.some((i) => reproSpotImportance(spotsA[i]) >= KEY_SPOT_IMPORTANCE) ||
+      agree.unmatchedB.some((j) => reproSpotImportance(bSpots[j]) >= KEY_SPOT_IMPORTANCE);
 
     let meanSignedDeltaRf: number | null = null;
     let maxAbsDeltaRf: number | null = null;
@@ -1870,19 +2645,29 @@ export function evaluatePlateReproducibility(
       maxAbsDeltaArea = roundTo(mArea, 1);
     }
 
+    // Lane traces, when both exports have them, judge the well: they need nobody to decide
+    // where the spots are. The spot lists still veto a clear strong-spot difference unless the
+    // traces agree very closely.
+    const tr = wellTraceMatch(laneA.lane, laneB.lane, channelMode, al);
+    if (tr.raw !== null) {
+      traceWellCount += 1;
+      traceRawSims.push(tr.raw);
+      traceAlignedSims.push(tr.aligned ?? tr.raw);
+    }
+    const rawOk =
+      tr.raw !== null
+        ? tr.raw >= TRACE_MATCH_PCT && (tr.raw >= TRACE_SURE_PCT || !keyUnmatched(rawAgree, spotsB))
+        : similarityPct >= 85 && rawAgree.f1Pct >= 80 && !keyUnmatched(rawAgree, spotsB);
+    const alignedOk =
+      tr.aligned !== null
+        ? tr.aligned >= TRACE_MATCH_PCT && (tr.aligned >= TRACE_SURE_PCT || !keyUnmatched(alignedAgree, shiftedB))
+        : driftCorrectedSimPct >= 84 && alignedAgree.f1Pct >= 78 && !keyUnmatched(alignedAgree, shiftedB);
+
     let status: WellReproStatus = 'divergent';
-    if (
-      similarityPct >= 85 &&
-      spotCountDiff === 0 &&
-      (maxAbsDeltaRf === null || maxAbsDeltaRf <= rfTolerance + 0.005)
-    ) {
+    if (rawOk) {
       status = 'reproducible';
       reproducibleWellCount += 1;
-    } else if (
-      driftCorrectedSimPct >= 84 &&
-      spotCountDiff === 0 &&
-      item.loosePairs.length === spotsA.length
-    ) {
+    } else if (alignedOk) {
       status = 'drifted';
       driftedWellCount += 1;
     } else {
@@ -1924,6 +2709,9 @@ export function evaluatePlateReproducibility(
       maxAbsDeltaArea,
       onlyInARfs: item.strictUnmatchedA.map((i) => spotsA[i].rf),
       onlyInBRfs: item.strictUnmatchedB.map((j) => spotsB[j].rf),
+      traceSimilarityPct: tr.raw,
+      traceAlignedSimPct: tr.aligned,
+      matchPct: roundTo(tr.aligned ?? Math.max(similarityPct, driftCorrectedSimPct), 1),
     };
     wells.push(cell);
     byContainerId[cid] = cell;
@@ -1949,13 +2737,10 @@ export function evaluatePlateReproducibility(
         )
       : 0;
 
-  const totalSpotDenom = totalSpotsA + totalSpotsB;
-  const spotF1Pct =
-    totalSpotDenom === 0 ? 100 : roundTo(((2 * strictMatchedCount) / totalSpotDenom) * 100, 1);
+  // Importance-weighted: faint spots and origin/front spots count less (see reproSpotImportance).
+  const spotF1Pct = weightTotal <= 1e-9 ? 100 : roundTo((weightMatchedRaw / weightTotal) * 100, 1);
   const driftCorrectedSpotF1Pct =
-    totalSpotDenom === 0
-      ? 100
-      : roundTo(((2 * driftCorrectedMatchedCount) / totalSpotDenom) * 100, 1);
+    weightTotal <= 1e-9 ? 100 : roundTo((weightMatchedAligned / weightTotal) * 100, 1);
   const exactCountAgreementPct =
     sharedWellCount > 0 ? roundTo((exactCountMatches / sharedWellCount) * 100, 1) : 0;
 
@@ -1982,10 +2767,47 @@ export function evaluatePlateReproducibility(
   let verdictLabel = 'Poor Reproducibility';
   let verdictExplanation = '';
 
+  const meanOf = (v: number[]) => (v.length ? roundTo(v.reduce((x, y) => x + y, 0) / v.length, 1) : null);
+  const meanTraceSimPct = meanOf(traceRawSims);
+  const meanTraceAlignedSimPct = meanOf(traceAlignedSims);
+  // Lane traces decide the verdict when most wells have them (newer exports).
+  const useTraces = sharedWellCount > 0 && traceWellCount >= sharedWellCount * 0.5;
+  const tiltNoteFor = (strong: boolean) =>
+    colDriftSpan >= 0.035
+      ? ` ${strong ? 'Strong' : 'Noticeable'} column-to-column front tilt (ΔRf span ${colDriftSpan.toFixed(3)} across Cols 1–9).`
+      : '';
+
   if (sharedWellCount === 0) {
     verdict = 'poor';
     verdictLabel = 'No Shared Wells';
     verdictExplanation = 'Plate A and Plate B do not share matching well IDs.';
+  } else if (useTraces && meanTraceSimPct !== null && meanTraceAlignedSimPct !== null) {
+    const matching = reproducibleWellCount + driftedWellCount;
+    const lineUpGain = meanTraceAlignedSimPct - meanTraceSimPct;
+    const traceText = `lane traces match ${meanTraceAlignedSimPct}% after line-up (${meanTraceSimPct}% as photographed); ${matching} of ${sharedWellCount} wells match`;
+    if (meanTraceSimPct >= TRACE_MATCH_PCT && divergentWellCount <= sharedWellCount * 0.15) {
+      verdict = 'high';
+      verdictLabel = 'Highly Reproducible';
+      verdictExplanation = `Strong plate-wide agreement: ${traceText}.${
+        divergentWellCount > 0 ? ` ${divergentWellCount} well${divergentWellCount === 1 ? '' : 's'} flagged below for review.` : ''
+      }`;
+    } else if (
+      meanTraceAlignedSimPct >= TRACE_MATCH_PCT - 2 &&
+      lineUpGain >= 3 &&
+      divergentWellCount <= sharedWellCount * 0.25
+    ) {
+      verdict = 'systematic-drift';
+      verdictLabel = 'Systematic Rf Shift';
+      verdictExplanation = `Chemistry is reproducible (${traceText}), but Plate B's spots ran at a different height (see line-up below) — typical of chamber saturation, solvent or plate-activity differences rather than different reaction outcomes.`;
+    } else if (meanTraceAlignedSimPct >= 78) {
+      verdict = 'moderate';
+      verdictLabel = 'Moderately Reproducible';
+      verdictExplanation = `Partial plate agreement: ${traceText}; ${divergentWellCount} wells differ.${tiltNoteFor(false)}`;
+    } else {
+      verdict = 'poor';
+      verdictLabel = 'Poor Reproducibility';
+      verdictExplanation = `Substantial plate-to-plate divergence: ${traceText}; ${divergentWellCount} wells differ.${tiltNoteFor(true)}`;
+    }
   } else if (
     meanSimilarityPct >= 88 &&
     spotF1Pct >= 85 &&
@@ -2002,47 +2824,91 @@ export function evaluatePlateReproducibility(
     }).${outlierNote}`;
   } else if (
     driftCorrectedMeanSimPct >= 85 &&
-    ((driftCorrectedMeanSimPct - meanSimilarityPct >= 4 &&
-      rfBias !== null &&
-      Math.abs(rfBias) >= 0.015) ||
-      (driftCorrectedSpotF1Pct - spotF1Pct >= 12 &&
-        rfBias !== null &&
-        Math.abs(rfBias) >= 0.018))
+    driftCorrectedSpotF1Pct >= 80 &&
+    (driftCorrectedMeanSimPct - meanSimilarityPct >= 4 || driftCorrectedSpotF1Pct - spotF1Pct >= 8) &&
+    alignment.some((a) => a.applied && (Math.abs(a.shiftAtMidRf) >= 0.012 || Math.abs(a.stretch - 1) >= 0.04))
   ) {
     verdict = 'systematic-drift';
     verdictLabel = 'Systematic Rf Shift';
-    const dir = (rfBias ?? 0) >= 0 ? 'higher' : 'lower';
-    verdictExplanation = `Chemistry is reproducible (${driftCorrectedMeanSimPct}% similarity & ${driftCorrectedSpotF1Pct}% F1 after removing bias), but Plate B ran uniformly ${Math.abs(
-      rfBias ?? 0
-    ).toFixed(3)} Rf ${dir} — consistent with eluent/chamber saturation drift rather than reaction failure.`;
-  } else if (meanSimilarityPct >= 70 && spotF1Pct >= 65) {
-    verdict = 'moderate';
-    verdictLabel = 'Moderately Reproducible';
-    const tiltNote =
-      colDriftSpan >= 0.035
-        ? ` Noticeable column-to-column front tilt (ΔRf span ${colDriftSpan.toFixed(3)} across Cols 1–9).`
-        : '';
-    verdictExplanation = `Partial plate agreement (${meanSimilarityPct}% similarity, ${spotF1Pct}% spot F1; ${divergentWellCount} divergent and ${driftedWellCount} Rf-drifted wells).${tiltNote}`;
+    verdictExplanation = `Chemistry is reproducible (${driftCorrectedMeanSimPct}% similarity & ${driftCorrectedSpotF1Pct}% spot match after lining the plates up), but Plate B's spots ran at a different height (see line-up below) — typical of chamber saturation, solvent or plate-activity differences rather than different reaction outcomes.`;
   } else {
-    verdict = 'poor';
-    verdictLabel = 'Poor Reproducibility';
-    const tiltNote =
-      colDriftSpan >= 0.035
-        ? ` Strong lateral front tilt detected (ΔRf span ${colDriftSpan.toFixed(3)} across Cols 1–9).`
-        : '';
-    verdictExplanation = `Substantial plate-to-plate divergence (${meanSimilarityPct}% similarity, ${spotF1Pct}% spot F1, ${divergentWellCount} of ${sharedWellCount} wells divergent).${tiltNote}`;
+    // Judge on the lined-up plates: a plain height shift is already reported above, so it
+    // should not by itself turn a plate "poor".
+    const simForVerdict = Math.max(meanSimilarityPct, driftCorrectedMeanSimPct);
+    const f1ForVerdict = Math.max(spotF1Pct, driftCorrectedSpotF1Pct);
+    const alignNote = alignmentSummary ? ' Scores are after lining Plate B up with Plate A.' : '';
+    if (simForVerdict >= 70 && f1ForVerdict >= 65) {
+      verdict = 'moderate';
+      verdictLabel = 'Moderately Reproducible';
+      const tiltNote =
+        colDriftSpan >= 0.035
+          ? ` Noticeable column-to-column front tilt (ΔRf span ${colDriftSpan.toFixed(3)} across Cols 1–9).`
+          : '';
+      verdictExplanation = `Partial plate agreement (${simForVerdict}% similarity, ${f1ForVerdict}% spot match; ${divergentWellCount} divergent and ${driftedWellCount} Rf-shifted wells).${alignNote}${tiltNote}`;
+    } else {
+      verdict = 'poor';
+      verdictLabel = 'Poor Reproducibility';
+      const tiltNote =
+        colDriftSpan >= 0.035
+          ? ` Strong lateral front tilt detected (ΔRf span ${colDriftSpan.toFixed(3)} across Cols 1–9).`
+          : '';
+      verdictExplanation = `Substantial plate-to-plate divergence (${simForVerdict}% similarity, ${f1ForVerdict}% spot match, ${divergentWellCount} of ${sharedWellCount} wells divergent).${alignNote}${tiltNote}`;
+    }
   }
 
   // Rank discrepant wells worst-first (divergent/drifted/low-similarity first)
   const discrepantWells = wells
     .filter((w) => w.status !== 'missing')
     .sort((a, b) => {
-      if (a.similarityPct !== b.similarityPct) return a.similarityPct - b.similarityPct;
+      if (a.matchPct !== b.matchPct) return a.matchPct - b.matchPct;
       if (Math.abs(b.spotCountDiff) !== Math.abs(a.spotCountDiff)) {
         return Math.abs(b.spotCountDiff) - Math.abs(a.spotCountDiff);
       }
       return (b.maxAbsDeltaRf ?? 0) - (a.maxAbsDeltaRf ?? 0);
     });
+
+  // Headline match for plots, and Rf agreement after the line-up.
+  const sharedCells = wells.filter((w) => w.status !== 'missing');
+  const matchPct = sharedCells.length
+    ? roundTo(sharedCells.reduce((acc, w) => acc + w.matchPct, 0) / sharedCells.length, 1)
+    : 0;
+  const matchBasis: 'traces' | 'spots' = useTraces ? 'traces' : 'spots';
+  const meanBy = (n: number, key: (w: WellReproducibilityCell) => number) => {
+    const out: Array<number | null> = [];
+    for (let i = 0; i < n; i += 1) {
+      const sel = sharedCells.filter((w) => (n === 6 ? w.rowIdx : w.colIdx) === i);
+      out.push(sel.length ? roundTo(sel.reduce((acc, w) => acc + key(w), 0) / sel.length, 1) : null);
+    }
+    return out;
+  };
+  const rowMeanMatchPct = meanBy(6, (w) => w.matchPct);
+  const colMeanMatchPct = meanBy(9, (w) => w.matchPct);
+  let rfBiasLinedUp: number | null = null;
+  let rfSdLinedUp: number | null = null;
+  let rfRmsdLinedUp: number | null = null;
+  let rfPearsonRLinedUp: number | null = null;
+  let rfSlopeLinedUp: number | null = null;
+  let rfInterceptLinedUp: number | null = null;
+  const columnMeanDeltaRfLinedUp: Array<number | null> = new Array(9).fill(null);
+  if (matchedPairs.length > 0) {
+    const d = matchedPairs.map((p) => p.deltaRfLinedUp);
+    const n = d.length;
+    const mean = d.reduce((a, b) => a + b, 0) / n;
+    rfBiasLinedUp = roundTo(mean, 4);
+    rfSdLinedUp = roundTo(Math.sqrt(n > 1 ? d.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1) : 0), 4);
+    rfRmsdLinedUp = roundTo(Math.sqrt(d.reduce((a, b) => a + b * b, 0) / n), 4);
+    const fit = pearsonAndLinearFit(
+      matchedPairs.map((p) => p.rfA),
+      matchedPairs.map((p) => p.rfBLinedUp)
+    );
+    rfPearsonRLinedUp = fit.r;
+    rfSlopeLinedUp = fit.slope;
+    rfInterceptLinedUp = fit.intercept;
+    for (let c = 0; c < 9; c += 1) {
+      const sel = matchedPairs.filter((p) => p.colIdx === c);
+      if (sel.length) columnMeanDeltaRfLinedUp[c] = roundTo(sel.reduce((a, p) => a + p.deltaRfLinedUp, 0) / sel.length, 3);
+    }
+  }
 
   return {
     datasetIdA: analysisA.dataset.id,
@@ -2083,6 +2949,22 @@ export function evaluatePlateReproducibility(
     byContainerId,
     matchedPairs,
     discrepantWells,
+    alignment,
+    alignmentSummary,
+    traceWellCount,
+    meanTraceSimPct,
+    meanTraceAlignedSimPct,
+    matchPct,
+    matchBasis,
+    rowMeanMatchPct,
+    colMeanMatchPct,
+    rfBiasLinedUp,
+    rfSdLinedUp,
+    rfRmsdLinedUp,
+    rfPearsonRLinedUp,
+    rfSlopeLinedUp,
+    rfInterceptLinedUp,
+    columnMeanDeltaRfLinedUp,
   };
 }
 
@@ -2092,7 +2974,8 @@ export function evaluatePlateReproducibility(
  */
 export function buildPlateReproducibilityMatrix(
   analyses: PlateAnalysisResult[],
-  rfTolerance = 0.03
+  rfTolerance = 0.03,
+  channelMode: TlcChannelViewMode = 'merged'
 ): MultiPlateReproMatrixCell[][] {
   const n = analyses.length;
   const matrix: MultiPlateReproMatrixCell[][] = [];
@@ -2117,9 +3000,11 @@ export function buildPlateReproducibilityMatrix(
           rfBias: 0,
           verdict: 'high',
           verdictLabel: 'Self',
+          matchPct: 100,
+          matchBasis: 'spots',
         });
       } else {
-        const rep = evaluatePlateReproducibility(a, b, rfTolerance);
+        const rep = evaluatePlateReproducibility(a, b, rfTolerance, channelMode);
         row.push({
           rowIndex: i,
           colIndex: j,
@@ -2134,6 +3019,8 @@ export function buildPlateReproducibilityMatrix(
           rfBias: rep.rfBias,
           verdict: rep.verdict,
           verdictLabel: rep.verdictLabel,
+          matchPct: rep.matchPct,
+          matchBasis: rep.matchBasis,
         });
       }
     }

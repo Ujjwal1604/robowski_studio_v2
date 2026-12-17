@@ -31,6 +31,7 @@ import {
   getChannelHistogram,
   getChannelFrontBandProfile,
   getEffectiveLaneSpots,
+  spotMeasureTraces,
   getLane2dMetrics,
   predictWellReactions,
   tlcFront,
@@ -105,7 +106,7 @@ function resolveSpotsForSnapshot(
     detectorMode: tlcSet.spotDetectorMode,
     minSpotWidthFrac: tlcSet.minSpotWidthFrac,
   });
-  return getEffectiveLaneSpots(lane, merged);
+  return getEffectiveLaneSpots(lane, merged, spotMeasureTraces(profiles, origin, front, lane.spotRadius));
 }
 
 function downloadCsvFile(filename: string, csv: string) {

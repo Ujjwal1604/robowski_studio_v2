@@ -114,6 +114,14 @@ export const ReproducibilityScorecard: React.FC<ReproducibilityScorecardProps> =
             <div style={{ fontSize: 12.5, color: 'var(--fg)', marginTop: 3, lineHeight: 1.48 }}>
               {report.verdictExplanation}
             </div>
+            {report.alignmentSummary ? (
+              <div
+                style={{ fontSize: 11.5, color: 'var(--mut)', marginTop: 3 }}
+                title="Before the 'lined up' scores, Plate B's Rf values are shifted (and slightly stretched) per plate half, with a smooth side-to-side correction for an uneven solvent front. Spots on the origin or front are not moved."
+              >
+                Plate B lined up to Plate A: {report.alignmentSummary}
+              </div>
+            ) : null}
           </div>
         </div>
 
@@ -137,15 +145,32 @@ export const ReproducibilityScorecard: React.FC<ReproducibilityScorecardProps> =
           paddingTop: 2,
         }}
       >
+        {report.traceWellCount > 0 && report.meanTraceAlignedSimPct !== null ? (
+          <div style={{ borderRight: '1px solid var(--line2)', paddingRight: 10 }}>
+            <div
+              style={{ fontSize: 11, fontWeight: 600, color: 'var(--mut)' }}
+              title="How well each lane's whole densitogram trace matches between the plates (shape correlation, origin/front count less). Needs no spot picking, so it decides the well status when both exports carry traces."
+            >
+              Lane Trace Match
+            </div>
+            <div className="mono" style={{ fontSize: 21, fontWeight: 700, color: pal.color, marginTop: 2 }}>
+              {report.meanTraceAlignedSimPct.toFixed(1)}%
+            </div>
+            <div className="mono" style={{ fontSize: 11, color: 'var(--mut)', marginTop: 2 }}>
+              lined up · {report.meanTraceSimPct?.toFixed(1) ?? '—'}% as photographed · {report.traceWellCount} wells
+            </div>
+          </div>
+        ) : null}
+
         <div style={{ borderRight: '1px solid var(--line2)', paddingRight: 10 }}>
           <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--mut)' }}>
-            Mean Well Similarity
+            {report.traceWellCount > 0 ? 'Spot-List Similarity' : 'Mean Well Similarity'}
           </div>
           <div className="mono" style={{ fontSize: 21, fontWeight: 700, color: pal.color, marginTop: 2 }}>
             {report.meanSimilarityPct.toFixed(1)}%
           </div>
           <div className="mono" style={{ fontSize: 11, color: 'var(--mut)', marginTop: 2 }}>
-            Median {report.medianSimilarityPct.toFixed(1)}% · Drift-corr {report.driftCorrectedMeanSimPct.toFixed(1)}%
+            Median {report.medianSimilarityPct.toFixed(1)}% · Lined up {report.driftCorrectedMeanSimPct.toFixed(1)}%
             {driftGain >= 3 ? (
               <span style={{ color: '#0284c7', fontWeight: 600 }}> (+{driftGain.toFixed(1)}%)</span>
             ) : null}
@@ -153,14 +178,17 @@ export const ReproducibilityScorecard: React.FC<ReproducibilityScorecardProps> =
         </div>
 
         <div style={{ borderRight: '1px solid var(--line2)', paddingRight: 10 }}>
-          <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--mut)' }}>
-            Spot Match F1 (±{report.rfTolerance.toFixed(2)} Rf)
+          <div
+            style={{ fontSize: 11, fontWeight: 600, color: 'var(--mut)' }}
+            title="Share of spots that have a partner on the other plate within the Rf tolerance. Faint spots and spots near the origin or solvent front count less."
+          >
+            Spot Match (±{report.rfTolerance.toFixed(2)} Rf, weighted)
           </div>
           <div className="mono" style={{ fontSize: 21, fontWeight: 700, color: 'var(--fg)', marginTop: 2 }}>
             {report.spotF1Pct.toFixed(1)}%
           </div>
           <div className="mono" style={{ fontSize: 11, color: 'var(--mut)', marginTop: 2 }}>
-            {report.strictMatchedCount} matched · {report.totalSpotsA}A / {report.totalSpotsB}B · Corr {report.driftCorrectedSpotF1Pct.toFixed(0)}%
+            {report.strictMatchedCount} matched · {report.totalSpotsA}A / {report.totalSpotsB}B · Lined up {report.driftCorrectedSpotF1Pct.toFixed(0)}%
           </div>
         </div>
 
@@ -209,7 +237,7 @@ export const ReproducibilityScorecard: React.FC<ReproducibilityScorecardProps> =
             </span>
           </div>
           <div style={{ fontSize: 11, color: 'var(--mut)', marginTop: 2 }}>
-            Reproducible · Rf Drifted · Divergent
+            Reproducible · Matches after line-up · Divergent
           </div>
         </div>
       </div>
@@ -273,7 +301,7 @@ export const MultiPlateReproMatrix: React.FC<MultiPlateReproMatrixProps> = ({
           </div>
         </div>
         <div className="mono" style={{ fontSize: 11, color: 'var(--mut)' }}>
-          Top: Mean Sim % · Bottom: Spot F1 % &amp; Rf RMSD
+          Match % after lining the plates up (lane traces when the exports have them)
         </div>
       </div>
 
@@ -368,11 +396,10 @@ export const MultiPlateReproMatrix: React.FC<MultiPlateReproMatrixProps> = ({
                         ) : (
                           <>
                             <span className="mono" style={{ fontSize: 14, fontWeight: 700 }}>
-                              {cell.meanSimilarityPct.toFixed(1)}%
+                              {cell.matchPct.toFixed(1)}%
                             </span>
                             <span className="mono" style={{ fontSize: 10.5, color: 'var(--fg2)' }}>
-                              F1 {cell.spotF1Pct.toFixed(0)}% · RMSD{' '}
-                              {cell.rfRmsd !== null ? cell.rfRmsd.toFixed(3) : '—'}
+                              {cell.matchBasis === 'traces' ? 'lane traces' : 'spot lists'}, lined up
                             </span>
                             <span style={{ fontSize: 10, fontWeight: 600, color: st.fg }}>
                               {cell.verdictLabel}
@@ -428,13 +455,14 @@ export const WellReproducibilityMatrixGrid: React.FC<WellReproducibilityMatrixGr
     }
 
     if (lens === 'similarity') {
-      const s = cell.similarityPct;
+      // Headline match: lined-up lane traces when the exports have them, else lined-up spot lists.
+      const s = cell.matchPct;
       let bg = 'rgba(220, 38, 38, 0.22)';
       let fg = '#b91c1c';
-      if (s >= 92 && cell.spotCountDiff === 0) {
+      if (s >= 90) {
         bg = 'rgba(22, 163, 74, 0.16)';
         fg = '#15803d';
-      } else if (s >= 82) {
+      } else if (s >= 80) {
         bg = 'rgba(13, 148, 136, 0.16)';
         fg = '#0f766e';
       } else if (s >= 68) {
@@ -442,11 +470,7 @@ export const WellReproducibilityMatrixGrid: React.FC<WellReproducibilityMatrixGr
         fg = '#b45309';
       }
       const sub =
-        cell.spotCountDiff !== 0
-          ? `${cell.spotCountA}→${cell.spotCountB}sp`
-          : cell.status === 'drifted'
-            ? 'drift'
-            : `${cell.matchedSpots}/${Math.max(cell.spotCountA, cell.spotCountB)}`;
+        cell.status === 'reproducible' ? 'same' : cell.status === 'drifted' ? 'lined up' : 'differs';
       return { bg, fg, primary: `${Math.round(s)}%`, sub };
     }
 
@@ -546,7 +570,7 @@ export const WellReproducibilityMatrixGrid: React.FC<WellReproducibilityMatrixGr
         <div className="seg sm">
           {(
             [
-              ['similarity', 'Sim %'],
+              ['similarity', report.matchBasis === 'traces' ? 'Trace Match %' : 'Match %'],
               ['rf-drift', 'Rf Drift (ΔRf)'],
               ['spot-diff', 'Spot Count'],
               ['area-diff', 'Area Diff'],
@@ -595,7 +619,7 @@ export const WellReproducibilityMatrixGrid: React.FC<WellReproducibilityMatrixGr
           {/* 6 Plate Rows + Right Marginal */}
           {ROW_LETTERS.map((rowLetter, r) => {
             const rowAvg =
-              lens === 'rf-drift' ? report.rowMeanDeltaRf[r] : report.rowMeanSimPct[r];
+              lens === 'rf-drift' ? report.rowMeanDeltaRf[r] : report.rowMeanMatchPct[r];
             return (
               <React.Fragment key={rowLetter}>
                 <div
@@ -622,7 +646,9 @@ export const WellReproducibilityMatrixGrid: React.FC<WellReproducibilityMatrixGr
                       onDoubleClick={() => onInspectWellPair(cid)}
                       onMouseEnter={() => setHoveredCid(cid)}
                       onMouseLeave={() => setHoveredCid(null)}
-                      title={`${rowLetter}${c + 1}: ${cell?.statusLabel || 'Missing'} · Sim ${cell?.similarityPct ?? 0}% · Spots ${cell?.spotCountA ?? 0}→${cell?.spotCountB ?? 0}`}
+                      title={`${rowLetter}${c + 1}: ${cell?.statusLabel || 'Missing'}${
+                        cell?.traceAlignedSimPct != null ? ` · Trace ${cell.traceAlignedSimPct}%` : ''
+                      } · Sim ${cell?.similarityPct ?? 0}% · Spots ${cell?.spotCountA ?? 0}→${cell?.spotCountB ?? 0}`}
                       style={{
                         height: 44,
                         padding: '2px 3px',
@@ -679,9 +705,9 @@ export const WellReproducibilityMatrixGrid: React.FC<WellReproducibilityMatrixGr
                           ? Math.abs(rowAvg) > 0.02
                             ? 'var(--warn)'
                             : 'var(--fg2)'
-                          : rowAvg < 75
+                          : rowAvg < 68
                             ? 'var(--bad)'
-                            : rowAvg < 88
+                            : rowAvg < 80
                               ? 'var(--warn)'
                               : 'var(--ok)',
                   }}
@@ -705,7 +731,7 @@ export const WellReproducibilityMatrixGrid: React.FC<WellReproducibilityMatrixGr
           </div>
           {Array.from({ length: 9 }, (_, c) => {
             const colAvg =
-              lens === 'rf-drift' ? report.columnMeanDeltaRf[c] : report.colMeanSimPct[c];
+              lens === 'rf-drift' ? report.columnMeanDeltaRf[c] : report.colMeanMatchPct[c];
             return (
               <div
                 key={`cm_${c}`}
@@ -729,9 +755,9 @@ export const WellReproducibilityMatrixGrid: React.FC<WellReproducibilityMatrixGr
                             ? '#b45309'
                             : '#1d4ed8'
                           : 'var(--fg2)'
-                        : colAvg < 75
+                        : colAvg < 68
                           ? 'var(--bad)'
-                          : colAvg < 88
+                          : colAvg < 80
                             ? 'var(--warn)'
                             : 'var(--ok)',
                 }}
@@ -761,7 +787,7 @@ export const WellReproducibilityMatrixGrid: React.FC<WellReproducibilityMatrixGr
           >
             {lens === 'rf-drift'
               ? fmtSigned(report.rfBias, 2)
-              : `${Math.round(report.meanSimilarityPct)}%`}
+              : `${Math.round(report.matchPct)}%`}
           </div>
         </div>
       </div>
@@ -785,7 +811,11 @@ export const WellReproducibilityMatrixGrid: React.FC<WellReproducibilityMatrixGr
         >
           <span>
             <strong style={{ color: 'var(--fg)' }}>{activeHoverCell.well}</strong> ·{' '}
-            {activeHoverCell.statusLabel} · Sim {activeHoverCell.similarityPct.toFixed(1)}% (drift-corr{' '}
+            {activeHoverCell.statusLabel}
+            {activeHoverCell.traceAlignedSimPct != null
+              ? ` · Trace ${activeHoverCell.traceAlignedSimPct.toFixed(1)}% (as photographed ${(activeHoverCell.traceSimilarityPct ?? 0).toFixed(1)}%)`
+              : ''}{' '}
+            · Sim {activeHoverCell.similarityPct.toFixed(1)}% (lined up{' '}
             {activeHoverCell.driftCorrectedSimPct.toFixed(1)}%) · Spots {activeHoverCell.spotCountA}→
             {activeHoverCell.spotCountB} · ΔRf {fmtSigned(activeHoverCell.meanSignedDeltaRf, 3)}
           </span>
@@ -828,7 +858,44 @@ export const RfParityAndDriftPlots: React.FC<RfParityAndDriftPlotsProps> = ({
   const paritySvgRef = useRef<SVGSVGElement | null>(null);
   const driftSvgRef = useRef<SVGSVGElement | null>(null);
 
-  const pairs = report.matchedPairs;
+  // Plate B "as photographed" or after lining it up with Plate A (default when a line-up was fitted).
+  const hasLineUp = report.alignment.some((a) => a.applied);
+  const [view, setView] = useState<'linedUp' | 'photo'>(hasLineUp ? 'linedUp' : 'photo');
+  const linedUp = view === 'linedUp' && hasLineUp;
+  const pairs = useMemo(
+    () =>
+      linedUp
+        ? report.matchedPairs.map((p) => ({
+            ...p,
+            rfB: p.rfBLinedUp,
+            deltaRf: p.deltaRfLinedUp,
+            meanRf: (p.rfA + p.rfBLinedUp) / 2,
+            withinTol: Math.abs(p.deltaRfLinedUp) <= report.rfTolerance + 1e-9,
+          }))
+        : report.matchedPairs,
+    [linedUp, report]
+  );
+  const rv = linedUp
+    ? {
+        rfBias: report.rfBiasLinedUp,
+        rfSd: report.rfSdLinedUp,
+        rfRmsd: report.rfRmsdLinedUp,
+        rfPearsonR: report.rfPearsonRLinedUp,
+        rfSlope: report.rfSlopeLinedUp,
+        rfIntercept: report.rfInterceptLinedUp,
+        columnMeanDeltaRf: report.columnMeanDeltaRfLinedUp,
+      }
+    : report;
+  const viewToggle = hasLineUp ? (
+    <div className="seg sm" title="Lined up: Plate B shifted to Plate A as described in the line-up line above. As photographed: raw Rf values.">
+      <button type="button" className={linedUp ? 'on' : ''} onClick={() => setView('linedUp')}>
+        Lined up
+      </button>
+      <button type="button" className={!linedUp ? 'on' : ''} onClick={() => setView('photo')}>
+        As photographed
+      </button>
+    </div>
+  ) : null;
 
   // Compute Bland-Altman Y range symmetrically around 0
   const maxAbsDrift = useMemo(() => {
@@ -836,11 +903,11 @@ export const RfParityAndDriftPlots: React.FC<RfParityAndDriftPlotsProps> = ({
     for (const p of pairs) {
       if (Math.abs(p.deltaRf) > m) m = Math.abs(p.deltaRf);
     }
-    if (report.rfBias !== null && report.rfSd !== null) {
-      m = Math.max(m, Math.abs(report.rfBias) + 2.1 * report.rfSd);
+    if (rv.rfBias !== null && rv.rfSd !== null) {
+      m = Math.max(m, Math.abs(rv.rfBias) + 2.1 * rv.rfSd);
     }
     return Math.min(0.25, Math.ceil(m * 100) / 100 + 0.01);
-  }, [pairs, report.rfTolerance, report.rfBias, report.rfSd]);
+  }, [pairs, report.rfTolerance, rv.rfBias, rv.rfSd]);
 
   // SVG dimensions
   const pw = 420;
@@ -872,13 +939,13 @@ export const RfParityAndDriftPlots: React.FC<RfParityAndDriftPlotsProps> = ({
   ].join(' ');
 
   // Column mean ΔRf polyline points
-  const colMeanPoints = report.columnMeanDeltaRf
+  const colMeanPoints = rv.columnMeanDeltaRf
     .map((v, c) => (v !== null ? `${pxCol(c).toFixed(1)},${pyDelta(v).toFixed(1)}` : null))
     .filter((s): s is string => s !== null)
     .join(' ');
 
-  const bias = report.rfBias ?? 0;
-  const sd = report.rfSd ?? 0;
+  const bias = rv.rfBias ?? 0;
+  const sd = rv.rfSd ?? 0;
   const loaHi = bias + 1.96 * sd;
   const loaLo = bias - 1.96 * sd;
 
@@ -904,26 +971,27 @@ export const RfParityAndDriftPlots: React.FC<RfParityAndDriftPlotsProps> = ({
         >
           <div>
             <div style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--fg)' }}>
-              Rf Parity Plot (Plate A vs. Plate B)
+              Rf Parity Plot (Plate A vs. Plate B{linedUp ? ', lined up' : ''})
             </div>
             <div style={{ fontSize: 11.5, color: 'var(--mut)' }}>
               Points inside the shaded ±{tol.toFixed(2)} corridor reproduce Rf within tolerance
             </div>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            {viewToggle}
             <div className="mono" style={{ fontSize: 11, color: 'var(--fg2)' }}>
-              r = {report.rfPearsonR !== null ? report.rfPearsonR.toFixed(3) : '—'} · n = {pairs.length}
+              r = {rv.rfPearsonR !== null ? rv.rfPearsonR.toFixed(3) : '—'} · n = {pairs.length}
             </div>
             <ChartExportBar
               svgRef={paritySvgRef}
               compact
               filename={`Rf_Parity_${report.labelA}_vs_${report.labelB}`}
-              title={`Rf Parity: ${report.labelA} vs ${report.labelB}`}
-              subtitle={`r = ${report.rfPearsonR !== null ? report.rfPearsonR.toFixed(3) : '—'} · RMSD = ${report.rfRmsd !== null ? report.rfRmsd.toFixed(3) : '—'} · ±${tol.toFixed(2)} tol`}
+              title={`Rf Parity: ${report.labelA} vs ${report.labelB}${linedUp ? " (lined up)" : ""}`}
+              subtitle={`r = ${rv.rfPearsonR !== null ? rv.rfPearsonR.toFixed(3) : '—'} · RMSD = ${rv.rfRmsd !== null ? rv.rfRmsd.toFixed(3) : '—'} · ±${tol.toFixed(2)} tol`}
               interactiveSpec={(): InteractiveChartSpec => ({
                 kind: 'scatter',
                 title: `Rf Parity: ${report.labelA} vs ${report.labelB}`,
-                subtitle: `r = ${report.rfPearsonR !== null ? report.rfPearsonR.toFixed(3) : '—'} · RMSD = ${report.rfRmsd !== null ? report.rfRmsd.toFixed(3) : '—'} · n = ${pairs.length}`,
+                subtitle: `r = ${rv.rfPearsonR !== null ? rv.rfPearsonR.toFixed(3) : '—'} · RMSD = ${rv.rfRmsd !== null ? rv.rfRmsd.toFixed(3) : '—'} · n = ${pairs.length}`,
                 xLabel: `Plate A Rf (${report.labelA})`,
                 yLabel: `Plate B Rf (${report.labelB})`,
                 xMin: 0,
@@ -935,10 +1003,10 @@ export const RfParityAndDriftPlots: React.FC<RfParityAndDriftPlotsProps> = ({
                 diagonal: true,
                 tolBand: tol,
                 trendLine:
-                  report.rfSlope !== null && report.rfIntercept !== null
+                  rv.rfSlope !== null && rv.rfIntercept !== null
                     ? [
-                        { x: 0, y: Math.max(0, Math.min(1, report.rfIntercept)) },
-                        { x: 1, y: Math.max(0, Math.min(1, report.rfSlope + report.rfIntercept)) },
+                        { x: 0, y: Math.max(0, Math.min(1, rv.rfIntercept)) },
+                        { x: 1, y: Math.max(0, Math.min(1, rv.rfSlope + rv.rfIntercept)) },
                       ]
                     : undefined,
                 points: pairs.map((p) => ({
@@ -1011,12 +1079,12 @@ export const RfParityAndDriftPlots: React.FC<RfParityAndDriftPlotsProps> = ({
           />
 
           {/* Linear Regression Fit */}
-          {report.rfSlope !== null && report.rfIntercept !== null && (
+          {rv.rfSlope !== null && rv.rfIntercept !== null && (
             <line
               x1={pxRf(0)}
-              y1={pyRf(Math.max(0, Math.min(1, report.rfIntercept)))}
+              y1={pyRf(Math.max(0, Math.min(1, rv.rfIntercept)))}
               x2={pxRf(1)}
-              y2={pyRf(Math.max(0, Math.min(1, report.rfSlope + report.rfIntercept)))}
+              y2={pyRf(Math.max(0, Math.min(1, rv.rfSlope + rv.rfIntercept)))}
               stroke="var(--acc)"
               strokeWidth={1.4}
               opacity={0.75}
@@ -1063,7 +1131,7 @@ export const RfParityAndDriftPlots: React.FC<RfParityAndDriftPlotsProps> = ({
             fill="var(--fg2)"
             transform={`rotate(-90 12 ${padT + plotH / 2})`}
           >
-            Plate B Rf
+            {linedUp ? 'Plate B Rf (lined up)' : 'Plate B Rf'}
           </text>
         </svg>
 
@@ -1080,9 +1148,9 @@ export const RfParityAndDriftPlots: React.FC<RfParityAndDriftPlotsProps> = ({
           }}
         >
           <span>
-            {report.rfSlope !== null && report.rfIntercept !== null
-              ? `Fit: y = ${report.rfSlope.toFixed(2)}x ${report.rfIntercept >= 0 ? '+' : '−'} ${Math.abs(
-                  report.rfIntercept
+            {rv.rfSlope !== null && rv.rfIntercept !== null
+              ? `Fit: y = ${rv.rfSlope.toFixed(2)}x ${rv.rfIntercept >= 0 ? '+' : '−'} ${Math.abs(
+                  rv.rfIntercept
                 ).toFixed(3)}`
               : 'Insufficient paired spots for regression'}
           </span>
@@ -1141,12 +1209,12 @@ export const RfParityAndDriftPlots: React.FC<RfParityAndDriftPlotsProps> = ({
               svgRef={driftSvgRef}
               compact
               filename={`Bland_Altman_Drift_${report.labelA}_vs_${report.labelB}`}
-              title={`Bland–Altman Rf Drift (${driftXAxis === 'column' ? 'By Column' : 'By Mean Rf'})`}
-              subtitle={`${report.labelA} vs ${report.labelB} · Bias ${fmtSigned(report.rfBias, 3)} · 95% LoA [${fmtSigned(loaLo, 3)}, ${fmtSigned(loaHi, 3)}]`}
+              title={`Bland–Altman Rf Drift (${driftXAxis === "column" ? "By Column" : "By Mean Rf"}${linedUp ? ", lined up" : ""})`}
+              subtitle={`${report.labelA} vs ${report.labelB} · Bias ${fmtSigned(rv.rfBias, 3)} · 95% LoA [${fmtSigned(loaLo, 3)}, ${fmtSigned(loaHi, 3)}]`}
               interactiveSpec={(): InteractiveChartSpec => ({
                 kind: 'scatter',
                 title: `Bland–Altman Rf Drift: ${report.labelA} vs ${report.labelB}`,
-                subtitle: `Bias ${fmtSigned(report.rfBias, 3)} · ±1.96 SD [${fmtSigned(loaLo, 3)}, ${fmtSigned(loaHi, 3)}]`,
+                subtitle: `Bias ${fmtSigned(rv.rfBias, 3)} · ±1.96 SD [${fmtSigned(loaLo, 3)}, ${fmtSigned(loaHi, 3)}]`,
                 xLabel: driftXAxis === 'column' ? 'Plate Column (1–9)' : 'Mean Rf = (Rf A + Rf B) / 2',
                 yLabel: 'ΔRf (Plate B − Plate A)',
                 xMin: driftXAxis === 'column' ? 0.5 : 0,
@@ -1167,7 +1235,7 @@ export const RfParityAndDriftPlots: React.FC<RfParityAndDriftPlotsProps> = ({
                 ],
                 trendLine:
                   driftXAxis === 'column'
-                    ? report.columnMeanDeltaRf
+                    ? rv.columnMeanDeltaRf
                         .map((v, c) => (v !== null ? { x: c + 1, y: v } : null))
                         .filter((pt): pt is { x: number; y: number } => pt !== null)
                     : undefined,
@@ -1374,7 +1442,7 @@ export const RfParityAndDriftPlots: React.FC<RfParityAndDriftPlotsProps> = ({
           }}
         >
           <span>
-            Bias {fmtSigned(report.rfBias, 3)} · 95% LoA [{fmtSigned(loaLo, 3)}, {fmtSigned(loaHi, 3)}]
+            Bias {fmtSigned(rv.rfBias, 3)} · 95% LoA [{fmtSigned(loaLo, 3)}, {fmtSigned(loaHi, 3)}]
           </span>
           <span>Dashed blue: mean bias · Dotted amber: ±1.96 SD</span>
         </div>
@@ -1402,9 +1470,8 @@ export const DiscrepantWellsTable: React.FC<DiscrepantWellsTableProps> = ({
 
   const flagged = useMemo(
     () =>
-      report.discrepantWells.filter(
-        (w) => w.status !== 'reproducible' || w.similarityPct < 90 || w.spotCountDiff !== 0
-      ),
+      // Wells worth a look: the ones that don't match even after lining the plates up.
+      report.discrepantWells.filter((w) => w.status === 'divergent'),
     [report.discrepantWells]
   );
 
@@ -1424,13 +1491,13 @@ export const DiscrepantWellsTable: React.FC<DiscrepantWellsTableProps> = ({
       >
         <div>
           <div style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--fg)' }}>
-            Discrepant &amp; Drifted Wells Ranking
+            Wells to Review
             <span className="mono" style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--mut)', marginLeft: 8 }}>
-              {flagged.length} flagged of {report.sharedWellCount} shared wells
+              {flagged.length} of {report.sharedWellCount} wells differ after line-up
             </span>
           </div>
           <div style={{ fontSize: 11.5, color: 'var(--mut)' }}>
-            Sorted worst-first by chromatogram similarity, spot-count mismatch, and Rf shift
+            Wells that differ even after line-up, worst first ({report.matchBasis === 'traces' ? 'by lane-trace match' : 'by spot-list match'})
           </div>
         </div>
 
@@ -1465,8 +1532,8 @@ export const DiscrepantWellsTable: React.FC<DiscrepantWellsTableProps> = ({
               <tr>
                 <th>Well</th>
                 <th>Status</th>
-                <th style={{ textAlign: 'right' }}>Sim %</th>
-                <th style={{ textAlign: 'right' }}>Drift-Corr %</th>
+                <th style={{ textAlign: 'right' }}>{report.matchBasis === 'traces' ? 'Trace Match %' : 'Match %'}</th>
+                <th style={{ textAlign: 'right' }}>Spot-List Sim %</th>
                 <th style={{ textAlign: 'center' }}>Spots (A → B)</th>
                 <th style={{ textAlign: 'right' }}>Mean ΔRf</th>
                 <th style={{ textAlign: 'right' }}>Max |ΔArea|</th>
@@ -1503,17 +1570,17 @@ export const DiscrepantWellsTable: React.FC<DiscrepantWellsTableProps> = ({
                         textAlign: 'right',
                         fontWeight: 700,
                         color:
-                          w.similarityPct >= 88
+                          w.matchPct >= 90
                             ? 'var(--ok)'
-                            : w.similarityPct >= 70
+                            : w.matchPct >= 80
                               ? 'var(--warn)'
                               : 'var(--bad)',
                       }}
                     >
-                      {w.similarityPct.toFixed(1)}%
+                      {w.matchPct.toFixed(1)}%
                     </td>
                     <td className="mono" style={{ textAlign: 'right', color: 'var(--fg2)' }}>
-                      {w.driftCorrectedSimPct.toFixed(1)}%
+                      {Math.max(w.similarityPct, w.driftCorrectedSimPct).toFixed(1)}%
                     </td>
                     <td className="mono" style={{ textAlign: 'center' }}>
                       {w.spotCountA} <ArrowRight size={11} style={{ verticalAlign: 'middle' }} />{' '}

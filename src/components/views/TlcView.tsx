@@ -369,6 +369,38 @@ function drawLanePanels(
   });
 }
 
+// Small drop-down menu for the TLC toolbar: closes after a choice, on Escape, or on a click elsewhere
+const TlcToolMenu: React.FC<{ label: string; title?: string; children: React.ReactNode }> = ({ label, title, children }) => {
+  const ref = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    const close = (e: Event) => {
+      const d = ref.current;
+      if (!d || !d.open) return;
+      if (e instanceof KeyboardEvent ? e.key === 'Escape' : !d.contains(e.target as Node)) d.open = false;
+    };
+    document.addEventListener('mousedown', close);
+    document.addEventListener('keydown', close);
+    return () => {
+      document.removeEventListener('mousedown', close);
+      document.removeEventListener('keydown', close);
+    };
+  }, []);
+  return (
+    <details
+      ref={ref}
+      className="tlcmenu"
+      onClick={(e) => {
+        if ((e.target as HTMLElement).closest('.tlcmenu-list button') && ref.current) ref.current.open = false;
+      }}
+    >
+      <summary className="btn" title={title}>
+        {label} <span aria-hidden="true" className="tlcmenu-caret">▾</span>
+      </summary>
+      <div className="tlcmenu-list">{children}</div>
+    </details>
+  );
+};
+
 // Well cell component for the 6x9 plate grid
 interface TlcWellCellProps {
   wellIndex: number;
@@ -3866,35 +3898,6 @@ export const TlcView: React.FC = () => {
                 </button>
               </div>
 
-              <div
-                style={{
-                  display: 'inline-flex',
-                  borderRadius: '6px',
-                  border: '1px solid var(--border)',
-                  background: 'var(--soft, #f8fafc)',
-                }}
-              >
-                <button
-                  type="button"
-                  className="btn sm"
-                  disabled={gtBusy}
-                  onClick={handleScoreGroundTruth}
-                  title="Score the 2D, densitogram and 1D spot detectors against this plate's verified lanes (lanes whose spots you edited, cleared, or accepted as truth)"
-                  style={{ borderRadius: '5px 0 0 5px', margin: 0, fontSize: '11px', padding: '4px 8px' }}
-                >
-                  🎯 Score detectors ({gtVerifiedCount} verified)
-                </button>
-                <button
-                  type="button"
-                  className="btn sm"
-                  disabled={gtBusy}
-                  onClick={handleExportGroundTruth}
-                  title="Export verified lanes (pixels + spots) as a ground-truth file for `npm run tlc:eval`"
-                  style={{ borderRadius: '0 5px 5px 0', margin: 0, fontSize: '11px', padding: '4px 8px', borderLeft: '1px solid var(--border)' }}
-                >
-                  Export ground truth
-                </button>
-              </div>
 
               {sets.length > 1 && (
                 <div
@@ -3958,88 +3961,115 @@ export const TlcView: React.FC = () => {
           </div>
         )}
 
-        {/* Set Tabs */}
-        <div className="tlcsets" role="group" aria-label="TLC sets" style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '10px' }}>
-          {sets.map((x, i) => (
-            <div
-              key={x.uid}
-              className={`tlcsetbtn ${i === cur ? 'on' : ''}`}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                padding: '0 4px 0 10px',
-                gap: '4px',
-              }}
-            >
-              <button
-                type="button"
-                onClick={() => setCur(i)}
+        {/* Set: solvent-set tabs, name and delete */}
+        <div className="tlcrow">
+          <span className="tlcrow-label">Set</span>
+          <div className="tlcsets" role="group" aria-label="TLC sets" style={{ display: 'contents' }}>
+            {sets.map((x, i) => (
+              <div
+                key={x.uid}
+                className={`tlcsetbtn ${i === cur ? 'on' : ''}`}
                 style={{
-                  border: 'none',
-                  background: 'transparent',
-                  padding: '6px 0',
-                  color: 'inherit',
-                  font: 'inherit',
-                  cursor: 'pointer',
                   display: 'inline-flex',
                   alignItems: 'center',
+                  padding: '0 4px 0 10px',
                   gap: '4px',
                 }}
               >
-                {isMultiSet ? <b>{tlcLetter(i)} </b> : null}
-                <span>{x.name}</span>
-              </button>
-              {sets.length > 1 && (
                 <button
                   type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleRemoveSetIndex(i);
-                  }}
-                  title={`Delete ${x.name}`}
+                  onClick={() => setCur(i)}
                   style={{
                     border: 'none',
                     background: 'transparent',
-                    cursor: 'pointer',
+                    padding: '6px 0',
                     color: 'inherit',
-                    opacity: i === cur ? 0.82 : 0.65,
-                    padding: '2px 4px',
-                    fontSize: '12px',
-                    lineHeight: 1,
-                    borderRadius: '4px',
-                  }}
-                  onMouseEnter={(e) => {
-                    e.currentTarget.style.opacity = '1';
-                  }}
-                  onMouseLeave={(e) => {
-                    e.currentTarget.style.opacity = i === cur ? '0.82' : '0.65';
+                    font: 'inherit',
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '4px',
                   }}
                 >
-                  ✕
+                  {isMultiSet ? <b>{tlcLetter(i)} </b> : null}
+                  <span>{x.name}</span>
                 </button>
-              )}
-            </div>
-          ))}
-          <button type="button" className="btn sm" onClick={handleAddSet}>
-            + Add Solvent Set
-          </button>
-          <button
-            type="button"
-            className="btn sm pri"
-            onClick={() => setShowSolventAdvisor(true)}
-            style={{
-              background: '#10b981',
-              borderColor: '#059669',
-              color: '#fff',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px',
-              fontWeight: 600,
-            }}
-            title="Suggest a finite set of TLC solvent systems for all 54 wells (prioritizing High & Medium predicted products) or run a single-reaction query"
-          >
-            ✦ 54-Well / AI Solvent Advisor
-          </button>
+                {sets.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleRemoveSetIndex(i);
+                    }}
+                    title={`Delete ${x.name}`}
+                    style={{
+                      border: 'none',
+                      background: 'transparent',
+                      cursor: 'pointer',
+                      color: 'inherit',
+                      opacity: i === cur ? 0.82 : 0.65,
+                      padding: '2px 4px',
+                      fontSize: '12px',
+                      lineHeight: 1,
+                      borderRadius: '4px',
+                    }}
+                    onMouseEnter={(e) => {
+                      e.currentTarget.style.opacity = '1';
+                    }}
+                    onMouseLeave={(e) => {
+                      e.currentTarget.style.opacity = i === cur ? '0.82' : '0.65';
+                    }}
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
+            ))}
+            <button type="button" className="btn sm" onClick={handleAddSet}>
+              + Add Solvent Set
+            </button>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => setShowSolventAdvisor(true)}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', color: '#059669', fontWeight: 600 }}
+              title="Suggest a finite set of TLC solvent systems for all 54 wells (prioritizing High & Medium predicted products) or run a single-reaction query"
+            >
+              ✦ Solvent Advisor
+            </button>
+            <span className="tlcrow-sep" />
+            <label className="tlcz" style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '13px' }}>
+              <span>Name:</span>
+              <input
+                type="text"
+                className="f"
+                value={currentSet.name}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSets((prev) => {
+                    const next = [...prev];
+                    next[cur] = { ...next[cur], name: val };
+                    return next;
+                  });
+                }}
+                maxLength={40}
+                style={{ width: '180px' }}
+                placeholder="e.g. 30% EtOAc in Hexanes"
+              />
+            </label>
+            <button
+              type="button"
+              className="btn sm bad"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+              onClick={() => handleRemoveSetIndex(cur)}
+              title={sets.length > 1 ? `Delete "${currentSet.name}"` : 'Clear images and reset this set'}
+            >
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M2.5 4.5h11M6 4.5V3h4v1.5M4.5 4.5l.7 9h5.6l.7-9" />
+              </svg>
+              {sets.length > 1 ? 'Delete Set' : 'Clear Set'}
+            </button>
+          </div>
         </div>
 
         {/* Prominent Plate Selector Bar (when experiment uses 2 or 3 plates) */}
@@ -4096,43 +4126,23 @@ export const TlcView: React.FC = () => {
           </div>
         )}
 
-        {/* Current Set Configuration & Action Buttons */}
-        <div className="tlcbtns" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '10px' }}>
-          <label className="tlcz" style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '13px' }}>
-            <span>Set Name:</span>
-            <input
-              type="text"
-              className="f"
-              value={currentSet.name}
-              onChange={(e) => {
-                const val = e.target.value;
-                setSets((prev) => {
-                  const next = [...prev];
-                  next[cur] = { ...next[cur], name: val };
-                  return next;
-                });
-              }}
-              maxLength={40}
-              style={{ width: '190px' }}
-              placeholder="e.g. 30% EtOAc in Hexanes"
-            />
-          </label>
-
+        {/* Plate & lanes: photos, lanes, spot tools */}
+        <div className="tlcrow tlcbtns">
+          <span className="tlcrow-label">Plate</span>
           <button
             type="button"
-            className="btn sm bad"
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-            onClick={() => handleRemoveSetIndex(cur)}
-            title={sets.length > 1 ? `Delete "${currentSet.name}"` : 'Clear images and reset this set'}
+            className="btn pri"
+            onClick={() => fileImgRef.current?.click()}
+            title="Upload PNG/JPEG photos, Merck TLC Explorer .npy float32 files (uni_linint_corrected_*), or select microadjusted_lane_config.csv together with your images"
           >
-            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M2.5 4.5h11M6 4.5V3h4v1.5M4.5 4.5l.7 9h5.6l.7-9" />
-            </svg>
-            {sets.length > 1 ? 'Delete Set' : 'Clear Set'}
+            {hasImages
+              ? selectablePlatesCount > 1
+                ? `Add / Replace Plate ${plate + 1} Photos / .npy`
+                : 'Add / Replace Plate Photos / .npy'
+              : selectablePlatesCount > 1
+              ? `Upload Plate ${plate + 1} Photos / .npy`
+              : 'Upload Plate Photos / .npy'}
           </button>
-
-          <div style={{ height: '20px', width: '1px', background: 'var(--line)', margin: '0 4px' }} />
-
           <button
             type="button"
             className="btn pri"
@@ -4142,7 +4152,6 @@ export const TlcView: React.FC = () => {
           >
             Auto-detect lanes
           </button>
-
           {plate > 0 && !hasConfig && Boolean(currentSet.cfg) && (
             <button
               type="button"
@@ -4153,19 +4162,121 @@ export const TlcView: React.FC = () => {
               Copy Lanes from Plate 1
             </button>
           )}
-
+          <TlcToolMenu label="Lanes" title="Load, export or demo lane layouts">
+            <button type="button" className="btn sm" onClick={() => fileCsvRef.current?.click()}>
+              {hasConfig ? 'Replace Lane CSV' : 'Custom Lane CSV'}
+            </button>
+            {hasConfig && (
+              <button
+                type="button"
+                className="btn sm"
+                onClick={handleExportLaneCsv}
+                title="Download current lane configuration CSV with any micro-adjustments you made"
+              >
+                Export Lane CSV
+              </button>
+            )}
+              <span className="tlcmenu-sep">Demo</span>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={handleApplyDefaultGrid}
+              title="Apply standard geometric 54-lane template for preview. For real laboratory plate analysis, load your calibrated Lane CSV."
+            >
+              Standard 6×9 Template (Demo)
+            </button>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={handleLoadDemoTlc}
+              title="Generate and display sample UV 254 nm and 365 nm TLC plate images with spots and densitograms"
+              style={{
+                background: 'rgba(16, 185, 129, 0.12)',
+                borderColor: 'rgba(16, 185, 129, 0.5)',
+                color: '#10b981',
+                fontWeight: 600,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+              }}
+            >
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M6 2v4l-3.5 6.5A1.2 1.2 0 0 0 3.6 14h8.8a1.2 1.2 0 0 0 1.1-1.5L10 6V2M4.5 2h7" />
+              </svg>
+              Try Demo Plate
+            </button>
+          </TlcToolMenu>
+          <TlcToolMenu label="Spots" title="Reload, check and score spot picks">
+            {hasConfig && (
+              <button
+                type="button"
+                className="btn sm"
+                title="Read an earlier TLC analysis export (CSV or JSON) of this plate and put all its spots back, including the ones you marked by hand"
+                onClick={() => spotImportRef.current?.click()}
+              >
+                Load Spots from Export
+              </button>
+            )}
+            {hasConfig && (
+              <button
+                type="button"
+                className="btn sm"
+                title="Look at the whole plate at once and list lanes where the spot picking differs from the rest: a clear bump skipped that you marked elsewhere, a mark on blank silica, or one broad/tailing spot marked twice"
+                onClick={handleCheckSpotConsistency}
+              >
+                Check Spot Consistency
+              </button>
+            )}
+              <span className="tlcmenu-sep">Detector testing</span>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={gtBusy}
+                    onClick={handleScoreGroundTruth}
+                    title="Score the 2D, densitogram and 1D spot detectors against this plate's verified lanes (lanes whose spots you edited, cleared, or accepted as truth)"
+                  >
+                    🎯 Score detectors ({gtVerifiedCount} verified)
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={gtBusy}
+                    onClick={handleExportGroundTruth}
+                    title="Export verified lanes (pixels + spots) as a ground-truth file for `npm run tlc:eval`"
+                  >
+                    Export ground truth
+                  </button>
+          </TlcToolMenu>
           <button
             type="button"
             className="btn"
-            onClick={handleApplyDefaultGrid}
-            title="Apply standard geometric 54-lane template for preview. For real laboratory plate analysis, load your calibrated Lane CSV."
+            onClick={handleRunVisionQc}
+            disabled={!hasImages || !hasConfig || qcLoading}
+            title="Send an annotated snapshot of this plate to Gemini Vision AI to audit origin, solvent front, missed coalesced spots, and false-positive markers."
+            style={{
+              background: 'rgba(139, 92, 246, 0.14)',
+              borderColor: 'rgba(139, 92, 246, 0.5)',
+              color: '#a78bfa',
+              fontWeight: 600,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '6px',
+            }}
           >
-            Standard 6×9 Template (Demo)
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8s-2.5 4.5-6.5 4.5S1.5 8 1.5 8z" />
+              <circle cx="8" cy="8" r="2" />
+            </svg>
+            {qcLoading ? 'Auditing Plate…' : 'AI Vision QC'}
           </button>
-
-          <button type="button" className="btn" onClick={() => fileCsvRef.current?.click()}>
-            {hasConfig ? 'Replace Lane CSV' : 'Custom Lane CSV'}
-          </button>
+          <input
+            ref={fileImgRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,.npy,.csv"
+            multiple
+            style={{ display: 'none' }}
+            onChange={handleLoadImages}
+          />
           <input
             ref={fileCsvRef}
             type="file"
@@ -4173,17 +4284,6 @@ export const TlcView: React.FC = () => {
             style={{ display: 'none' }}
             onChange={handleLoadCsv}
           />
-
-          {hasConfig && (
-            <button
-              type="button"
-              className="btn"
-              title="Read an earlier TLC analysis export (CSV or JSON) of this plate and put all its spots back, including the ones you marked by hand"
-              onClick={() => spotImportRef.current?.click()}
-            >
-              Load Spots from Export
-            </button>
-          )}
           <input
             ref={spotImportRef}
             type="file"
@@ -4191,16 +4291,6 @@ export const TlcView: React.FC = () => {
             style={{ display: 'none' }}
             onChange={handleImportSpotsFromExport}
           />
-          {hasConfig && (
-            <button
-              type="button"
-              className="btn"
-              title="Look at the whole plate at once and list lanes where the spot picking differs from the rest: a clear bump skipped that you marked elsewhere, a mark on blank silica, or one broad/tailing spot marked twice"
-              onClick={handleCheckSpotConsistency}
-            >
-              Check Spot Consistency
-            </button>
-          )}
           {consistencyIssues && (
             <div
               className="card"
@@ -4263,132 +4353,123 @@ export const TlcView: React.FC = () => {
               ))}
             </div>
           )}
+        </div>
 
-          {hasConfig && (
-            <button
-              type="button"
-              className="btn"
-              onClick={handleExportLaneCsv}
-              title="Download current lane configuration CSV with any micro-adjustments you made"
-            >
-              Export Lane CSV
-            </button>
+        {/* Status Chips */}
+        <div className="tlcstat" style={{ marginTop: '10px', display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
+          {selectablePlatesCount > 1 && (
+            <span className="chip" style={{ fontSize: '11px', fontWeight: 700, background: 'var(--soft)' }}>
+              Plate {plate + 1} of {selectablePlatesCount}
+            </span>
+          )}
+          {hasConfig ? (
+            <span className="chip ok" style={{ fontSize: '11px' }}>
+              ✓ {activePlateSet.cfg?.lanes.length} lanes · {activePlateSet.cfgName}
+              {activePlateSet.cfg?.hasZeroRf
+                ? ' · microadjusted origins'
+                : activePlateSet.originPx
+                ? ` · manual origin (${activePlateSet.originPx} px)`
+                : ' · auto-detected baseline'}
+            </span>
+          ) : (
+            <span className="chip warn" style={{ fontSize: '11px' }}>
+              ⚠️ No lane CSV loaded for Plate {plate + 1} yet
+            </span>
           )}
 
-          <button
-            type="button"
-            className="btn pri"
-            onClick={() => fileImgRef.current?.click()}
-            title="Upload PNG/JPEG photos, Merck TLC Explorer .npy float32 files (uni_linint_corrected_*), or select microadjusted_lane_config.csv together with your images"
-          >
-            {hasImages
-              ? selectablePlatesCount > 1
-                ? `Add / Replace Plate ${plate + 1} Photos / .npy`
-                : 'Add / Replace Plate Photos / .npy'
-              : selectablePlatesCount > 1
-              ? `Upload Plate ${plate + 1} Photos / .npy`
-              : 'Upload Plate Photos / .npy'}
-          </button>
-          <input
-            ref={fileImgRef}
-            type="file"
-            accept="image/png,image/jpeg,image/webp,.npy,.csv"
-            multiple
-            style={{ display: 'none' }}
-            onChange={handleLoadImages}
-          />
+          {TLC_KEYS.map((k) => {
+            const hasImg = Boolean(activePlateSet.imgs[k]);
+            return hasImg ? (
+              <label
+                key={k}
+                className="chip"
+                style={{
+                  fontSize: '11px',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  cursor: 'pointer',
+                  background: 'var(--soft)',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={show[k]}
+                  onChange={(e) => setShow((prev) => ({ ...prev, [k]: e.target.checked }))}
+                />
+                <b>{TLC_LABEL[k]}</b>
+                <span className="mono" style={{ color: 'var(--mut)', fontSize: '10px' }}>
+                  {activePlateSet.imgs[k].name.length > 20
+                    ? '…' + activePlateSet.imgs[k].name.slice(-18)
+                    : activePlateSet.imgs[k].name}
+                </span>
+                {activePlateSet.imgs[k].floatRgb && (
+                  <span
+                    style={{
+                      fontSize: '9px',
+                      fontWeight: 700,
+                      color: '#38bdf8',
+                      background: 'rgba(56, 189, 248, 0.14)',
+                      padding: '0 4px',
+                      borderRadius: '3px',
+                    }}
+                    title="Loaded directly from float32 .npy radiance array (unclipped precision)"
+                  >
+                    .npy
+                  </span>
+                )}
+                {activePlateSet.imgs[k].preFlatFielded && (
+                  <span
+                    style={{
+                      fontSize: '9px',
+                      fontWeight: 700,
+                      color: '#10b981',
+                      background: 'rgba(16, 185, 129, 0.14)',
+                      padding: '0 4px',
+                      borderRadius: '3px',
+                    }}
+                    title="Already lighting-corrected by your lab PC (uni_linint_corrected); duplicate blank-silica correction is skipped automatically"
+                  >
+                    Flat ✓
+                  </span>
+                )}
+                <button
+                  type="button"
+                  title={`Remove ${TLC_LABEL[k]} photo from Plate ${plate + 1}`}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    handleRemoveImage(k);
+                  }}
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    cursor: 'pointer',
+                    color: 'var(--mut)',
+                    marginLeft: '4px',
+                    padding: '0 2px',
+                    fontSize: '12px',
+                    lineHeight: 1,
+                  }}
+                  onMouseEnter={(e) => (e.currentTarget.style.color = '#ef4444')}
+                  onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--mut)')}
+                >
+                  ✕
+                </button>
+              </label>
+            ) : null;
+          })}
 
-          <button
-            type="button"
-            className="btn"
-            onClick={handleRunVisionQc}
-            disabled={!hasImages || !hasConfig || qcLoading}
-            title="Send an annotated snapshot of this plate to Gemini Vision AI to audit origin, solvent front, missed coalesced spots, and false-positive markers."
-            style={{
-              background: 'rgba(139, 92, 246, 0.14)',
-              borderColor: 'rgba(139, 92, 246, 0.5)',
-              color: '#a78bfa',
-              fontWeight: 600,
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px',
-            }}
-          >
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8s-2.5 4.5-6.5 4.5S1.5 8 1.5 8z" />
-              <circle cx="8" cy="8" r="2" />
-            </svg>
-            {qcLoading ? 'Auditing Plate…' : 'AI Vision QC'}
-          </button>
-
-          <button
-            type="button"
-            className="btn"
-            onClick={handleLoadDemoTlc}
-            title="Generate and display sample UV 254 nm and 365 nm TLC plate images with spots and densitograms"
-            style={{
-              background: 'rgba(16, 185, 129, 0.12)',
-              borderColor: 'rgba(16, 185, 129, 0.5)',
-              color: '#10b981',
-              fontWeight: 600,
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px',
-            }}
-          >
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M6 2v4l-3.5 6.5A1.2 1.2 0 0 0 3.6 14h8.8a1.2 1.2 0 0 0 1.1-1.5L10 6V2M4.5 2h7" />
-            </svg>
-            Try Demo Plate
-          </button>
-
-          <div style={{ height: '20px', width: '1px', background: 'var(--line)', margin: '0 4px' }} />
-
-          {/* View Mode Switcher */}
-          <div className="seg sm" role="group" aria-label="TLC view mode">
-            <button
-              type="button"
-              className={viewMode === 'grid' ? 'on' : ''}
-              onClick={() => setViewMode('grid')}
-            >
-              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
-                <rect x="2" y="2" width="5" height="5" rx="1" />
-                <rect x="9" y="2" width="5" height="5" rx="1" />
-                <rect x="2" y="9" width="5" height="5" rx="1" />
-                <rect x="9" y="9" width="5" height="5" rx="1" />
-              </svg>
-              54-Well Sliced Grid
-            </button>
-            <button
-              type="button"
-              className={viewMode === 'full-plate' ? 'on' : ''}
-              onClick={() => setViewMode('full-plate')}
-            >
-              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <rect x="2" y="3" width="12" height="10" rx="1.5" />
-                <circle cx="5.5" cy="6.5" r="1" />
-                <path d="M2.5 11.5l3-3 2.5 2.5 2.5-2 3 2.5" />
-              </svg>
-              Full Plate Photo
-            </button>
-          </div>
-
-          {viewMode === 'grid' && (
-            <label className="tlcz" style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}>
-              <span>Zoom:</span>
-              <input
-                type="range"
-                min="0.25"
-                max="0.85"
-                step="0.05"
-                value={zoom}
-                onChange={(e) => setZoom(parseFloat(e.target.value))}
-                aria-label="Zoom scale"
-              />
-              <span className="mono" style={{ fontSize: '11px' }}>{Math.round(zoom * 100)}%</span>
-            </label>
+          {!hasImages && (
+            <span className="chip warn" style={{ fontSize: '11px' }}>
+              ⚠️ No Plate {plate + 1} images loaded yet
+            </span>
           )}
+        </div>
 
+        {/* Spot detection settings */}
+        <div className="tlcrow">
+          <span className="tlcrow-label">Spots</span>
           <label className="tlcz" style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', cursor: 'pointer' }}>
             <input
               type="checkbox"
@@ -4397,7 +4478,6 @@ export const TlcView: React.FC = () => {
             />
             <span>Auto-detect spots &amp; show Rf</span>
           </label>
-
           {markSpots && (
             <div
               style={{
@@ -4618,7 +4698,79 @@ export const TlcView: React.FC = () => {
               </div>
             </div>
           )}
+          {/* Edge Spillover Rejection Slider */}
+          <label
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '12px' }}
+            title="Sampling corridor width for the lane. Narrower values (e.g. 30%) completely reject neighbor spot bleed."
+          >
+            <span>Core width:</span>
+            <input
+              type="range"
+              min="0.20"
+              max="0.60"
+              step="0.05"
+              value={draftCoreFraction}
+              onChange={(e) => {
+                const cf = parseFloat(e.target.value);
+                setDraftCoreFraction(cf);
+                if (coreTimerRef.current !== null) window.clearTimeout(coreTimerRef.current);
+                coreTimerRef.current = window.setTimeout(() => commitCoreFraction(cf), 65);
+              }}
+              onPointerUp={(e) => commitCoreFraction(parseFloat((e.target as HTMLInputElement).value))}
+              onKeyUp={(e) => commitCoreFraction(parseFloat((e.target as HTMLInputElement).value))}
+            />
+            <span className="mono" style={{ fontSize: '11px', width: '32px' }}>
+              {Math.round(draftCoreFraction * 100)}%
+            </span>
+          </label>
+        </div>
 
+        {/* View: layout, zoom, plate, jump */}
+        <div className="tlcrow">
+          <span className="tlcrow-label">View</span>
+          {/* View Mode Switcher */}
+          <div className="seg sm" role="group" aria-label="TLC view mode">
+            <button
+              type="button"
+              className={viewMode === 'grid' ? 'on' : ''}
+              onClick={() => setViewMode('grid')}
+            >
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+                <rect x="2" y="2" width="5" height="5" rx="1" />
+                <rect x="9" y="2" width="5" height="5" rx="1" />
+                <rect x="2" y="9" width="5" height="5" rx="1" />
+                <rect x="9" y="9" width="5" height="5" rx="1" />
+              </svg>
+              54-Well Sliced Grid
+            </button>
+            <button
+              type="button"
+              className={viewMode === 'full-plate' ? 'on' : ''}
+              onClick={() => setViewMode('full-plate')}
+            >
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="2" y="3" width="12" height="10" rx="1.5" />
+                <circle cx="5.5" cy="6.5" r="1" />
+                <path d="M2.5 11.5l3-3 2.5 2.5 2.5-2 3 2.5" />
+              </svg>
+              Full Plate Photo
+            </button>
+          </div>
+          {viewMode === 'grid' && (
+            <label className="tlcz" style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}>
+              <span>Zoom:</span>
+              <input
+                type="range"
+                min="0.25"
+                max="0.85"
+                step="0.05"
+                value={zoom}
+                onChange={(e) => setZoom(parseFloat(e.target.value))}
+                aria-label="Zoom scale"
+              />
+              <span className="mono" style={{ fontSize: '11px' }}>{Math.round(zoom * 100)}%</span>
+            </label>
+          )}
           {selectablePlatesCount > 1 && (
             <label className="tlcz" style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}>
               <span>Plate:</span>
@@ -4635,7 +4787,6 @@ export const TlcView: React.FC = () => {
               </select>
             </label>
           )}
-
           {/* Quick Well Jump in TLC View */}
           <div
             style={{
@@ -4695,397 +4846,276 @@ export const TlcView: React.FC = () => {
           </div>
         </div>
 
-        {/* Status Chips */}
-        <div className="tlcstat" style={{ marginTop: '10px', display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
-          {selectablePlatesCount > 1 && (
-            <span className="chip" style={{ fontSize: '11px', fontWeight: 700, background: 'var(--soft)' }}>
-              Plate {plate + 1} of {selectablePlatesCount}
-            </span>
-          )}
-          {hasConfig ? (
-            <span className="chip ok" style={{ fontSize: '11px' }}>
-              ✓ {activePlateSet.cfg?.lanes.length} lanes · {activePlateSet.cfgName}
-              {activePlateSet.cfg?.hasZeroRf
-                ? ' · microadjusted origins'
-                : activePlateSet.originPx
-                ? ` · manual origin (${activePlateSet.originPx} px)`
-                : ' · auto-detected baseline'}
-            </span>
-          ) : (
-            <span className="chip warn" style={{ fontSize: '11px' }}>
-              ⚠️ No lane CSV loaded for Plate {plate + 1} yet
-            </span>
-          )}
-
-          {TLC_KEYS.map((k) => {
-            const hasImg = Boolean(activePlateSet.imgs[k]);
-            return hasImg ? (
-              <label
-                key={k}
-                className="chip"
-                style={{
-                  fontSize: '11px',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '4px',
-                  cursor: 'pointer',
-                  background: 'var(--soft)',
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={show[k]}
-                  onChange={(e) => setShow((prev) => ({ ...prev, [k]: e.target.checked }))}
-                />
-                <b>{TLC_LABEL[k]}</b>
-                <span className="mono" style={{ color: 'var(--mut)', fontSize: '10px' }}>
-                  {activePlateSet.imgs[k].name.length > 20
-                    ? '…' + activePlateSet.imgs[k].name.slice(-18)
-                    : activePlateSet.imgs[k].name}
-                </span>
-                {activePlateSet.imgs[k].floatRgb && (
-                  <span
-                    style={{
-                      fontSize: '9px',
-                      fontWeight: 700,
-                      color: '#38bdf8',
-                      background: 'rgba(56, 189, 248, 0.14)',
-                      padding: '0 4px',
-                      borderRadius: '3px',
-                    }}
-                    title="Loaded directly from float32 .npy radiance array (unclipped precision)"
-                  >
-                    .npy
-                  </span>
-                )}
-                {activePlateSet.imgs[k].preFlatFielded && (
-                  <span
-                    style={{
-                      fontSize: '9px',
-                      fontWeight: 700,
-                      color: '#10b981',
-                      background: 'rgba(16, 185, 129, 0.14)',
-                      padding: '0 4px',
-                      borderRadius: '3px',
-                    }}
-                    title="Already lighting-corrected by your lab PC (uni_linint_corrected); duplicate blank-silica correction is skipped automatically"
-                  >
-                    Flat ✓
-                  </span>
-                )}
-                <button
-                  type="button"
-                  title={`Remove ${TLC_LABEL[k]} photo from Plate ${plate + 1}`}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    handleRemoveImage(k);
-                  }}
-                  style={{
-                    border: 'none',
-                    background: 'transparent',
-                    cursor: 'pointer',
-                    color: 'var(--mut)',
-                    marginLeft: '4px',
-                    padding: '0 2px',
-                    fontSize: '12px',
-                    lineHeight: 1,
-                  }}
-                  onMouseEnter={(e) => (e.currentTarget.style.color = '#ef4444')}
-                  onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--mut)')}
-                >
-                  ✕
-                </button>
-              </label>
-            ) : null;
-          })}
-
-          {!hasImages && (
-            <span className="chip warn" style={{ fontSize: '11px' }}>
-              ⚠️ No Plate {plate + 1} images loaded yet
-            </span>
-          )}
-        </div>
-
-        {/* Image Adjustment Filters & Sampling Corridor Bar */}
-        <div
-          className="tlcfilt"
-          style={{
-            marginTop: '10px',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '14px',
-            flexWrap: 'wrap',
-            padding: '8px 12px',
-            background: 'var(--soft)',
-            borderRadius: '6px',
-            border: '1px solid var(--line)',
-            fontSize: '12px',
-          }}
-        >
-          <span style={{ fontWeight: 600 }}>Plate Filter:</span>
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-            <span>Brightness:</span>
-            <input
-              type="range"
-              min="25"
-              max="300"
-              step="5"
-              value={filters.brightness}
-              onChange={(e) =>
-                setFilters((prev) => ({ ...prev, brightness: parseInt(e.target.value, 10) }))
-              }
-            />
-            <span className="mono" style={{ width: '36px', fontSize: '11px' }}>{filters.brightness}%</span>
-          </label>
-
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-            <span>Contrast:</span>
-            <input
-              type="range"
-              min="25"
-              max="300"
-              step="5"
-              value={filters.contrast}
-              onChange={(e) =>
-                setFilters((prev) => ({ ...prev, contrast: parseInt(e.target.value, 10) }))
-              }
-            />
-            <span className="mono" style={{ width: '36px', fontSize: '11px' }}>{filters.contrast}%</span>
-          </label>
-
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={filters.invert}
-              onChange={(e) => setFilters((prev) => ({ ...prev, invert: e.target.checked }))}
-            />
-            <span>Invert</span>
-          </label>
-
-          <div style={{ height: '16px', width: '1px', background: 'var(--line)', margin: '0 4px' }} />
-
-          {/* Edge Spillover Rejection Slider */}
-          <label
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}
-            title="Sampling corridor width for the lane. Narrower values (e.g. 30%) completely reject neighbor spot bleed."
-          >
-            <span style={{ fontWeight: 600, color: 'var(--pri)' }}>🛡️ Core Sampling Width:</span>
-            <input
-              type="range"
-              min="0.20"
-              max="0.60"
-              step="0.05"
-              value={draftCoreFraction}
-              onChange={(e) => {
-                const cf = parseFloat(e.target.value);
-                setDraftCoreFraction(cf);
-                if (coreTimerRef.current !== null) window.clearTimeout(coreTimerRef.current);
-                coreTimerRef.current = window.setTimeout(() => commitCoreFraction(cf), 65);
-              }}
-              onPointerUp={(e) => commitCoreFraction(parseFloat((e.target as HTMLInputElement).value))}
-              onKeyUp={(e) => commitCoreFraction(parseFloat((e.target as HTMLInputElement).value))}
-            />
-            <span className="mono" style={{ fontSize: '11px', width: '32px' }}>
-              {Math.round(draftCoreFraction * 100)}%
-            </span>
-          </label>
-
-          <div style={{ height: '16px', width: '1px', background: 'var(--line)', margin: '0 4px' }} />
-
-          {/* Once-per-camera Blank Silica Flat-Field Calibration */}
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              className="btn sm"
-              onClick={() => fileBlankRef.current?.click()}
-              title="Upload a photo of a blank unspotted silica plate (once per camera/channel) to divide out uneven UV lamps, lens vignetting, and UV365 glare across all plates."
-              style={{ fontSize: '11px' }}
-            >
-              Blank Silica Flat-Field
-            </button>
-            <input
-              ref={fileBlankRef}
-              type="file"
-              accept="image/png,image/jpeg,image/webp"
-              multiple
-              style={{ display: 'none' }}
-              onChange={handleLoadBlankSilica}
-            />
-            {Object.keys(blankMeta).length > 0 && (
-              <>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', cursor: 'pointer', fontSize: '11px' }}>
-                  <input
-                    type="checkbox"
-                    checked={blankEnabled}
-                    onChange={(e) => handleToggleBlankSilica(e.target.checked)}
-                  />
-                  <span style={{ color: blankEnabled ? '#10b981' : 'var(--mut)', fontWeight: 600 }}>
-                    Active
-                  </span>
-                </label>
-                {TLC_KEYS.filter((k) => Boolean(blankMeta[k])).map((k) => (
-                  <span
-                    key={k}
-                    className="chip"
-                    style={{
-                      fontSize: '10px',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '4px',
-                      padding: '1px 6px',
-                      background: blankEnabled ? 'rgba(16, 185, 129, 0.14)' : 'var(--panel)',
-                      borderColor: blankEnabled ? 'rgba(16, 185, 129, 0.4)' : 'var(--line)',
-                    }}
-                    title={`Flat-field reference for ${k}: ${blankMeta[k]?.name}`}
-                  >
-                    <span>{k}</span>
-                    <button
-                      type="button"
-                      onClick={() => handleClearBlankSilica(k)}
-                      style={{ border: 'none', background: 'transparent', cursor: 'pointer', color: 'var(--mut)', padding: 0, fontSize: '11px' }}
-                      title={`Remove ${k} blank silica reference`}
-                    >
-                      ✕
-                    </button>
-                  </span>
-                ))}
-              </>
-            )}
-          </div>
-
-          <div style={{ height: '16px', width: '1px', background: 'var(--line)', margin: '0 4px' }} />
-
-          {/* Per-Plate Spotted Undeveloped Reference (exact origin registration merged with developed plate) */}
-          {(() => {
-            const loadedPreKeys = TLC_KEYS.filter((k) =>
-              Boolean(activePlateSet.preRunImgs?.[k]?.bmp || activePlateSet.preRunImgs?.[k]?.floatRgb)
-            );
-            const preOn = activePlateSet.preRunEnabled !== false;
-            const align0 = activePlateSet.preRunAlignment?.[0];
-            const align1 = activePlateSet.preRunAlignment?.[1];
-            const alignSummary = [align0, align1]
-              .map((a, idx) =>
-                a
-                  ? `${idx === 0 ? 'Lower' : 'Upper'}: ${a.dyPx >= 0 ? '+' : ''}${a.dyPx} px shift (${a.matchedAnchors} anchors)`
-                  : null
-              )
+        {/* Image display, lighting correction and lane-shape options */}
+        <details className="det tlcimg" style={{ marginTop: '10px', fontSize: '12px' }}>
+          <summary style={{ cursor: 'pointer', fontWeight: 600, color: 'var(--fg)' }}>
+            Image display &amp; calibration
+            <span style={{ fontWeight: 400, color: 'var(--mut)', marginLeft: '8px' }}>
+              {[
+              filters.brightness !== 100 || filters.contrast !== 100 || filters.invert ? 'display adjusted' : null,
+              Object.keys(blankMeta).length > 0 && blankEnabled ? 'flat-field on' : null,
+              TLC_KEYS.some((k) => Boolean(activePlateSet.preRunImgs?.[k]?.bmp || activePlateSet.preRunImgs?.[k]?.floatRgb)) &&
+              activePlateSet.preRunEnabled !== false
+                ? 'origin reference on'
+                : null,
+              automiddle ? 'curved lanes on' : null,
+              boostWhiteSpots ? 'White boost on' : null,
+            ]
               .filter(Boolean)
-              .join(' · ');
-            return (
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="btn sm"
-                  onClick={() => filePreRunRef.current?.click()}
-                  title={`Upload spotted-but-undeveloped pre-run photos (UV254, UV366, White) for Plate ${plate + 1}. Origins are detected cleanly before elution and rigidly aligned with your developed plate.`}
-                  style={{ fontSize: '11px' }}
-                >
-                  Undeveloped Origin Ref
-                </button>
-                <input
-                  ref={filePreRunRef}
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp,.npy"
-                  multiple
-                  style={{ display: 'none' }}
-                  onChange={handleLoadPreRunImages}
-                />
-                {loadedPreKeys.length > 0 && (
-                  <>
-                    <label
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', cursor: 'pointer', fontSize: '11px' }}
-                      title={alignSummary || 'Toggle merging undeveloped pre-run origins with the developed plate'}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={preOn}
-                        onChange={(e) => handleTogglePreRun(e.target.checked)}
-                      />
-                      <span style={{ color: preOn ? '#f59e0b' : 'var(--mut)', fontWeight: 600 }}>
-                        Active
-                      </span>
-                    </label>
-                    {loadedPreKeys.map((k) => (
-                      <span
-                        key={k}
-                        className="chip"
-                        style={{
-                          fontSize: '10px',
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '4px',
-                          padding: '1px 6px',
-                          background: preOn ? 'rgba(245, 158, 11, 0.14)' : 'var(--panel)',
-                          borderColor: preOn ? 'rgba(245, 158, 11, 0.45)' : 'var(--line)',
-                        }}
-                        title={`Plate ${plate + 1} undeveloped ${k} reference: ${activePlateSet.preRunImgs?.[k]?.name || k}${alignSummary ? ' — ' + alignSummary : ''}`}
-                      >
-                        <span>{k}</span>
-                        <button
-                          type="button"
-                          onClick={() => handleClearPreRunImage(k)}
-                          style={{ border: 'none', background: 'transparent', cursor: 'pointer', color: 'var(--mut)', padding: 0, fontSize: '11px' }}
-                          title={`Remove Plate ${plate + 1} undeveloped ${k} reference`}
-                        >
-                          ✕
-                        </button>
-                      </span>
-                    ))}
-                  </>
-                )}
-              </div>
-            );
-          })()}
-
-          <div style={{ height: '16px', width: '1px', background: 'var(--line)', margin: '0 4px' }} />
-
-          {/* Lab PC Pipeline Toggles: Curved-Lane Tracking & Faint White-Spot Boost */}
-          <label
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', cursor: 'pointer', fontSize: '11px' }}
-            title="Follow gently curving or drifting lanes automatically using a smooth centerline spline (from your lab PC's savgol_automiddle method)"
-          >
-            <input
-              type="checkbox"
-              checked={automiddle}
-              onChange={(e) => handleToggleAutomiddle(e.target.checked)}
-            />
-            <span style={{ fontWeight: automiddle ? 700 : 500, color: automiddle ? '#f59e0b' : 'var(--fg)' }}>
-              Follow curved lanes
+              .join(' · ')}
             </span>
-          </label>
+          </summary>
+          {/* Image Adjustment Filters & Sampling Corridor Bar */}
+          <div
+            className="tlcfilt"
+            style={{
+              marginTop: '6px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '14px',
+              flexWrap: 'wrap',
+              padding: '8px 12px',
+              background: 'var(--soft)',
+              borderRadius: '6px',
+              border: '1px solid var(--line)',
+              fontSize: '12px',
+            }}
+          >
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+              <span>Brightness:</span>
+              <input
+                type="range"
+                min="25"
+                max="300"
+                step="5"
+                value={filters.brightness}
+                onChange={(e) =>
+                  setFilters((prev) => ({ ...prev, brightness: parseInt(e.target.value, 10) }))
+                }
+              />
+              <span className="mono" style={{ width: '36px', fontSize: '11px' }}>{filters.brightness}%</span>
+            </label>
 
-          {Boolean(activePlateSet.imgs?.White?.bmp) && (
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+              <span>Contrast:</span>
+              <input
+                type="range"
+                min="25"
+                max="300"
+                step="5"
+                value={filters.contrast}
+                onChange={(e) =>
+                  setFilters((prev) => ({ ...prev, contrast: parseInt(e.target.value, 10) }))
+                }
+              />
+              <span className="mono" style={{ width: '36px', fontSize: '11px' }}>{filters.contrast}%</span>
+            </label>
+
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={filters.invert}
+                onChange={(e) => setFilters((prev) => ({ ...prev, invert: e.target.checked }))}
+              />
+              <span>Invert</span>
+            </label>
+
+            <div style={{ height: '16px', width: '1px', background: 'var(--line)', margin: '0 4px' }} />
+
+            {/* Once-per-camera Blank Silica Flat-Field Calibration */}
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => fileBlankRef.current?.click()}
+                title="Upload a photo of a blank unspotted silica plate (once per camera/channel) to divide out uneven UV lamps, lens vignetting, and UV365 glare across all plates."
+                style={{ fontSize: '11px' }}
+              >
+                Blank Silica Flat-Field
+              </button>
+              <input
+                ref={fileBlankRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                multiple
+                style={{ display: 'none' }}
+                onChange={handleLoadBlankSilica}
+              />
+              {Object.keys(blankMeta).length > 0 && (
+                <>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', cursor: 'pointer', fontSize: '11px' }}>
+                    <input
+                      type="checkbox"
+                      checked={blankEnabled}
+                      onChange={(e) => handleToggleBlankSilica(e.target.checked)}
+                    />
+                    <span style={{ color: blankEnabled ? '#10b981' : 'var(--mut)', fontWeight: 600 }}>
+                      Active
+                    </span>
+                  </label>
+                  {TLC_KEYS.filter((k) => Boolean(blankMeta[k])).map((k) => (
+                    <span
+                      key={k}
+                      className="chip"
+                      style={{
+                        fontSize: '10px',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '4px',
+                        padding: '1px 6px',
+                        background: blankEnabled ? 'rgba(16, 185, 129, 0.14)' : 'var(--panel)',
+                        borderColor: blankEnabled ? 'rgba(16, 185, 129, 0.4)' : 'var(--line)',
+                      }}
+                      title={`Flat-field reference for ${k}: ${blankMeta[k]?.name}`}
+                    >
+                      <span>{k}</span>
+                      <button
+                        type="button"
+                        onClick={() => handleClearBlankSilica(k)}
+                        style={{ border: 'none', background: 'transparent', cursor: 'pointer', color: 'var(--mut)', padding: 0, fontSize: '11px' }}
+                        title={`Remove ${k} blank silica reference`}
+                      >
+                        ✕
+                      </button>
+                    </span>
+                  ))}
+                </>
+              )}
+            </div>
+
+            <div style={{ height: '16px', width: '1px', background: 'var(--line)', margin: '0 4px' }} />
+
+            {/* Per-Plate Spotted Undeveloped Reference (exact origin registration merged with developed plate) */}
+            {(() => {
+              const loadedPreKeys = TLC_KEYS.filter((k) =>
+                Boolean(activePlateSet.preRunImgs?.[k]?.bmp || activePlateSet.preRunImgs?.[k]?.floatRgb)
+              );
+              const preOn = activePlateSet.preRunEnabled !== false;
+              const align0 = activePlateSet.preRunAlignment?.[0];
+              const align1 = activePlateSet.preRunAlignment?.[1];
+              const alignSummary = [align0, align1]
+                .map((a, idx) =>
+                  a
+                    ? `${idx === 0 ? 'Lower' : 'Upper'}: ${a.dyPx >= 0 ? '+' : ''}${a.dyPx} px shift (${a.matchedAnchors} anchors)`
+                    : null
+                )
+                .filter(Boolean)
+                .join(' · ');
+              return (
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => filePreRunRef.current?.click()}
+                    title={`Upload spotted-but-undeveloped pre-run photos (UV254, UV366, White) for Plate ${plate + 1}. Origins are detected cleanly before elution and rigidly aligned with your developed plate.`}
+                    style={{ fontSize: '11px' }}
+                  >
+                    Undeveloped Origin Ref
+                  </button>
+                  <input
+                    ref={filePreRunRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,.npy"
+                    multiple
+                    style={{ display: 'none' }}
+                    onChange={handleLoadPreRunImages}
+                  />
+                  {loadedPreKeys.length > 0 && (
+                    <>
+                      <label
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', cursor: 'pointer', fontSize: '11px' }}
+                        title={alignSummary || 'Toggle merging undeveloped pre-run origins with the developed plate'}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={preOn}
+                          onChange={(e) => handleTogglePreRun(e.target.checked)}
+                        />
+                        <span style={{ color: preOn ? '#f59e0b' : 'var(--mut)', fontWeight: 600 }}>
+                          Active
+                        </span>
+                      </label>
+                      {loadedPreKeys.map((k) => (
+                        <span
+                          key={k}
+                          className="chip"
+                          style={{
+                            fontSize: '10px',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                            padding: '1px 6px',
+                            background: preOn ? 'rgba(245, 158, 11, 0.14)' : 'var(--panel)',
+                            borderColor: preOn ? 'rgba(245, 158, 11, 0.45)' : 'var(--line)',
+                          }}
+                          title={`Plate ${plate + 1} undeveloped ${k} reference: ${activePlateSet.preRunImgs?.[k]?.name || k}${alignSummary ? ' — ' + alignSummary : ''}`}
+                        >
+                          <span>{k}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleClearPreRunImage(k)}
+                            style={{ border: 'none', background: 'transparent', cursor: 'pointer', color: 'var(--mut)', padding: 0, fontSize: '11px' }}
+                            title={`Remove Plate ${plate + 1} undeveloped ${k} reference`}
+                          >
+                            ✕
+                          </button>
+                        </span>
+                      ))}
+                    </>
+                  )}
+                </div>
+              );
+            })()}
+
+            <div style={{ height: '16px', width: '1px', background: 'var(--line)', margin: '0 4px' }} />
+
+            {/* Lab PC Pipeline Toggles: Curved-Lane Tracking & Faint White-Spot Boost */}
             <label
               style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', cursor: 'pointer', fontSize: '11px' }}
-              title="Subtract white silica background and boost contrast so very pale colored spots on the White-light image pop out clearly"
+              title="Follow gently curving or drifting lanes automatically using a smooth centerline spline (from your lab PC's savgol_automiddle method)"
             >
               <input
                 type="checkbox"
-                checked={boostWhiteSpots}
-                onChange={(e) => setBoostWhiteSpots(e.target.checked)}
+                checked={automiddle}
+                onChange={(e) => handleToggleAutomiddle(e.target.checked)}
               />
-              <span style={{ fontWeight: boostWhiteSpots ? 700 : 500, color: boostWhiteSpots ? '#f59e0b' : 'var(--fg)' }}>
-                Boost faint White spots
+              <span style={{ fontWeight: automiddle ? 700 : 500, color: automiddle ? '#f59e0b' : 'var(--fg)' }}>
+                Follow curved lanes
               </span>
             </label>
-          )}
 
-          <button
-            type="button"
-            className="btn sm"
-            onClick={() => {
-              setFilters({ brightness: 100, contrast: 100, invert: false });
-              setCoreFraction(0.35);
-              setBoostWhiteSpots(false);
-              if (automiddle) handleToggleAutomiddle(false);
-              else invalidateAllPlateCaches();
-            }}
-            style={{ marginLeft: 'auto', fontSize: '11px' }}
-          >
-            Reset
-          </button>
-        </div>
+            {Boolean(activePlateSet.imgs?.White?.bmp) && (
+              <label
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', cursor: 'pointer', fontSize: '11px' }}
+                title="Subtract white silica background and boost contrast so very pale colored spots on the White-light image pop out clearly"
+              >
+                <input
+                  type="checkbox"
+                  checked={boostWhiteSpots}
+                  onChange={(e) => setBoostWhiteSpots(e.target.checked)}
+                />
+                <span style={{ fontWeight: boostWhiteSpots ? 700 : 500, color: boostWhiteSpots ? '#f59e0b' : 'var(--fg)' }}>
+                  Boost faint White spots
+                </span>
+              </label>
+            )}
+
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => {
+                setFilters({ brightness: 100, contrast: 100, invert: false });
+                setCoreFraction(0.35);
+                setBoostWhiteSpots(false);
+                if (automiddle) handleToggleAutomiddle(false);
+                else invalidateAllPlateCaches();
+              }}
+              style={{ marginLeft: 'auto', fontSize: '11px' }}
+            >
+              Reset
+            </button>
+          </div>
+        </details>
 
         {/* Collapsible Image & Meniscus Front Settings */}
         <details className="det" style={{ marginTop: '10px', fontSize: '12px' }}>

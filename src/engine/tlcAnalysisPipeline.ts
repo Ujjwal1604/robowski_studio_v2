@@ -1513,10 +1513,22 @@ export interface WellReproducibilityCell {
   /** Lane-trace match after lining Plate B up (0..100). */
   traceAlignedSimPct: number | null;
   /**
+   * Lane-trace match for each light channel on its own (0..100), as photographed and after the
+   * same line-up as the headline match. `signal` says how clearly that channel shows spots on the
+   * weaker of the two plates (0 = blank in this channel, so its match says little).
+   */
+  traceByChannel?: Partial<Record<TlcChannelNorm, ChannelTraceMatch>>;
+  /**
    * The well's headline match (0..100) for plots: the lined-up lane-trace match when both
    * exports carry traces, otherwise the better of the raw / lined-up spot-list similarity.
    */
   matchPct: number;
+}
+
+export interface ChannelTraceMatch {
+  raw: number;
+  aligned: number;
+  signal: number;
 }
 
 export interface PlateReproducibilityReport {
@@ -2161,12 +2173,13 @@ function wellTraceMatch(
   laneB: PipelineLane,
   channelMode: TlcChannelViewMode,
   al: RfAlignment
-): { raw: number | null; aligned: number | null } {
+): { raw: number | null; aligned: number | null; byChannel: Partial<Record<TlcChannelNorm, ChannelTraceMatch>> } {
   const chans = traceChannels(laneA, laneB, channelMode);
-  if (!chans.length) return { raw: null, aligned: null };
+  if (!chans.length) return { raw: null, aligned: null, byChannel: {} };
   const laneId = laneB.laneId;
   let bestScore = -Infinity;
   let bestMatch = 0;
+  let bestNudge = 0;
   for (let nudge = -TRACE_NUDGE_RANGE; nudge <= TRACE_NUDGE_RANGE + 1e-9; nudge += 0.005) {
     const m = weightedTraceMatch(chans, (rf) => plateAToBRf(rf, laneId, al, nudge));
     // Prefer small nudges when the match is about equal.
@@ -2174,10 +2187,29 @@ function wellTraceMatch(
     if (score > bestScore) {
       bestScore = score;
       bestMatch = m;
+      bestNudge = nudge;
     }
   }
   const raw = roundTo(weightedTraceMatch(chans, (rf) => rf), 1);
-  return { raw, aligned: roundTo(Math.max(raw, bestMatch), 1) };
+  const useAligned = bestMatch > raw;
+  // Each channel on its own, read with the same line-up as the headline (one shift for the
+  // whole lane, so a channel can't look better by sliding on its own).
+  const byChannel: Partial<Record<TlcChannelNorm, ChannelTraceMatch>> = {};
+  const ta = laneA.traceByChannel;
+  const tb = laneB.traceByChannel;
+  for (const c of ['UV254', 'UV366', 'White'] as TlcChannelNorm[]) {
+    const a = ta?.[c];
+    const b = tb?.[c];
+    if (!a || !b) continue;
+    const r = traceMatchPct(a, b, (rf) => rf) ?? 0;
+    const lined = useAligned ? traceMatchPct(a, b, (rf) => plateAToBRf(rf, laneId, al, bestNudge)) ?? 0 : r;
+    byChannel[c] = {
+      raw: roundTo(r, 1),
+      aligned: roundTo(Math.max(r, lined), 1),
+      signal: roundTo(Math.min(traceSignal(a), traceSignal(b)), 1),
+    };
+  }
+  return { raw, aligned: roundTo(Math.max(raw, bestMatch), 1), byChannel };
 }
 
 /**
@@ -2710,6 +2742,7 @@ export function evaluatePlateReproducibility(
       onlyInARfs: item.strictUnmatchedA.map((i) => spotsA[i].rf),
       onlyInBRfs: item.strictUnmatchedB.map((j) => spotsB[j].rf),
       traceSimilarityPct: tr.raw,
+      traceByChannel: tr.byChannel,
       traceAlignedSimPct: tr.aligned,
       matchPct: roundTo(tr.aligned ?? Math.max(similarityPct, driftCorrectedSimPct), 1),
     };

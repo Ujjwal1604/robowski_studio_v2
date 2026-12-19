@@ -96,10 +96,20 @@ import {
   TlcImageEntry,
   TlcSpot,
   TlcDensitogramData,
+  TlcLabCurves,
+  TlcLabCurvesInfo,
+  TlcPlateData,
 } from '../../types';
-import { putTlcImage, getTlcImage, deleteTlcSetImages, deleteAllSetImages, getAllSetImages } from '../../context/tlcStorage';
+import { putTlcImage, getTlcImage, deleteTlcSetImages, deleteAllSetImages, getAllSetImages, putLabCurves, getLabCurves, deleteLabCurves } from '../../context/tlcStorage';
 import { detectLanesFromChannels, laneConfigFromDetection } from '../../engine/tlcLaneDetect';
 import { spotsFromExportFile } from '../../engine/tlcSpotImport';
+import {
+  countLanesWithoutLabCurve,
+  countMovedLabLanes,
+  labCurvesFromBundle,
+  labCurvesFromFiles,
+  labCurvesSignature,
+} from '../../engine/tlcLabCurves';
 import { checkSpotConsistency, type ConsistencyIssue, type ConsistencyLaneInput } from '../../engine/tlcSpotConsistency';
 import { fetchAiTlcVisionQc, TlcVisionQcResult, TlcVisionQcLaneSummary } from '../../services/aiService';
 import { TlcFullPlateView } from './TlcFullPlateView';
@@ -650,6 +660,16 @@ export const TlcView: React.FC = () => {
   const fileCsvRef = useRef<HTMLInputElement>(null);
   const spotImportRef = useRef<HTMLInputElement>(null);
   const [consistencyIssues, setConsistencyIssues] = useState<ConsistencyIssue[] | null>(null);
+  // Lab densitograms panel (run the lab's get_lanes.py / load its output folder)
+  const [labPanelOpen, setLabPanelOpen] = useState(false);
+  const [labFolderDraft, setLabFolderDraft] = useState('');
+  const [labLaneSource, setLabLaneSource] = useState<'current' | 'file'>('current');
+  const [labLaneFile, setLabLaneFile] = useState<{ name: string; text: string } | null>(null);
+  const [labAgg, setLabAgg] = useState('mean');
+  const [labBusy, setLabBusy] = useState(false);
+  const [labMsg, setLabMsg] = useState<string | null>(null);
+  const labDirRef = useRef<HTMLInputElement>(null);
+  const labLaneFileRef = useRef<HTMLInputElement>(null);
   const fileImgRef = useRef<HTMLInputElement>(null);
   const fileBlankRef = useRef<HTMLInputElement>(null);
   const filePreRunRef = useRef<HTMLInputElement>(null);
@@ -954,6 +974,35 @@ export const TlcView: React.FC = () => {
       }
     };
     restoreCachedImages();
+    return () => {
+      cancelled = true;
+    };
+  }, [setUidsKey, setSets]);
+
+  // Restore lab densitograms (kept in IndexedDB) for every plate that had them
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const found: Array<{ sIdx: number; pIdx: number; curves: TlcLabCurves }> = [];
+      for (let sIdx = 0; sIdx < sets.length; sIdx++) {
+        const s = sets[sIdx];
+        const plates = [0, ...Object.keys(s.plateData || {}).map(Number)];
+        for (const pIdx of plates) {
+          const slice = getTlcPlateSlice(s, pIdx);
+          if (!slice.labCurvesInfo || slice.labCurves) continue;
+          const curves = await getLabCurves<TlcLabCurves>(s.uid, pIdx);
+          if (curves?.lanes) found.push({ sIdx, pIdx, curves });
+        }
+      }
+      if (cancelled || !found.length) return;
+      setSets((prev) => {
+        const next = [...prev];
+        for (const f of found) {
+          if (next[f.sIdx]) next[f.sIdx] = updateTlcPlateSlice(next[f.sIdx], f.pIdx, { labCurves: f.curves, prof: {} });
+        }
+        return next;
+      });
+    })();
     return () => {
       cancelled = true;
     };
@@ -1268,6 +1317,125 @@ export const TlcView: React.FC = () => {
       origin,
       span,
     };
+  };
+
+  // ---- Lab densitograms (the lab's get_lanes.py) used instead of the photo curves ----
+  const applyLabCurves = (curves: TlcLabCurves, source: string, extra: Partial<TlcPlateData> = {}) => {
+    const cfg = activePlateSet.cfg;
+    const laneCount = Object.keys(curves.lanes).length;
+    const movedLanes = countMovedLabLanes(curves, cfg);
+    const missing = countLanesWithoutLabCurve(curves, cfg);
+    const info: TlcLabCurvesInfo = { method: curves.method, source, laneCount, loadedAt: new Date().toISOString(), movedLanes };
+    const uid = currentSet.uid;
+    setSets((prev) => {
+      const next = [...prev];
+      if (next[cur]) {
+        next[cur] = updateTlcPlateSlice(next[cur], plate, {
+          ...extra,
+          labCurves: curves,
+          labCurvesOn: true,
+          labCurvesInfo: info,
+          prof: {},
+        });
+      }
+      return next;
+    });
+    void putLabCurves(uid, plate, curves);
+    const notes: string[] = [];
+    if (movedLanes) notes.push(`${movedLanes} lane${movedLanes === 1 ? '' : 's'} not aligned with the current lane layout (Rf values may be offset)`);
+    if (movedLanes === null) notes.push('no lane configuration in the folder, so alignment could not be verified');
+    if (missing) notes.push(`${missing} lane${missing === 1 ? '' : 's'} without a densitogram file use the image profile`);
+    toast(`Pipeline densitograms (${curves.method}) applied to ${laneCount} lanes.${notes.length ? ' Note: ' + notes.join('; ') + '.' : ''}`);
+  };
+
+  const handleRunLabScript = async () => {
+    const cfg = activePlateSet.cfg;
+    if (!cfg) {
+      toast('Define the lane layout first (Auto-detect lanes).');
+      return;
+    }
+    const folder = labFolderDraft.trim().replace(/^"(.*)"$/, '$1');
+    if (!folder) {
+      toast('Enter the data folder containing the uni_linint_corrected_*.npy files.');
+      return;
+    }
+    let laneCsv = '';
+    if (labLaneSource === 'file') {
+      if (!labLaneFile) {
+        toast('Select a lane configuration file first.');
+        return;
+      }
+      laneCsv = labLaneFile.text;
+    } else {
+      laneCsv = exportLaneConfigCsv(cfg, { widthFraction: coreFraction });
+    }
+    setLabBusy(true);
+    setLabMsg(null);
+    try {
+      const resp = await fetch('/api/tlc/lab-densitograms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plateFolder: folder, laneCsv, agg: labAgg }),
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.lanes) {
+        setLabMsg(data?.error || `Densitogram computation failed (HTTP ${resp.status}).`);
+        return;
+      }
+      applyLabCurves(labCurvesFromBundle(data), String(data.outFolder || folder), { labFolder: folder });
+      setLabMsg(`Completed. Output saved to ${data.outFolder}`);
+    } catch (err: any) {
+      setLabMsg('Server not reachable: ' + (err?.message || err));
+    } finally {
+      setLabBusy(false);
+    }
+  };
+
+  const handleLoadLabFolder = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const list = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (!activePlateSet.cfg) {
+      toast('Define the lane layout first (Auto-detect lanes), then import the densitograms.');
+      return;
+    }
+    const wanted = list.filter((f) => /lane_\d+_densitogram\.csv$/i.test(f.name) || /lane_config.*\.csv$/i.test(f.name));
+    if (!wanted.some((f) => /lane_\d+_densitogram\.csv$/i.test(f.name))) {
+      toast('No lane_<n>_densitogram.csv files found in the selected folder.');
+      return;
+    }
+    const files = await Promise.all(wanted.map(async (f) => ({ name: f.name, text: await f.text() })));
+    const rel = (wanted[0] as any).webkitRelativePath as string | undefined;
+    const parts = (rel || '').split('/');
+    const folderName = parts.length > 1 ? parts[parts.length - 2] : 'lab';
+    const method = /^(mean|max|savgol4_25max|savgol4_25middle|sides_2px|savgol_automiddle)$/.test(folderName) ? folderName : folderName || 'lab';
+    const { curves } = labCurvesFromFiles(files, method);
+    applyLabCurves(curves, parts.slice(0, -1).join('/') || folderName);
+  };
+
+  const handleToggleLabCurves = (on: boolean) => {
+    setSets((prev) => {
+      const next = [...prev];
+      if (next[cur]) next[cur] = updateTlcPlateSlice(next[cur], plate, { labCurvesOn: on, prof: {} });
+      return next;
+    });
+  };
+
+  const handleRemoveLabCurves = () => {
+    const uid = currentSet.uid;
+    setSets((prev) => {
+      const next = [...prev];
+      if (next[cur]) {
+        next[cur] = updateTlcPlateSlice(next[cur], plate, {
+          labCurves: undefined,
+          labCurvesOn: undefined,
+          labCurvesInfo: undefined,
+          prof: {},
+        });
+      }
+      return next;
+    });
+    void deleteLabCurves(uid, plate);
+    toast('Pipeline densitograms removed; image profiles restored.');
   };
 
   const handleCheckSpotConsistency = () => {
@@ -1745,7 +1913,7 @@ export const TlcView: React.FC = () => {
       const emptyMap = new Map<number, TlcSpot[]>();
       if (!run?.rows?.length || !set.cfg?.lanes?.length || !set.imgs?.[key]?.bmp) return emptyMap;
       const cacheId = `${set.uid}:p${plate}:${key}`;
-      const sig = `${spotProminence}|${coreFraction}|${set.spotDetectorMode || '2d'}|${set.minSpotWidthFrac ?? DEFAULT_MIN_SPOT_WIDTH_FRAC}|${set.imgs[key]?.name || ''}|${set.cfg.lanes.length}|${run.rows.length}|${set.frontPx ?? ''}|${JSON.stringify(set.frontHalfPx || '')}|${set.originPx ?? ''}`;
+      const sig = `${spotProminence}|${coreFraction}|${set.spotDetectorMode || '2d'}|${set.minSpotWidthFrac ?? DEFAULT_MIN_SPOT_WIDTH_FRAC}|${set.imgs[key]?.name || ''}|${set.cfg.lanes.length}|${run.rows.length}|${set.frontPx ?? ''}|${JSON.stringify(set.frontHalfPx || '')}|${set.originPx ?? ''}|${labCurvesSignature(set)}`;
       const hit = coherenceCache.current.get(cacheId);
       if (hit && hit.key === sig) return hit.map;
 
@@ -2007,7 +2175,8 @@ export const TlcView: React.FC = () => {
       const halfIdx = tlcHalf(lane);
       const setting = edgeSettingFor(set, halfIdx);
       const edgeFitRef = setting.mode === 'off' ? null : getEdgeFits(set)[halfIdx] || null;
-      const firstProfKey = `${loaded[0]}:${lane.id}:${coreFraction.toFixed(2)}`;
+      const labSig = labCurvesSignature(set);
+      const firstProfKey = `${loaded[0]}:${lane.id}:${coreFraction.toFixed(2)}${labSig ? `:${labSig}` : ''}`;
       const existingProfRef = set.prof?.[firstProfKey];
       const blankSig = blankEnabled
         ? `${blankMeta.UV254?.name || ''},${blankMeta.UV366?.name || ''},${blankMeta.White?.name || ''}`
@@ -2030,6 +2199,7 @@ export const TlcView: React.FC = () => {
         set.minSpotWidthFrac ?? DEFAULT_MIN_SPOT_WIDTH_FRAC,
         automiddle ? 1 : 0,
         blankSig,
+        labSig,
         set.originPx ?? '',
         set.frontPx ?? '',
         set.frontHalfPx?.[halfIdx] ?? '',
@@ -3039,13 +3209,17 @@ export const TlcView: React.FC = () => {
   }, [cfgHistory, handleUndo]);
 
   // Export current (or corrected) Lane CSV
-  const handleExportLaneCsv = useCallback(() => {
+  // forLab: narrow each lane to the app's core width, so the lab's get_lanes.py ("mean", no --microadjust)
+  // reads the same middle strip as the app. Strict === true because this is also passed straight to onClick.
+  const handleExportLaneCsv = useCallback((forLab?: unknown) => {
     if (!activePlateSet.cfg) {
       toast('No lane configuration to export.');
       return;
     }
+    const lab = forLab === true;
     try {
-      const csvContent = exportLaneConfigCsv(activePlateSet.cfg);
+      const csvContent = exportLaneConfigCsv(activePlateSet.cfg, lab ? { widthFraction: coreFraction } : {});
+      const labPx = Math.max(3, Math.round((activePlateSet.cfg.lanes[0]?.width ?? 0) * coreFraction));
       const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -3054,18 +3228,22 @@ export const TlcView: React.FC = () => {
       const runTitle = state.name || run?.runName || currentSet.name;
       a.download = buildExportFilename(
         runTitle,
-        `lane_config_${currentSet.name}${plateTag}_corrected`,
+        `lane_config_${currentSet.name}${plateTag}_${lab ? `lab_${labPx}px` : 'corrected'}`,
         'csv'
       );
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-      toast(`Exported Plate ${plate + 1} corrected lane CSV.`);
+      toast(
+        lab
+          ? `Exported Plate ${plate + 1} lane configuration at core width (${labPx} px). For get_lanes.py, use --config without --microadjust.`
+          : `Exported Plate ${plate + 1} corrected lane CSV.`
+      );
     } catch (err: any) {
       toast('Error exporting lane CSV: ' + err.message);
     }
-  }, [activePlateSet.cfg, selectablePlatesCount, plate, state.name, run?.runName, currentSet.name, toast]);
+  }, [activePlateSet.cfg, coreFraction, selectablePlatesCount, plate, state.name, run?.runName, currentSet.name, toast]);
 
   // Stable memoized props for TlcFullPlateView (prevents redundant 54-lane recomputes on CSS filter / UI renders)
   const fullPlateGetProfile = useCallback(
@@ -4176,6 +4354,16 @@ export const TlcView: React.FC = () => {
                 Export Lane CSV
               </button>
             )}
+            {hasConfig && (
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => handleExportLaneCsv(true)}
+                title="Lane configuration with each lane narrowed to the core sampling width. With get_lanes.py (--config, no --microadjust), the 'mean' densitogram then covers the same pixels as the image profile."
+              >
+                Export Lane CSV, Core Width ({Math.max(3, Math.round((activePlateSet.cfg?.lanes[0]?.width ?? 0) * coreFraction))} px)
+              </button>
+            )}
               <span className="tlcmenu-sep">Demo</span>
             <button
               type="button"
@@ -4247,6 +4435,49 @@ export const TlcView: React.FC = () => {
                     Export ground truth
                   </button>
           </TlcToolMenu>
+          {hasConfig && (
+            <TlcToolMenu label={activePlateSet.labCurvesInfo ? `Pipeline Densitograms${activePlateSet.labCurvesOn ? ' · On' : ' · Off'}` : 'Pipeline Densitograms'} title="Densitograms computed by the Python densitometry pipeline (get_lanes.py), used in place of the image profiles">
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => {
+                  setLabFolderDraft((d) => d || activePlateSet.labFolder || '');
+                  setLabMsg(null);
+                  setLabPanelOpen(true);
+                }}
+                title="Run get_lanes.py on this computer with the current lane layout or a lane configuration file, and apply the result"
+              >
+                Compute Densitograms…
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => labDirRef.current?.click()}
+                title="Import a folder of lane_<n>_densitogram.csv files (e.g. lanes\mean or app_lane_densitograms\mean)"
+              >
+                Import Densitogram Folder…
+              </button>
+              {activePlateSet.labCurvesInfo && (
+                <>
+                  <span className="tlcmenu-sep">
+                    Current: {activePlateSet.labCurvesInfo.method}, {activePlateSet.labCurvesInfo.laneCount} lanes
+                  </span>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={!activePlateSet.labCurves}
+                    onClick={() => handleToggleLabCurves(!activePlateSet.labCurvesOn)}
+                    title="Switch between pipeline densitograms and image profiles"
+                  >
+                    {activePlateSet.labCurvesOn ? 'Use Image Profiles' : 'Use Pipeline Densitograms'}
+                  </button>
+                  <button type="button" className="btn sm" onClick={handleRemoveLabCurves}>
+                    Remove Pipeline Densitograms
+                  </button>
+                </>
+              )}
+            </TlcToolMenu>
+          )}
           <button
             type="button"
             className="btn"
@@ -4291,6 +4522,87 @@ export const TlcView: React.FC = () => {
             style={{ display: 'none' }}
             onChange={handleImportSpotsFromExport}
           />
+          <input
+            ref={labDirRef}
+            type="file"
+            multiple
+            style={{ display: 'none' }}
+            onChange={handleLoadLabFolder}
+            {...({ webkitdirectory: '', directory: '' } as any)}
+          />
+          <input
+            ref={labLaneFileRef}
+            type="file"
+            accept=".csv,.txt"
+            style={{ display: 'none' }}
+            onChange={async (e) => {
+              const f = e.target.files?.[0];
+              e.target.value = '';
+              if (f) {
+                setLabLaneFile({ name: f.name, text: await f.text() });
+                setLabLaneSource('file');
+              }
+            }}
+          />
+          {labPanelOpen && (
+            <div className="card tlclab" style={{ flexBasis: '100%', padding: 12, marginTop: 6 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+                <strong style={{ fontSize: 12.5 }}>Compute Densitograms (get_lanes.py)</strong>
+                <button type="button" className="btn sm" onClick={() => setLabPanelOpen(false)} disabled={labBusy}>
+                  Close
+                </button>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '110px 1fr', gap: '8px 10px', alignItems: 'center', fontSize: 12 }}>
+                <span>Data folder</span>
+                <input
+                  type="text"
+                  className="f mono"
+                  value={labFolderDraft}
+                  onChange={(e) => setLabFolderDraft(e.target.value)}
+                  placeholder="C:\...\TLC\2026-12-02_20-24-19  (the folder with the uni_linint_corrected_*.npy files)"
+                  style={{ width: '100%' }}
+                />
+                <span>Lanes</span>
+                <span style={{ display: 'flex', flexWrap: 'wrap', gap: 14, alignItems: 'center' }}>
+                  <label style={{ display: 'inline-flex', gap: 5, alignItems: 'center', cursor: 'pointer' }}>
+                    <input type="radio" checked={labLaneSource === 'current'} onChange={() => setLabLaneSource('current')} />
+                    Current lane layout, core width ({Math.max(3, Math.round((activePlateSet.cfg?.lanes[0]?.width ?? 0) * coreFraction))} px)
+                  </label>
+                  <label style={{ display: 'inline-flex', gap: 5, alignItems: 'center', cursor: 'pointer' }}>
+                    <input
+                      type="radio"
+                      checked={labLaneSource === 'file'}
+                      onChange={() => (labLaneFile ? setLabLaneSource('file') : labLaneFileRef.current?.click())}
+                    />
+                    Lane configuration file
+                  </label>
+                  <button type="button" className="btn sm" onClick={() => labLaneFileRef.current?.click()}>
+                    {labLaneFile ? `File: ${labLaneFile.name}` : 'Select File…'}
+                  </button>
+                </span>
+                <span>Aggregation</span>
+                <select className="f" value={labAgg} onChange={(e) => setLabAgg(e.target.value)} style={{ maxWidth: 420 }}>
+                  <option value="mean">mean: mean across lane width</option>
+                  <option value="savgol_automiddle">savgol_automiddle: Savitzky-Golay, adaptive centreline</option>
+                  <option value="savgol4_25middle">savgol4_25middle: Savitzky-Golay, lane centre</option>
+                  <option value="savgol4_25max">savgol4_25max: Savitzky-Golay, row maximum</option>
+                  <option value="max">max: row maximum</option>
+                  <option value="sides_2px">sides_2px: lane edges (background reference)</option>
+                </select>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 10, flexWrap: 'wrap' }}>
+                <button type="button" className="btn sm pri" disabled={labBusy} onClick={handleRunLabScript}>
+                  {labBusy ? 'Computing…' : 'Compute'}
+                </button>
+                <span style={{ fontSize: 11.5, color: 'var(--mut)' }}>
+                  {labBusy
+                    ? 'First run sets up the Python environment (about 1 min).'
+                    : 'Output: <data folder>\\app_lane_densitograms\\<method>. Existing lane_config.csv and lanes\\ are not modified.'}
+                </span>
+              </div>
+              {labMsg && <div style={{ marginTop: 8, fontSize: 12 }}>{labMsg}</div>}
+            </div>
+          )}
           {consistencyIssues && (
             <div
               className="card"
@@ -4375,6 +4687,25 @@ export const TlcView: React.FC = () => {
             <span className="chip warn" style={{ fontSize: '11px' }}>
               ⚠️ No lane CSV loaded for Plate {plate + 1} yet
             </span>
+          )}
+          {activePlateSet.labCurvesInfo && (
+            <button
+              type="button"
+              className={`chip ${activePlateSet.labCurvesOn && activePlateSet.labCurves ? 'ok' : ''}`}
+              style={{ fontSize: '11px', cursor: 'pointer', border: undefined }}
+              disabled={!activePlateSet.labCurves}
+              onClick={() => handleToggleLabCurves(!activePlateSet.labCurvesOn)}
+              title={`Pipeline densitograms from ${activePlateSet.labCurvesInfo.source}${
+                activePlateSet.labCurvesInfo.movedLanes
+                  ? ` · ${activePlateSet.labCurvesInfo.movedLanes} lanes placed differently from the app's lanes`
+                  : ''
+              } · click to switch`}
+            >
+              {activePlateSet.labCurves
+                ? `Profiles: Pipeline (${activePlateSet.labCurvesInfo.method}) · ${activePlateSet.labCurvesOn ? 'On' : 'Off'}`
+                : 'Pipeline densitograms not stored in this browser: re-import the folder'}
+              {activePlateSet.labCurvesInfo.movedLanes ? ' ⚠️' : ''}
+            </button>
           )}
 
           {TLC_KEYS.map((k) => {

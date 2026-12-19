@@ -110,7 +110,27 @@ export async function deleteTlcSetImages(uid: string, keys: string[]): Promise<v
   }
 }
 
+// Lab densitograms (get_lanes.py curves) per set & plate. Kept in this browser only (not uploaded), under keys
+// that do not start with `${uid}/`, so the image loaders above never mistake them for photos.
+const labCurvesKey = (uid: string, plateIndex: number) => `labcurves:${uid}:${Math.max(0, Math.floor(plateIndex || 0))}`;
+
+export async function putLabCurves(uid: string, plateIndex: number, curves: unknown): Promise<boolean> {
+  const res = await runTlcDbTx('readwrite', (store) => store.put(curves, labCurvesKey(uid, plateIndex)));
+  return res !== null;
+}
+
+export async function getLabCurves<T = unknown>(uid: string, plateIndex: number): Promise<T | null> {
+  return (await runTlcDbTx<T>('readonly', (store) => store.get(labCurvesKey(uid, plateIndex)))) ?? null;
+}
+
+export async function deleteLabCurves(uid: string, plateIndex: number): Promise<void> {
+  await runTlcDbTx('readwrite', (store) => {
+    store.delete(labCurvesKey(uid, plateIndex));
+  });
+}
+
 export async function deleteAllSetImages(uid: string): Promise<void> {
+  for (const p of [0, 1, 2]) await deleteLabCurves(uid, p);
   const prefix = `${uid}/`;
   const allKeys = await runTlcDbTx<IDBValidKey[]>('readonly', (store) => store.getAllKeys());
   const keysToDelete: string[] = [];

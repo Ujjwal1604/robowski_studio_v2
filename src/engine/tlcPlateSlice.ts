@@ -172,6 +172,9 @@ function serializePlateData(pd: TlcPlateData, defaultProminence?: number) {
     spotProminence: pd.spotProminence ?? defaultProminence,
     ...(pd.spotDetectorMode ? { spotDetectorMode: pd.spotDetectorMode } : {}),
     ...(typeof pd.minSpotWidthFrac === 'number' ? { minSpotWidthFrac: pd.minSpotWidthFrac } : {}),
+    ...(pd.labCurvesOn ? { labCurvesOn: true } : {}),
+    ...(pd.labCurvesInfo ? { labCurvesInfo: pd.labCurvesInfo } : {}),
+    ...(pd.labFolder ? { labFolder: pd.labFolder } : {}),
     imgMeta: Object.entries(pd.imgs || {}).map(([k, im]) => ({
       key: k,
       name: im.name,
@@ -213,6 +216,9 @@ function deserializePlateData(raw: any): TlcPlateData {
       typeof raw?.minSpotWidthFrac === 'number' && Number.isFinite(raw.minSpotWidthFrac)
         ? Math.max(0, Math.min(0.65, raw.minSpotWidthFrac))
         : undefined,
+    labCurvesOn: raw?.labCurvesOn === true ? true : undefined,
+    labCurvesInfo: raw?.labCurvesInfo && typeof raw.labCurvesInfo === 'object' ? raw.labCurvesInfo : undefined,
+    labFolder: typeof raw?.labFolder === 'string' ? raw.labFolder : undefined,
     imgs: {},
     preRunImgs: {},
     preRunEnabled: raw?.preRunEnabled !== false,

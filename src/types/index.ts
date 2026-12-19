@@ -606,6 +606,40 @@ export interface TlcPlateData {
   spotDetectorMode?: TlcSpotDetectorMode;
   /** Minimum 2D horizontal spot width (FWHM fraction of lane width, 0..0.65) to filter out narrow spotter microdroplets & their runs (0 = Off) */
   minSpotWidthFrac?: number;
+  /** Densitograms made by the lab's get_lanes.py (kept in IndexedDB, not in the saved run JSON) */
+  labCurves?: TlcLabCurves;
+  /** Use the lab densitograms instead of the photo curves for every lane that has one */
+  labCurvesOn?: boolean;
+  /** Short description of the loaded lab densitograms (saved with the run) */
+  labCurvesInfo?: TlcLabCurvesInfo;
+  /** Last plate folder (with uni_linint_corrected_*.npy) given to the lab script */
+  labFolder?: string;
+}
+
+/** One lane's lab densitogram: R,G,B per row, row 0 = lane start (origin end), as in lane_<id>_densitogram.csv */
+export interface TlcLabLaneCurve {
+  rows: number;
+  rgb: Partial<Record<TlcChannelKey, Float32Array>>;
+  /** The lane the lab code used (from lane_config_used.csv), when known */
+  x0?: number;
+  y0?: number;
+  angle?: number;
+  width?: number;
+}
+
+export interface TlcLabCurves {
+  method: string;
+  lanes: Record<number, TlcLabLaneCurve>;
+}
+
+export interface TlcLabCurvesInfo {
+  method: string;
+  /** Where the curves came from (output folder or picked folder name) */
+  source: string;
+  laneCount: number;
+  loadedAt: string;
+  /** Lanes whose lab position differs from the app's lane (more than 3 px or 0.3 deg); null = could not check */
+  movedLanes: number | null;
 }
 
 export interface TlcSet extends TlcPlateData {

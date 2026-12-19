@@ -33,3 +33,7 @@ python_backend/custom_plates.json
 
 # Exported TLC ground-truth sets (large, contain plate pixels) and harness reports
 tlc_ground_truth/
+
+# Lab densitogram script environment (made by uv on first run)
+lab_pipeline/.venv/
+lab_pipeline/__pycache__/

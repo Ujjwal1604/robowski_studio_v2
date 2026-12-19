@@ -857,7 +857,7 @@
       z-index: 40;
       top: calc(100% + 4px);
       left: 0;
-      min-width: 240px;
+      min-width: 290px;
       display: flex;
       flex-direction: column;
       gap: 4px;

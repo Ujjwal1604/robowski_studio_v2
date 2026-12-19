@@ -165,6 +165,69 @@ export function applyFlatFieldCorrection(
 }
 
 /**
+ * The app's per-channel densitogram value for one RGB sample (shared by photo strips and lab densitograms):
+ * UV254 = green, UV366 = brightest of R/G/B, White = background luma minus the larger of darkening and
+ * colour difference (so any stain colour dips; bare gutters keep plain luma).
+ */
+export function channelScalar(
+  channel: VisionChannelKey,
+  r: number,
+  g: number,
+  b: number,
+  bgR: number,
+  bgG: number,
+  bgB: number,
+  isGutter: boolean = false
+): number {
+  if (channel === 'UV254') return g;
+  if (channel === 'UV366') return Math.max(r, g, b);
+  const luma = rgbLuma(r, g, b);
+  if (isGutter) return luma;
+  const bgLuma = rgbLuma(bgR, bgG, bgB);
+  const chroma = rgbChromaDistance(r, g, b, bgR, bgG, bgB);
+  const effectiveDrop = Math.max(bgLuma - luma, chroma * 0.72);
+  return Math.max(0, Math.min(255, bgLuma - effectiveDrop));
+}
+
+/**
+ * Turns a lab densitogram (get_lanes.py: interleaved R,G,B per row, row 0 = lane start / origin end) into
+ * the app's profile for a lane of `length` rows, using the same channel formula as photos. The app profile
+ * also starts at the lane start; measured on identical lanes, the lab's row rounding puts its row i+1 at the
+ * app's row i for lanes running up the image and row i-1 for lanes running down (correlation 0.999).
+ * The silica background for White is taken from the lab curve itself (the lab file has no flank pixels).
+ */
+export function labRgbToProfile(
+  rgb: ArrayLike<number>,
+  rows: number,
+  length: number,
+  channel: VisionChannelKey,
+  laneAngleDeg: number = 0
+): number[] {
+  const rowShift = Math.cos((laneAngleDeg * Math.PI) / 180) >= 0 ? 1 : -1;
+  const L = Math.max(1, Math.round(length));
+  const n = Math.max(0, Math.min(rows, Math.floor(rgb.length / 3)));
+  if (!n) return [];
+  const bgQ = channel === 'UV366' ? 0.25 : channel === 'UV254' ? 0.72 : 0.55;
+  const rs: number[] = [];
+  const gs: number[] = [];
+  const bs: number[] = [];
+  for (let j = 0; j < n; j++) {
+    rs.push(rgb[j * 3]);
+    gs.push(rgb[j * 3 + 1]);
+    bs.push(rgb[j * 3 + 2]);
+  }
+  const bgR = quantileOfArray(rs, bgQ);
+  const bgG = quantileOfArray(gs, bgQ);
+  const bgB = quantileOfArray(bs, bgQ);
+  const out = new Array<number>(L);
+  for (let i = 0; i < L; i++) {
+    const j = Math.max(0, Math.min(n - 1, i + rowShift));
+    out[i] = channelScalar(channel, rs[j], gs[j], bs[j], bgR, bgG, bgB, false);
+  }
+  return out;
+}
+
+/**
  * Extracts a full-RGB 1D chromatographic profile AND 2D lateral strip metrics from a straightened
  * W x L RGBA lane image (row 0 = top / front end, row L-1 = bottom / origin end).
  *
@@ -363,19 +426,8 @@ export function analyzeLaneStripRgb(
   const mx1 = W >= 6 ? Math.ceil(W * 0.88) - 1 : W - 1;
   const mCount = Math.max(1, mx1 - mx0 + 1);
 
-  const scalarFor = (r: number, g: number, b: number): number => {
-    if (channel === 'UV254') return g;
-    if (channel === 'UV366') return Math.max(r, g, b);
-    // White: for bare gutters preserve pure luminance so wet-vs-dry brightness steps stay monotonic;
-    // for reaction lanes combine darkening + chromatic distance so ANY stain color (blue, green,
-    // pink, yellow-on-purple KMnO4, brown) forms a strong dip below bgLuma.
-    const luma = rgbLuma(r, g, b);
-    if (isGutter) return luma;
-    const chroma = rgbChromaDistance(r, g, b, bgR, bgG, bgB);
-    const signedDrop = bgLuma - luma;
-    const effectiveDrop = Math.max(signedDrop, chroma * 0.72);
-    return Math.max(0, Math.min(255, bgLuma - effectiveDrop));
-  };
+  const scalarFor = (r: number, g: number, b: number): number =>
+    channelScalar(channel, r, g, b, bgR, bgG, bgB, isGutter);
 
   // Directional deviation from clean silica background (positive = spot-like signal)
   const devFromBg = (r: number, g: number, b: number): number => {

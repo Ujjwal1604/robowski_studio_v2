@@ -18,6 +18,7 @@ export type { ProfileHistogramStats, Lane2dMetrics };
 import { parseDelimited } from './importers/tableReader';
 import { csvText } from './exporters/csv';
 import { getTlcPlateSlice } from './tlcPlateSlice';
+import { getLabProfile, labCurvesSignature } from './tlcLabCurves';
 import {
   analyzeLaneStripRgb,
   applyFlatFieldCorrection,
@@ -226,11 +227,19 @@ export function createDefaultLaneCsvText(layout: 'two-tier' | 'single-tier' = 't
   return exportLaneConfigCsv(cfg);
 }
 
-export function exportLaneConfigCsv(cfg: TlcLaneConfig): string {
+/**
+ * Lane config CSV in the lab pipeline's format (get_lanes.py reads id, x0, y0, length, width, direction_angle
+ * and ignores the extra columns). `widthFraction` narrows every lane to that share of its width, e.g. the
+ * app's core width (0.35), so the lab code's "mean" curve covers the same middle strip the app reads.
+ */
+export function exportLaneConfigCsv(cfg: TlcLaneConfig, opts: { widthFraction?: number } = {}): string {
+  const f = opts.widthFraction;
+  const widthOf = (l: TlcLane) =>
+    f != null && f > 0 && f < 1 ? Math.max(3, Math.round(l.width * f)) : Math.round(l.width);
   const rows = [
     'id,x0,y0,length,width,direction_angle,spot_radius_px,px_location_of_zero_rf',
     ...cfg.lanes.map(
-      (l) => `${l.id},${Math.round(l.x0)},${Math.round(l.y0)},${Math.round(l.length)},${Math.round(l.width)},${Number(l.angle.toFixed(2))},${l.spotRadius ?? ''},${l.zeroRf != null ? Math.round(l.zeroRf) : ''}`
+      (l) => `${l.id},${Math.round(l.x0)},${Math.round(l.y0)},${Math.round(l.length)},${widthOf(l)},${Number(l.angle.toFixed(2))},${l.spotRadius ?? ''},${l.zeroRf != null ? Math.round(l.zeroRf) : ''}`
     ),
   ];
   return rows.join('\n');
@@ -589,16 +598,19 @@ export function extractLaneProfile2d(
   }
 
   const ck = `${key}:${lane.id}:${coreFraction.toFixed(2)}`;
+  // Lab densitograms (get_lanes.py) replace the photo curve when switched on; 2D metrics still come from the photo
+  const labSig = labCurvesSignature(set);
+  const pk = labSig ? `${ck}:${labSig}` : ck;
   const cached2d = (set as any)._prof2d as Record<string, Lane2dMetrics> | undefined;
-  if (set.prof && set.prof[ck] && (cached2d?.[ck] || (!set.imgs?.[key]?.bmp && !set.imgs?.[key]?.floatRgb))) {
-    return set.prof[ck];
+  if (set.prof && set.prof[pk] && (cached2d?.[ck] || (!set.imgs?.[key]?.bmp && !set.imgs?.[key]?.floatRgb))) {
+    return set.prof[pk];
   }
 
   const prep = prepareLaneStripForAnalysis(set, key, lane, coreFraction);
-  if (!prep) return set.prof?.[ck] || [];
+  if (!prep) return set.prof?.[pk] || [];
   const { rgba: stripRgba, width: W, length: L, coreFraction: effCore, centerOffsets } = prep;
 
-  const { profile, metrics } = analyzeLaneStripRgb(
+  const { profile: photoProfile, metrics } = analyzeLaneStripRgb(
     stripRgba,
     W,
     L,
@@ -607,9 +619,11 @@ export function extractLaneProfile2d(
     lane.id >= 1000,
     centerOffsets
   );
+  const labProfile = labSig ? getLabProfile(set, key, lane, L) : null;
+  const profile = labProfile && labProfile.length === L ? labProfile : photoProfile;
 
   set.prof = set.prof || {};
-  set.prof[ck] = profile;
+  set.prof[pk] = profile;
   const map2d: Record<string, Lane2dMetrics> = ((set as any)._prof2d = (set as any)._prof2d || {});
   map2d[ck] = metrics;
   return profile;

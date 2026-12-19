@@ -4,6 +4,8 @@ import {
   plateOverviewSvg,
   reproInteractiveHtml,
   shortPlateName,
+  similarityFigureSvg,
+  similaritySummaries,
   wellFigureSvg,
 } from '../src/engine/tlcReproFigures';
 import { describe, expect, it } from 'vitest';
@@ -492,5 +494,36 @@ describe('plate reproducibility from lane traces', () => {
     expect(html).toContain('<!DOCTYPE html>');
     expect(html).toContain('Line up Plate B');
     expect(shortPlateName('UJG-R0037_tlc_analysis_plate_1_2026-12-16 (Set 1)')).toBe('UJG-R0037');
+  });
+
+  it('scores whole densitograms per channel and draws the similarity slide', () => {
+    const shifted = (lane: number) => {
+      const peaks = lanePeaks(lane).map(([at, h]) => [at + (lane >= 27 ? 0.04 : 0.025), h] as [number, number]);
+      if (lane === 12) peaks.push([0.6, 55]); // a new spot only on plate B
+      return peaks;
+    };
+    const A = analyzeTlcDataset(plate('A', lanePeaks, 0), opts);
+    const B = analyzeTlcDataset(plate('B', shifted, 2), opts);
+    const rep = evaluatePlateReproducibility(A, B, 0.03);
+    const c = rep.byContainerId[30].traceByChannel!.UV254!;
+    expect(c.aligned).toBeGreaterThan(95);
+    expect(c.aligned).toBeGreaterThan(c.raw);
+    expect(c.signal).toBeGreaterThan(2);
+    expect(rep.byContainerId[12].traceByChannel!.UV254!.aligned).toBeLessThan(c.aligned - 5);
+
+    const data = buildReproFigureData({ report: rep, analysisA: A, analysisB: B, channelMode: 'merged' });
+    const sums = similaritySummaries(data);
+    const uv = sums.find((x) => x.key === 'UV254')!;
+    expect(uv.scores).toHaveLength(54);
+    expect(uv.median!).toBeGreaterThan(95);
+    expect(sums.find((x) => x.key === 'UV366')!.scores).toHaveLength(0); // channel not in the export
+    expect(similaritySummaries(data, false).find((x) => x.key === 'UV254')!.median!).toBeLessThan(uv.median!);
+
+    const fig = similarityFigureSvg(data, { interactive: true });
+    expect(fig.svg.startsWith('<svg')).toBe(true);
+    expect(fig.svg).toContain('Whole-densitogram similarity');
+    expect(fig.svg).toContain('Weakest match: well W12');
+    expect((fig.svg.match(/class="tile"/g) || []).length).toBe(54 * 4);
+    expect(reproInteractiveHtml(data)).toContain('Densitogram similarity');
   });
 });

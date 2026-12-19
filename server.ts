@@ -3,6 +3,7 @@ import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import fs from 'node:fs';
 import { predictWellReactions } from './src/engine/predictor/engine';
+import { registerLabDensitogramRoute } from './src/server/labDensitogramRoute';
 import type {
   PredictionOptions,
   PredictorSubstrateInput,
@@ -11,7 +12,7 @@ import type {
 } from './src/engine/predictor/types';
 
 const app = express();
-const port = 3000;
+const port = Number(process.env.PORT) || 3000;
 
 // Lazily initialized server-side RDKit instance + LRU well prediction cache
 let serverRdkitPromise: Promise<any> | null = null;
@@ -1025,6 +1026,9 @@ AUDIT RULES (THINK LIKE A CHEMIST):
     res.status(500).json({ error: cleanErrorMessage(err) });
   }
 });
+
+// Run the lab's own densitogram script (lab_pipeline/get_lanes.py) on the app's lanes
+registerLabDensitogramRoute(app, process.cwd());
 
 // Ensure unmatched /api/* routes always return JSON instead of falling through to SPA HTML
 app.use('/api', (req, res) => {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { buildFolderPlate, folderPlatePicture, scanFolder } from '../src/engine/tlcFolderCompare';
-import { analyzeTlcDataset, evaluatePlateReproducibility } from '../src/engine/tlcAnalysisPipeline';
+import { buildFolderPlate, drawnStopLine, folderPlatePicture, scanFolder } from '../src/engine/tlcFolderCompare';
+import { analyzeTlcDataset, evaluatePlateReproducibility, restrictDatasetChannels } from '../src/engine/tlcAnalysisPipeline';
+import { buildReproFigureData, similarityFigureSvg, similaritySummaries } from '../src/engine/tlcReproFigures';
 
 const ROWS = 600;
 const ORIGIN = 80;
@@ -68,5 +69,45 @@ describe('densitogram folder comparison', () => {
     const b = analyzeTlcDataset(buildFolderPlate(scanFolder(folder(spots, 99)), 'B').dataset, opts);
     const rep = evaluatePlateReproducibility(a, b, 0.03);
     expect(rep.byContainerId[0].traceByChannel!.UV254!.aligned).toBeGreaterThan(95);
+  });
+
+  it('leaves an unused channel out of the scores and the slide', () => {
+    const ds = buildFolderPlate(scanFolder(folder(spots, 1)), 'A').dataset;
+    expect(ds.channels).toContain('White');
+    const kept = restrictDatasetChannels(ds, ['UV254', 'UV366']);
+    expect(kept.channels).not.toContain('White');
+    expect(kept.lanes[0].traceByChannel!.White).toBeUndefined();
+    expect(kept.lanes[0].traceByChannel!.UV254).toBeDefined();
+    expect(restrictDatasetChannels(ds, ['UV254', 'UV366', 'White'])).toBe(ds);
+
+    const opts = { channelMode: 'merged' as const, rfTolerance: 0.03, minStrength: 0.15, referenceBands: [] };
+    const a = analyzeTlcDataset(kept, opts);
+    const b = analyzeTlcDataset(restrictDatasetChannels(buildFolderPlate(scanFolder(folder(spots, 7)), 'B').dataset, ['UV254', 'UV366']), opts);
+    const rep = evaluatePlateReproducibility(a, b, 0.03);
+    expect(rep.byContainerId[0].traceByChannel!.White).toBeUndefined();
+    const data = buildReproFigureData({ report: rep, analysisA: a, analysisB: b, channelMode: 'merged' });
+    expect(similaritySummaries(data).map((s) => s.key)).toEqual(['UV254', 'UV366', 'all']);
+    const svg = similarityFigureSvg(data).svg;
+    expect(svg).not.toContain('Visible (stain)');
+    expect(svg).toContain('Channels compared: UV 254 nm + UV 366 nm');
+  });
+});
+
+describe('drawn stop line', () => {
+  it('takes the first pencil line near the lane end, not the label writing beyond it', () => {
+    const n = 1000;
+    const curves = [0, 1, 2, 3, 4].map((k) =>
+      Array.from({ length: n }, (_, i) => {
+        let v = 200 + ((i * 7 + k * 13) % 5) - 2;
+        if (Math.abs(i - 900) <= 2) v -= 35; // pencil line
+        if (Math.abs(i - 940) <= 4) v -= 40; // label writing, darker but further from the origin
+        if (Math.abs(i - 970) <= 4) v -= 35;
+        if (Math.abs(i - 600) <= 10) v -= 60; // a row of spots far down the plate
+        return v;
+      })
+    );
+    const line = drawnStopLine(curves);
+    expect(line).not.toBeNull();
+    expect(Math.abs(line! - 900)).toBeLessThanOrEqual(3);
   });
 });

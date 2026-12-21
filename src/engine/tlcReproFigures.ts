@@ -557,9 +557,15 @@ export interface SimilaritySummary {
   blank: number;
 }
 
+/** The light channels the comparison has (a channel left out of both plates is not drawn at all). */
+export function figureChannels(data: ReproFigureData): { key: TlcChannelNorm; label: string }[] {
+  return SIM_CHANNELS.filter(({ key }) => data.wells.some((w) => w.byChannel[key]));
+}
+
 /** Per-channel and combined similarity summary (lined up or as photographed). */
 export function similaritySummaries(data: ReproFigureData, linedUp = true): SimilaritySummary[] {
-  const out: SimilaritySummary[] = SIM_CHANNELS.map(({ key, label }) => {
+  const chans = figureChannels(data);
+  const out: SimilaritySummary[] = chans.map(({ key, label }) => {
     const scores: SimilaritySummary['scores'] = [];
     let blank = 0;
     for (const w of data.wells) {
@@ -581,7 +587,7 @@ export function similaritySummaries(data: ReproFigureData, linedUp = true): Simi
   }));
   out.push({
     key: 'all',
-    label: 'All channels',
+    label: chans.length > 0 && chans.length < SIM_CHANNELS.length ? 'Combined' : 'All channels',
     scores: all,
     median: median(all.map((x) => x.pct)),
     strong: all.filter((x) => x.pct >= 85).length,
@@ -605,7 +611,7 @@ export function similarityFigureSvg(
   const cgap = 3;
   const mapW = data.cols * (cell + cgap) - cgap;
   const mapH = data.rows * (cell + cgap) - cgap;
-  const panelW = (width - 80 - 3 * 30) / 4;
+  const panelW = (width - 80 - (sums.length - 1) * 30) / sums.length;
   const mapsTop = 150;
   const stripTop = mapsTop + 70 + mapH + 50;
   const stripH = 46;
@@ -625,14 +631,19 @@ export function similarityFigureSvg(
   const head =
     `Each well's full lane curve compared between the two plates (shape correlation, 100% = identical). ` +
     `Median: ${sums
-      .slice(0, 3)
-      .filter((x) => x.median != null)
+      .filter((x) => x.key !== 'all' && x.median != null)
       .map((x) => `${x.label} ${f1(x.median!)}%`)
       .join(' · ')}${comb.median != null ? ` · combined ${f1(comb.median)}%` : ''}`;
   parts.push(`<text x="40" y="82" font-size="16.5" fill="#374151">${esc(head)}</text>`);
   parts.push(
     `<text x="40" y="108" font-size="14" fill="#6b7280">${esc(
-      linedUp && data.lineUpNote ? `Plate B lined up to Plate A before comparing (${data.lineUpNote}).` : 'Plates compared as photographed.'
+      (linedUp && data.lineUpNote ? `Plate B lined up to Plate A before comparing (${data.lineUpNote}).` : 'Plates compared as photographed.') +
+        (sums.length - 1 < SIM_CHANNELS.length
+          ? ` Channels compared: ${sums
+              .filter((x) => x.key !== 'all')
+              .map((x) => x.label)
+              .join(' + ')}.`
+          : '')
     )}</text>`
   );
 
@@ -762,15 +773,16 @@ export function similarityFigureSvg(
         `<text x="${px + 16}" y="${exTop + 34}" font-size="16" font-weight="700" fill="#111827">${esc(ex.tag)}: well ${esc(w.well)}</text>` +
         `<text x="${px + exW - 16}" y="${exTop + 35}" font-size="20" font-weight="800" fill="${col}" text-anchor="end">${f1(ex.s.pct)}%</text>`
     );
-    const hasCh = SIM_CHANNELS.some(({ key }) => w.channelCurves[key]);
+    const shownChans = figureChannels(data);
+    const hasCh = shownChans.some(({ key }) => w.channelCurves[key]);
     if (!hasCh) {
       const box = { x: px + 18, y: exTop + 50, w: exW - 36, h: exH - 80 };
       parts.push(`<line x1="${box.x}" y1="${box.y + box.h}" x2="${box.x + box.w}" y2="${box.y + box.h}" stroke="#d1d5db" stroke-width="1"/>`);
       parts.push(curveMarkup(w.a, FIG_COLOR_A, box, 1.12, 2.2, 0.14));
       parts.push(curveMarkup(linedUp ? w.b : w.bRaw, FIG_COLOR_B, box, 1.12, 2.2, 0.14));
     } else {
-      const rowH = (exH - 70) / 3;
-      SIM_CHANNELS.forEach(({ key, label }, k) => {
+      const rowH = (exH - 70) / shownChans.length;
+      shownChans.forEach(({ key, label }, k) => {
         const cc = w.channelCurves[key];
         const m = w.byChannel[key];
         const by = exTop + 48 + k * rowH;

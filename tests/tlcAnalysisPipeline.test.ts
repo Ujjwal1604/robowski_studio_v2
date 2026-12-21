@@ -516,14 +516,14 @@ describe('plate reproducibility from lane traces', () => {
     const uv = sums.find((x) => x.key === 'UV254')!;
     expect(uv.scores).toHaveLength(54);
     expect(uv.median!).toBeGreaterThan(95);
-    expect(sums.find((x) => x.key === 'UV366')!.scores).toHaveLength(0); // channel not in the export
+    expect(sums.find((x) => x.key === 'UV366')).toBeUndefined(); // channel not in the export: not drawn
     expect(similaritySummaries(data, false).find((x) => x.key === 'UV254')!.median!).toBeLessThan(uv.median!);
 
     const fig = similarityFigureSvg(data, { interactive: true });
     expect(fig.svg.startsWith('<svg')).toBe(true);
     expect(fig.svg).toContain('Whole-densitogram similarity');
     expect(fig.svg).toContain('Weakest match: well W12');
-    expect((fig.svg.match(/class="tile"/g) || []).length).toBe(54 * 4);
+    expect((fig.svg.match(/class="tile"/g) || []).length).toBe(54 * 2); // UV254 + combined
     expect(reproInteractiveHtml(data)).toContain('Densitogram similarity');
   });
 });

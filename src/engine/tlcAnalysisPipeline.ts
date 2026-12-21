@@ -178,6 +178,30 @@ export function formatChannelLabel(ch: TlcChannelViewMode): string {
   return 'White Light';
 }
 
+/**
+ * The same plate with only the chosen light channels (spots and lane traces of the others removed),
+ * so a channel that was not used (e.g. no stain) counts nowhere: not in the combined score, the
+ * spot lists or the figures. Returns the dataset unchanged when every channel is kept.
+ */
+export function restrictDatasetChannels(ds: TlcPlateDataset, keep: TlcChannelNorm[]): TlcPlateDataset {
+  if (ds.channels.every((c) => keep.includes(c))) return ds;
+  const pick = <T,>(rec: Partial<Record<TlcChannelNorm, T>> | undefined): Partial<Record<TlcChannelNorm, T>> | undefined => {
+    if (!rec) return rec;
+    const out: Partial<Record<TlcChannelNorm, T>> = {};
+    for (const c of keep) if (rec[c] !== undefined) out[c] = rec[c];
+    return out;
+  };
+  return {
+    ...ds,
+    channels: ds.channels.filter((c) => keep.includes(c)),
+    lanes: ds.lanes.map((l) => ({
+      ...l,
+      spotsByChannel: pick(l.spotsByChannel) ?? {},
+      ...(l.traceByChannel ? { traceByChannel: pick(l.traceByChannel) } : {}),
+    })),
+  };
+}
+
 function splitCsvRow(line: string, delimiter: string): string[] {
   const out: string[] = [];
   let cur = '';

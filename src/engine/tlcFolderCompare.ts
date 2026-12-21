@@ -14,6 +14,7 @@ import {
   detectFrontDetailed,
   detectOriginDetailed,
   laneTraceOnRfGrid,
+  movingAvg,
   TLC_SIGNAL,
   wellLabel,
 } from './tlcLanes';
@@ -49,7 +50,10 @@ export interface FolderPlate {
  * channels (UV366 can score a spot edge higher than another channel's real front), so the
  * position found by the most channels wins: the median of the channel detections.
  */
-function laneOriginFront(profiles: Partial<Record<TlcChannelKey, number[]>>): {
+function laneOriginFront(
+  profiles: Partial<Record<TlcChannelKey, number[]>>,
+  frontWindow?: FrontWindow | null
+): {
   origin: number | null;
   originScore: number;
   front: number | null;
@@ -63,7 +67,9 @@ function laneOriginFront(profiles: Partial<Record<TlcChannelKey, number[]>>): {
     const sign = TLC_SIGNAL[ch].sign;
     const o = detectOriginDetailed(p, sign);
     if (o.pos > 0 && o.score > 0) os.push(o.pos);
-    const f = detectFrontDetailed(p, sign);
+    const f = frontWindow
+      ? detectFrontDetailed(p, sign, undefined, frontWindow.hi, frontWindow.lo)
+      : detectFrontDetailed(p, sign);
     if (f.pos > 0 && f.score > 0) fs.push(f.pos);
   }
   const consensus = (v: number[]): { pos: number | null; votes: number } => {
@@ -77,6 +83,56 @@ function laneOriginFront(profiles: Partial<Record<TlcChannelKey, number[]>>): {
   const o = consensus(os);
   const f = consensus(fs);
   return { origin: o.pos, originScore: o.votes, front: f.pos, frontScore: f.votes };
+}
+
+/** Rows of a lane where the solvent front is searched: near the drawn stop line of its plate half. */
+interface FrontWindow {
+  lo: number;
+  hi: number;
+}
+
+/**
+ * The drawn stop line of one plate half. On these plates two pencil lines border the middle label
+ * strip and each half is run up to its own line (sometimes a little short or past it, never past the
+ * other line). The line is the first sharp dip, counted from the origin side, in the last 15 % of the
+ * lanes' median Visible curve (UV 254 nm if there is no Visible photo): the label writing beyond it is
+ * further from the origin and so is not taken. Null when no dip is found.
+ */
+export function drawnStopLine(curves: number[][]): number | null {
+  if (curves.length < 3) return null;
+  const med = movingAvg(medianCurve(curves), 7);
+  const n = med.length;
+  const lo = Math.floor(0.85 * n);
+  const hi = Math.floor(0.995 * n);
+  const depth = (r: number) => {
+    const w = med.slice(Math.max(0, r - 30), r + 31).sort((a, b) => a - b);
+    return w[w.length >> 1] - med[r];
+  };
+  const dips: Array<{ r: number; d: number }> = [];
+  for (let r = lo; r < hi; r += 1) {
+    let isMin = true;
+    for (let k = Math.max(0, r - 6); k <= Math.min(n - 1, r + 6); k += 1) if (med[k] < med[r]) isMin = false;
+    const d = depth(r);
+    if (isMin && d > 0) dips.push({ r, d });
+  }
+  if (!dips.length) return null;
+  const deepest = Math.max(...dips.map((x) => x.d));
+  return dips.find((x) => x.d >= 0.5 * deepest)!.r;
+}
+
+/**
+ * Where to look for the front of a half: from about 1 cm short of the drawn line to about 0.6 cm past
+ * it (rows scale with the lane: the origin-to-line distance is about 8 cm). Without it the finder can take
+ * a row of recurring spots or a band far down the plate as the front.
+ */
+function frontWindowFor(halfLanes: Array<{ profiles: Partial<Record<TlcChannelKey, number[]>> }>): FrontWindow | null {
+  const pick = (ch: TlcChannelKey) => halfLanes.map((l) => l.profiles[ch]).filter((p): p is number[] => !!p);
+  const white = pick('White');
+  const curves = white.length >= 3 ? white : pick('UV254');
+  const line = drawnStopLine(curves);
+  if (line == null) return null;
+  const n = Math.min(...curves.map((c) => c.length));
+  return { lo: Math.max(4, Math.round(line - 0.1 * n)), hi: Math.min(n - 4, Math.round(line + 0.06 * n)) };
 }
 
 /** Row-wise median of several equally long curves (spots in single lanes drop out, plate-wide lines stay). */
@@ -103,7 +159,8 @@ const BLOCK = 3;
  */
 function blockFits(
   lanes: Array<{ id: number; profiles: Partial<Record<TlcChannelKey, number[]>> }>,
-  u: (id: number) => number
+  u: (id: number) => number,
+  frontWindow?: FrontWindow | null
 ): { o: ((u: number) => number) | null; f: ((u: number) => number) | null } {
   const sorted = [...lanes].sort((a, b) => a.id - b.id);
   if (sorted.length < 2) return { o: null, f: null };
@@ -118,7 +175,7 @@ function blockFits(
       const cs = block.map((l) => l.profiles[ch]).filter((p): p is number[] => !!p);
       if (cs.length) profiles[ch] = cs.length === 1 ? cs[0] : medianCurve(cs);
     }
-    const det = laneOriginFront(profiles);
+    const det = laneOriginFront(profiles, frontWindow);
     const bu = block.reduce((s, l) => s + u(l.id), 0) / block.length;
     if (det.origin != null) oPts.push({ u: bu, y: det.origin });
     if (det.front != null) fPts.push({ u: bu, y: det.front });
@@ -184,17 +241,21 @@ export function scanFolder(files: Array<{ name: string; text: string }>, method 
     .map(Number)
     .filter((id) => id >= 0 && id < 2 * HALF)
     .sort((a, b) => a - b);
-  const lanes: ScannedLane[] = ids.map((id) => {
+  const read = ids.map((id) => {
     const l = curves.lanes[id];
     const profiles: Partial<Record<TlcChannelKey, number[]>> = {};
     for (const ch of CHANNELS) {
       const rgb = l.rgb[ch];
       if (rgb) profiles[ch] = labRgbToProfile(rgb, l.rows, l.rows, ch, l.angle ?? 0);
     }
-    const d = laneOriginFront(profiles);
-    return { id, rows: l.rows, profiles, origin: d.origin, front: d.front };
+    return { id, rows: l.rows, profiles };
   });
-  const fits = [0, 1].map((h) => blockFits(lanes.filter((l) => halfOf(l.id) === h), laneU));
+  const windows = [0, 1].map((h) => frontWindowFor(read.filter((l) => halfOf(l.id) === h)));
+  const lanes: ScannedLane[] = read.map((l) => {
+    const d = laneOriginFront(l.profiles, windows[halfOf(l.id)]);
+    return { ...l, origin: d.origin, front: d.front };
+  });
+  const fits = [0, 1].map((h) => blockFits(lanes.filter((l) => halfOf(l.id) === h), laneU, windows[h]));
   const autoLines = [0, 1].map((h) => {
     const rows = lanes.find((l) => halfOf(l.id) === h)?.rows ?? lanes[0]?.rows ?? 1;
     const clamp = (v: number) => Math.round(Math.max(0, Math.min(rows - 1, v)));

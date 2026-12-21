@@ -1099,12 +1099,14 @@ export function getChannelFrontBandProfile(
 }
 
 // Detect solvent front from thin meniscus line (sharp local ridge) and/or persistent wet-vs-dry background step
-// across 50%-96% of the lane. Returns { pos: 0, score: 0 } when no reliable front signal is found.
+// across 50%-96% of the lane (or from `minLo` when given). Returns { pos: 0, score: 0 } when no reliable
+// front signal is found.
 export function detectFrontDetailed(
   profile: number[],
   sign: number = 1,
   hist?: ProfileHistogramStats,
-  maxHi?: number
+  maxHi?: number,
+  minLo?: number
 ): FrontDetectionResult {
   const n = profile.length;
   if (n < 20) return { pos: 0, score: 0 };
@@ -1114,7 +1116,7 @@ export function detectFrontDetailed(
   const minFeatFloor = h.sampleCount >= 16 ? Math.max(2.2, Math.min(5.0, 3.2 * h.bgSigma)) : 5.0;
 
   const s = movingAvg(profile, 3);
-  const lo = Math.max(4, Math.floor(n * 0.50));
+  const lo = Math.max(4, minLo != null ? Math.floor(minLo) : Math.floor(n * 0.50));
   const rawHi = Math.min(n - 4, Math.floor(n * 0.96));
   const hi = maxHi != null ? Math.min(rawHi, maxHi) : rawHi;
   const topLim = maxHi != null ? Math.min(n - 1, maxHi + 4) : n - 1;

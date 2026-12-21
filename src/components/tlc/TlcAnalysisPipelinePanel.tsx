@@ -12,6 +12,7 @@ import {
 import { useApp } from '../../context/AppContext';
 import { TlcReproFiguresCard } from './TlcReproFiguresCard';
 import { TlcFolderComparePanel } from './TlcFolderComparePanel';
+import { TlcChannelTicks, useExcludedTlcChannels } from './TlcChannelPicker';
 import {
   analyzeTlcDataset,
   buildDemoReplicateTlcDatasets,
@@ -23,8 +24,10 @@ import {
   exportTlcComparisonCsv,
   formatChannelLabel,
   parseTlcExportFile,
+  restrictDatasetChannels,
   type AnalyzedLane,
   type ReferenceBand,
+  type TlcChannelNorm,
   type TlcChannelViewMode,
   type TlcPlateDataset,
   type WellOutcome,
@@ -109,18 +112,27 @@ export const TlcAnalysisPipelinePanel: React.FC = () => {
     [datasets, compareId, primaryDataset?.id]
   );
 
+  // Channels left out of comparisons (e.g. Visible when no stain was used)
+  const [excludedChannels, setExcludedChannels] = useExcludedTlcChannels();
+  const keptChannels = useMemo(
+    () => (['UV254', 'UV366', 'White'] as TlcChannelNorm[]).filter((c) => !excludedChannels.includes(c)),
+    [excludedChannels]
+  );
+  const effectiveChannelMode: TlcChannelViewMode =
+    channelMode !== 'merged' && excludedChannels.includes(channelMode) ? 'merged' : channelMode;
+
   // Analyze all loaded datasets with current channel/tolerance/threshold settings
   const allAnalyses = useMemo(
     () =>
       datasets.map((ds) =>
-        analyzeTlcDataset(ds, {
-          channelMode,
+        analyzeTlcDataset(restrictDatasetChannels(ds, keptChannels), {
+          channelMode: effectiveChannelMode,
           rfTolerance,
           minStrength,
           referenceBands,
         })
       ),
-    [datasets, channelMode, rfTolerance, minStrength, referenceBands]
+    [datasets, keptChannels, effectiveChannelMode, rfTolerance, minStrength, referenceBands]
   );
 
   const analysisById = useMemo(() => {
@@ -141,8 +153,8 @@ export const TlcAnalysisPipelinePanel: React.FC = () => {
 
   const reproReport = useMemo(() => {
     if (!analysisA || !analysisB) return null;
-    return evaluatePlateReproducibility(analysisA, analysisB, rfTolerance, channelMode);
-  }, [analysisA, analysisB, rfTolerance, channelMode]);
+    return evaluatePlateReproducibility(analysisA, analysisB, rfTolerance, effectiveChannelMode);
+  }, [analysisA, analysisB, rfTolerance, effectiveChannelMode]);
 
   // Lane comparator: draw Plate B's lanes on Plate A's Rf scale using the plate line-up.
   const comparatorLineUp = useMemo(
@@ -158,8 +170,8 @@ export const TlcAnalysisPipelinePanel: React.FC = () => {
 
   const multiPlateMatrix = useMemo(() => {
     if (allAnalyses.length < 2) return [];
-    return buildPlateReproducibilityMatrix(allAnalyses, rfTolerance, channelMode);
-  }, [allAnalyses, rfTolerance, channelMode]);
+    return buildPlateReproducibilityMatrix(allAnalyses, rfTolerance, effectiveChannelMode);
+  }, [allAnalyses, rfTolerance, effectiveChannelMode]);
 
   // Filtered and sorted lanes for Virtual TLC Plate
   const visibleLanes = useMemo<AnalyzedLane[]>(() => {
@@ -477,11 +489,16 @@ export const TlcAnalysisPipelinePanel: React.FC = () => {
 
   const availableChannels: TlcChannelViewMode[] = useMemo(() => {
     const chs: TlcChannelViewMode[] = ['merged'];
-    if (primaryDataset?.channels.includes('UV254')) chs.push('UV254');
-    if (primaryDataset?.channels.includes('UV366')) chs.push('UV366');
-    if (primaryDataset?.channels.includes('White')) chs.push('White');
+    for (const c of ['UV254', 'UV366', 'White'] as TlcChannelNorm[]) {
+      if (primaryDataset?.channels.includes(c) && keptChannels.includes(c)) chs.push(c);
+    }
     return chs;
-  }, [primaryDataset]);
+  }, [primaryDataset, keptChannels]);
+  const presentChannels = useMemo(() => {
+    const set = new Set<TlcChannelNorm>();
+    for (const d of [primaryDataset, compareDataset]) for (const c of d?.channels ?? []) set.add(c);
+    return [...set];
+  }, [primaryDataset, compareDataset]);
 
   const openFolderPlates = (a: TlcPlateDataset, b: TlcPlateDataset) => {
     const stamp = Date.now();
@@ -525,7 +542,11 @@ export const TlcAnalysisPipelinePanel: React.FC = () => {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
         <div className="card" style={{ padding: '10px 14px' }}>{modeSwitch}</div>
-        <TlcFolderComparePanel onOpenInReproducibility={openFolderPlates} />
+        <TlcFolderComparePanel
+          onOpenInReproducibility={openFolderPlates}
+          excludedChannels={excludedChannels}
+          onExcludedChannels={setExcludedChannels}
+        />
       </div>
     );
   }
@@ -796,13 +817,14 @@ export const TlcAnalysisPipelinePanel: React.FC = () => {
                 <button
                   key={ch}
                   type="button"
-                  className={channelMode === ch ? 'on' : ''}
+                  className={effectiveChannelMode === ch ? 'on' : ''}
                   onClick={() => setChannelMode(ch)}
                 >
                   {formatChannelLabel(ch)}
                 </button>
               ))}
             </div>
+            <TlcChannelTicks present={presentChannels} excluded={excludedChannels} onChange={setExcludedChannels} />
 
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--fg2)' }}>
               <span>Rf tol</span>
@@ -1043,7 +1065,7 @@ export const TlcAnalysisPipelinePanel: React.FC = () => {
                 report={reproReport}
                 analysisA={analysisA}
                 analysisB={analysisB}
-                channelMode={channelMode}
+                channelMode={effectiveChannelMode}
                 selectedContainerId={selectedContainerId}
               />
             )}
@@ -1079,7 +1101,7 @@ export const TlcAnalysisPipelinePanel: React.FC = () => {
                   setPinnedRefs((prev) => prev.filter((p) => `${p.datasetId}:${p.containerId}` !== key))
                 }
                 onClearPins={() => setPinnedRefs([])}
-                channelMode={channelMode}
+                channelMode={effectiveChannelMode}
                 lineUp={comparatorLineUp}
                 onQuickAddBand={(rf, role) => {
                   handleAddReferenceBand(rf, role);
@@ -1432,7 +1454,7 @@ export const TlcAnalysisPipelinePanel: React.FC = () => {
                 setPinnedRefs((prev) => prev.filter((p) => `${p.datasetId}:${p.containerId}` !== key))
               }
               onClearPins={() => setPinnedRefs([])}
-              channelMode={channelMode}
+              channelMode={effectiveChannelMode}
               onQuickAddBand={(rf, role) => {
                 handleAddReferenceBand(rf, role);
                 toast(`Added ${role === 'sm' ? 'SM' : 'Target'} reference band at Rf ${rf.toFixed(2)}.`);

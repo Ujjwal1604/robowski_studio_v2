@@ -4,8 +4,11 @@ import { useApp } from '../../context/AppContext';
 import {
   analyzeTlcDataset,
   evaluatePlateReproducibility,
+  restrictDatasetChannels,
+  type TlcChannelNorm,
   type TlcPlateDataset,
 } from '../../engine/tlcAnalysisPipeline';
+import { TlcChannelTicks } from './TlcChannelPicker';
 import {
   buildFolderPlate,
   folderPlatePicture,
@@ -47,7 +50,10 @@ async function readFolderFiles(list: FileList): Promise<{ files: Array<{ name: s
  */
 export const TlcFolderComparePanel: React.FC<{
   onOpenInReproducibility: (a: TlcPlateDataset, b: TlcPlateDataset) => void;
-}> = ({ onOpenInReproducibility }) => {
+  /** Channels left out of the comparison (shared with the Reproducibility view). */
+  excludedChannels: TlcChannelNorm[];
+  onExcludedChannels: (next: TlcChannelNorm[]) => void;
+}> = ({ onOpenInReproducibility, excludedChannels, onExcludedChannels }) => {
   const { toast } = useApp();
   const [sides, setSides] = useState<[Side, Side]>([emptySide(), emptySide()]);
   const [busy, setBusy] = useState<number | null>(null);
@@ -90,16 +96,26 @@ export const TlcFolderComparePanel: React.FC<{
     [sides]
   );
 
+  const presentChannels = useMemo(() => {
+    const set = new Set<TlcChannelNorm>();
+    for (const p of plates) for (const c of p?.dataset.channels ?? []) set.add(c);
+    return [...set];
+  }, [plates]);
+  const keep = useMemo(
+    () => (['UV254', 'UV366', 'White'] as TlcChannelNorm[]).filter((c) => !excludedChannels.includes(c)),
+    [excludedChannels]
+  );
+
   const compare = useMemo(() => {
     const [a, b] = plates;
     if (!a || !b || !a.laneCount || !b.laneCount) return null;
     const opts = { channelMode: 'merged' as const, rfTolerance: 0.03, minStrength: 0.15, referenceBands: [] };
-    const analysisA = analyzeTlcDataset(a.dataset, opts);
-    const analysisB = analyzeTlcDataset(b.dataset, opts);
+    const analysisA = analyzeTlcDataset(restrictDatasetChannels(a.dataset, keep), opts);
+    const analysisB = analyzeTlcDataset(restrictDatasetChannels(b.dataset, keep), opts);
     const report = evaluatePlateReproducibility(analysisA, analysisB, 0.03, 'merged');
     const sums = similaritySummaries(buildReproFigureData({ report, analysisA, analysisB, channelMode: 'merged' }));
     return { analysisA, analysisB, report, sums };
-  }, [plates]);
+  }, [plates, keep]);
 
   const setLines = (idx: 0 | 1, half: 0 | 1, lines: HalfLines | null) =>
     setSides((prev) => {
@@ -198,6 +214,7 @@ export const TlcFolderComparePanel: React.FC<{
           <div className="card" style={{ padding: 14 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 8 }}>
               <div style={{ fontWeight: 700, fontSize: 14 }}>Whole-densitogram similarity (median per well)</div>
+              <TlcChannelTicks present={presentChannels} excluded={excludedChannels} onChange={onExcludedChannels} />
               <button
                 type="button"
                 className="btn sm"

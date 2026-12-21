@@ -34,13 +34,15 @@ export const TlcReproFiguresCard: React.FC<{
   analysisB: PlateAnalysisResult;
   channelMode: TlcChannelViewMode;
   selectedContainerId: number | null;
-}> = ({ report, analysisA, analysisB, channelMode, selectedContainerId }) => {
+  /** Which figure the preview starts on. */
+  initialPreview?: 'plate' | 'similarity';
+}> = ({ report, analysisA, analysisB, channelMode, selectedContainerId, initialPreview }) => {
   const { toast } = useApp();
   const [nameA, setNameA] = useState('');
   const [nameB, setNameB] = useState('');
   const [linedUp, setLinedUp] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [preview, setPreview] = useState<'plate' | 'similarity'>('plate');
+  const [preview, setPreview] = useState<'plate' | 'similarity'>(initialPreview ?? 'plate');
   const hasLineUp = report.alignment.some((a) => a.applied);
 
   const data = useMemo(

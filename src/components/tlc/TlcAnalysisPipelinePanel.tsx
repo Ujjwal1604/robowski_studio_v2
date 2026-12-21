@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { TlcReproFiguresCard } from './TlcReproFiguresCard';
+import { TlcFolderComparePanel } from './TlcFolderComparePanel';
 import {
   analyzeTlcDataset,
   buildDemoReplicateTlcDatasets,
@@ -47,7 +48,7 @@ import {
   type ReproGridLens,
 } from './TlcReproducibilityVisuals';
 
-type PipelineMode = 'reproducibility' | 'discovery';
+type PipelineMode = 'reproducibility' | 'discovery' | 'folders';
 type LaneSortMode = 'plate' | 'worst-repro' | 'outcome' | 'newPct' | 'primaryRf' | 'spotCount' | string;
 type OutcomeFilter = 'all' | 'hits' | 'partial' | 'sm-only' | 'multi-spot' | 'changed';
 
@@ -482,6 +483,53 @@ export const TlcAnalysisPipelinePanel: React.FC = () => {
     return chs;
   }, [primaryDataset]);
 
+  const openFolderPlates = (a: TlcPlateDataset, b: TlcPlateDataset) => {
+    const stamp = Date.now();
+    const da = { ...a, id: `${a.id}:A:${stamp}` };
+    const db = { ...b, id: `${b.id}:B:${stamp}` };
+    setDatasets((prev) => [...prev, da, db]);
+    setPrimaryId(da.id);
+    setCompareId(db.id);
+    setPipelineMode('reproducibility');
+    toast(`Opened ${a.label} vs ${b.label} in the Reproducibility view.`);
+  };
+
+  const modeSwitch = (
+    <div className="seg">
+      <button
+        type="button"
+        className={pipelineMode === 'reproducibility' ? 'on' : ''}
+        onClick={() => setPipelineMode('reproducibility')}
+      >
+        Reproducibility &amp; Plate Diff
+      </button>
+      <button
+        type="button"
+        className={pipelineMode === 'discovery' ? 'on' : ''}
+        onClick={() => setPipelineMode('discovery')}
+      >
+        Hit Discovery &amp; SM Calibration
+      </button>
+      <button
+        type="button"
+        className={pipelineMode === 'folders' ? 'on' : ''}
+        onClick={() => setPipelineMode('folders')}
+        title="Compare two plates from two densitogram folders (get_lanes.py output), no exports needed"
+      >
+        Densitogram Folders
+      </button>
+    </div>
+  );
+
+  if (pipelineMode === 'folders') {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div className="card" style={{ padding: '10px 14px' }}>{modeSwitch}</div>
+        <TlcFolderComparePanel onOpenInReproducibility={openFolderPlates} />
+      </div>
+    );
+  }
+
   // EMPTY STATE: Clean scientific ingestion dropzone
   if (!primaryDataset || !analysisA) {
     return (
@@ -553,6 +601,16 @@ export const TlcAnalysisPipelinePanel: React.FC = () => {
             <FlaskConical size={14} />
             Reaction Demo (25 °C vs 80 °C)
           </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setPipelineMode('folders')}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}
+            title="Compare two plates from two densitogram folders (get_lanes.py output), no exports needed"
+          >
+            <Layers size={14} />
+            Compare Densitogram Folders
+          </button>
         </div>
       </div>
     );
@@ -592,22 +650,7 @@ export const TlcAnalysisPipelinePanel: React.FC = () => {
           }}
         >
           {/* Primary Pipeline Mode Switch */}
-          <div className="seg">
-            <button
-              type="button"
-              className={pipelineMode === 'reproducibility' ? 'on' : ''}
-              onClick={() => setPipelineMode('reproducibility')}
-            >
-              Reproducibility &amp; Plate Diff
-            </button>
-            <button
-              type="button"
-              className={pipelineMode === 'discovery' ? 'on' : ''}
-              onClick={() => setPipelineMode('discovery')}
-            >
-              Hit Discovery &amp; SM Calibration
-            </button>
-          </div>
+          {modeSwitch}
 
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 7 }}>
             <button

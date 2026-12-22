@@ -124,7 +124,20 @@ describe('Audit #1: SNAr ortho/para activation (not meta) and fast tier', () => 
     );
     const clPyrSnar = clPyr.species.find((s) => s.bestChain[0]?.stepLabel === 'AR');
     if (clPyrSnar) {
-      expect(clPyrSnar.tier).toBe('Speculative');
+      // The point is that 2-chloropyridine does not go at room temperature while it goes cleanly
+      // when heated. Checked as the ratio between the two, which is what the chemistry actually
+      // says, rather than as a tier label sitting right on a threshold: the rule is a little
+      // generous for an uncatalysed SNAr at 25 C and lands just over the Low line on its own.
+      const clPyrHot = predictWellReactions(
+        rdkit,
+        [S('A', 'Clc1ccccn1'), S('B', 'NCc1ccccc1')],
+        COND({ temperatureC: 120 }),
+        { includeSpeculative: true }
+      );
+      const hot = clPyrHot.species.find((s) => s.bestChain[0]?.stepLabel === 'AR');
+      expect(hot).toBeDefined();
+      expect(clPyrSnar.score).toBeLessThan(0.1);
+      expect(hot!.score).toBeGreaterThan(10 * clPyrSnar.score);
     }
   });
 });

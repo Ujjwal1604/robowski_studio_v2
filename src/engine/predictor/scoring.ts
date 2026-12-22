@@ -1,6 +1,6 @@
 // Robowski Studio - Thermodynamic + Bottleneck Kinetic Scoring & Ring-Size Analysis
 import { AcidBaseSummary, ConfidenceClass, PredictionTier, StepEvent, WellConditionConfig } from './types';
-import { ReactionRuleDef } from './rules';
+import { ReactionRuleDef, SNAR_EWG_OP } from './rules';
 import { countSubstruct } from './molQueries';
 import { inspectMatchedSite } from './rdkitGraph';
 
@@ -183,8 +183,8 @@ const SN2_BR = '[CX4;H3,H2,H1]Br';
 const SN2_CL = '[CX4;H3,H2,H1]Cl';
 const SN2_SULFONATE = '[CX4;H3,H2,H1][OX2][SX4](=[OX1])(=[OX1])[#6]';
 
-const SNAR_ACT_BASE =
-  '$(c:n),$(c1:[c,n]:[c,n]:n:[c,n]:[c,n]:1),$(c:c-[NX3+](=O)[O-]),$(c1:[c,n]:[c,n]:c(-[NX3+](=O)[O-]):[c,n]:[c,n]:1),$(c:c-C#N),$(c1:[c,n]:[c,n]:c(-C#N):[c,n]:[c,n]:1),$(c:c-[CX3](=O)[#6,O]),$(c1:[c,n]:[c,n]:c(-[CX3](=O)[#6,O]):[c,n]:[c,n]:1),$(c:c-[SX4](=O)=O),$(c1:[c,n]:[c,n]:c(-[SX4](=O)=O):[c,n]:[c,n]:1)';
+// Same activation definition the AR_* rules match on; imported so the two can never drift apart.
+const SNAR_ACT_BASE = SNAR_EWG_OP;
 const SNAR_ACT_F = `[c;${SNAR_ACT_BASE}]F`;
 const SNAR_ACT_CL = `[c;${SNAR_ACT_BASE}]Cl`;
 const SNAR_ACT_BR = `[c;${SNAR_ACT_BASE}]Br`;
@@ -351,8 +351,19 @@ const K_EQ: Record<string, number> = {
   IS: 10,
   Tautomer: 0.6,
 };
+// NOTE: these feed the reported `persistence` only, so they are rough by design. They are NOT
+// fitted thermodynamics, and they are keyed by step type, which cannot express the thing that
+// matters most - a carbonyl addition's equilibrium depends on the carbonyl (formaldehyde >>
+// aldehyde > ketone) and a vinylogous amide is far more stable than an imine. Anything that turns
+// these into real reverse rates has to re-fit them first; see the note in equilibriumPersistence.
 const K_EQ_BY_RULE: Record<string, number> = {
-  DH_enamine: 5, // unconjugated 2° amine enamines hydrolyze readily in wet DMSO
+  // An enamine's C=C is somewhat less settled than a plain imine's C=N, and that is ALL this
+  // number should say. It used to be 5 against a DH base of 50, i.e. a tenfold penalty, because it
+  // was also standing in for "enamines hydrolyse readily in wet DMSO" and for the ketone such a
+  // reaction starts from. Both of those are now accounted for elsewhere - water in the divisor
+  // below, the ketone in carbonylAffinityFactor - so leaving it at 5 charged for them three times
+  // and pinned every enamine to the persistence floor.
+  DH_enamine: 20,
 };
 const DEFAULT_K_EQ = 5;
 const EFFECTIVE_MOLARITY = 5;
@@ -362,6 +373,308 @@ const HALF_SAT_MM = 8;
 export interface ScoreContext {
   concMm?: number;
   waterPct?: number;
+  /** Length of the run. Defaults to DEFAULT_HOURS, the app's own default well time. */
+  hours?: number;
+}
+
+/** Fallback run length, matching the ELN default in conditions.ts. */
+export const DEFAULT_HOURS = 16;
+
+/**
+ * Turning a stepWeight into a rate constant.
+ *
+ * stepWeight is a 0..1.15 plausibility, not a rate, so the mapping is a choice and it is made here
+ * in one place. It is exponential, because real reactivity differences across a rule set span orders
+ * of magnitude, while stepWeight only spans one decade linearly: treating 0.5 as "half as fast as
+ * 1.0" would make every rule look equally fast and destroy any ability to rank them.
+ *
+ *   k = K_REF * 10^(decadesBelowReference(w))      [per hour]
+ *
+ * K_REF is the rate of an ideal step (w = 1): half-life ~12 min, i.e. done long before the plate is
+ * pulled, but not so fast that everything slower still finishes. That second part matters as much
+ * as the first. Conversion is 1 - exp(-k*t), which saturates: once k*t is past about 5 every step
+ * reads as 100% and the score stops being able to tell anything apart. With K_REF at 20/h a 16 h
+ * run put k*t at 320 for an ideal step, so even two decades down was still pinned at the ceiling,
+ * and benzaldehyde and acetophenone - and a dilute well and a concentrated one - came out equal.
+ * K_REF is set so that the slowest believable step still has k*t near 1, leaving the whole band
+ * resolvable.
+ *
+ * The curve has TWO slopes, because one straight line cannot do this job. Measuring stepWeight
+ * across real wells shows the scale is not used evenly - it is bimodal, with an empty gap in it:
+ *
+ *   w = 0.03 - 0.07   chemistry that must not happen: unactivated SNAr (0.064), chlorobenzene +
+ *                     amine (0.064), Pummerer on an indole (0.034), 2-chloropyridine + amine at
+ *                     25 C (0.051 - the temperature gate multiplies into the weight, so a cold
+ *                     run lands here too)
+ *   w = 0.08 - 0.25   essentially empty
+ *   w = 0.26 - 0.80   ordinary bench chemistry: enamine dehydration (0.265), ketone aldol (0.282),
+ *                     acetophenone imine (0.387 - 0.409), 2-chloropyridine + amine at 120 C
+ *                     (0.546), hydrazone of an aldehyde (0.617), benzaldehyde + amine (0.787),
+ *                     activated SNAr (0.795)
+ *
+ * A single slope steep enough to bury the first band also spreads the third band over two and a
+ * half decades, which is what went wrong: a ketone and an aldehyde sit at opposite ends of ordinary
+ * chemistry, so they came out 250x apart, and in a well containing both the ketone was starved to a
+ * rounding error. But a slope gentle enough to keep ketones alive lets unactivated SNAr through.
+ *
+ * So the slope changes at the gap. Above RATE_PIVOT_W the fall is gentle, because everything there
+ * is real chemistry and the differences between those steps are real but modest. Below it the fall
+ * is steep, because that band is things that should not happen at all.
+ */
+export const K_REF_PER_HOUR = 3.5;
+/** Where believable chemistry stops: the middle of the measured gap in the stepWeight scale. */
+export const RATE_PIVOT_W = 0.18;
+/** Decades of rate spread across the believable band, w = 1 down to the pivot. */
+export const NEAR_DECADES = 1.75;
+/** Further decades from the pivot down to w = 0, where the doubtful chemistry lives. */
+export const FAR_DECADES = 3.0;
+
+/** How many decades below the ideal-step rate a given stepWeight sits. Always <= 0. */
+export function rateDecadesBelowReference(w: number): number {
+  if (w >= RATE_PIVOT_W) return (NEAR_DECADES * (w - 1)) / (1 - RATE_PIVOT_W);
+  return -NEAR_DECADES - (FAR_DECADES * (RATE_PIVOT_W - w)) / RATE_PIVOT_W;
+}
+
+/**
+ * Reversible steps are discounted when sharing out an intermediate, because material that goes down
+ * them comes back and gets another chance at the competing channels. Applied to numerator and
+ * denominator alike, so the shares at a node still sum to 1 and a committed step simply wins more.
+ *
+ * This is a stand-in for running the step backwards, which the network solver does not do; see the
+ * note in equilibriumPersistence for why that is still the case.
+ */
+/**
+ * Below the 5% line, how plausible the route has to be to count as Trace rather than Speculative.
+ * bottleneckScore is the per-step plausibility read off the real structures, so this asks "would
+ * this chemistry go at all", independently of how much material the branch competition left it.
+ */
+export const TRACE_PLAUSIBILITY = 0.3;
+
+export const REVERSIBLE_RATE_DISCOUNT = 0.4;
+
+/** Pseudo-first-order rate constant (per hour) for one step. */
+export function stepRateConstant(step: StepEvent, ctx: ScoreContext = {}): number {
+  const w = Math.max(0.01, Math.min(1.15, step.stepWeight));
+  let k = K_REF_PER_HOUR * Math.pow(10, rateDecadesBelowReference(w));
+  if (step.reversible) k *= REVERSIBLE_RATE_DISCOUNT;
+  // A bimolecular step also depends on how concentrated the well is.
+  if (step.reactantSmiles.length >= 2) {
+    const c = Math.max(1, ctx.concMm ?? REF_CONC_MM);
+    k *= c / (c + HALF_SAT_MM) / (REF_CONC_MM / (REF_CONC_MM + HALF_SAT_MM));
+  }
+  return k;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Structure-aware equilibrium
+//
+// How FAST a step is has always been read off the actual molecules. Where it SETTLES was not: it
+// was K_EQ above, about seven numbers keyed by the type of step, so formaldehyde, acetone and
+// benzophenone adding an amine all got 3, and an imine, an enaminone and a hydrazone all got 50.
+// Those differ by orders of magnitude. The table survives below as the base value for each step
+// type - a sensible "typical" case - and what follows are structural corrections to it.
+//
+// Speed and position are related but they are NOT the same quantity, and this must never be
+// derived from stepWeight. An aldol addition is fast and uphill, which is the whole reason an
+// aldol condensation needs its dehydration to pull it over. tests/equilibriumStructure.test.ts
+// holds the known answers, including that one as the guard.
+// ---------------------------------------------------------------------------------------------
+
+const EQ_FORMALDEHYDE = '[CX3;H2]=[OX1]';
+const EQ_ALDEHYDE = '[CX3;H1](=[OX1])[#6]';
+const EQ_ARYL_ALDEHYDE = '[CX3;H1](=[OX1])c';
+const EQ_DIARYL_KETONE = '[CX3;H0](=[OX1])(c)c';
+const EQ_ARYL_KETONE = '[CX3;H0](=[OX1])(c)[CX4]';
+const EQ_ALIPH_KETONE = '[CX3;H0](=[OX1])([CX4])[CX4]';
+const EQ_CONJ_ENONE = '[CX3](=[OX1])[CX3]=[CX3]';
+// A carbonyl flanked by something strongly withdrawing is far more hydrated / more added-to:
+// glyoxylic acid, pyruvate, trifluoromethyl ketones, ninhydrin-like systems.
+const EQ_ACTIVATED_CARBONYL =
+  '[CX3](=[OX1])[$(C(F)(F)F),$(C#N),$([CX3]=[OX1]),$(C(=O)[OX2H1]),$([NX3+](=O)[O-])]';
+
+const EQ_ALPHA_NUCLEOPHILE = '[NX3;H2,H1][$([NX3]),$([OX2H1])]'; // hydrazine, hydroxylamine
+const EQ_ARYL_AMINE = '[NX3;H2,H1;!$(N[CX3]=[OX1])]c';
+const EQ_SEC_AMINE = '[NX3;H1;!$(N[CX3]=[OX1]);!$(Nc)]([CX4])[CX4]';
+const EQ_AMIDE_N = '[NX3][CX3]=[OX1]';
+const EQ_AMMONIA = '[NX3;H3]';
+const EQ_NH_IMINE = '[CX3]=[NX2;H1]';
+
+const EQ_ENAMINONE = '[NX3][CX3]=[CX3][CX3]=[OX1]'; // vinylogous amide
+const EQ_HYDRAZONE = '[CX3]=[NX2][NX3]';
+const EQ_OXIME = '[CX3]=[NX2][OX2H1]';
+const EQ_CONJ_IMINE = '[CX3](=[NX2])[c,$([CX3]=[CX3])]';
+// Conjugated on BOTH sides, as in benzylideneaniline: a bench-stable solid, not a species that
+// needs arguing for. Crediting only one side left it below the carbinolamine in a dilute well.
+const EQ_DIARYL_IMINE = '[c,$([CX3]=[CX3])][CX3]=[NX2][c,$([CX3]=[CX3])]';
+const EQ_CONJ_ALKENE = '[CX3]=[CX3][c,$([CX3]=[OX1]),$(C#N)]';
+
+/** Does this SMILES contain the pattern? Cheap wrapper that never throws. */
+const has = (rdkit: any, smiles: string, smarts: string): boolean => {
+  if (!rdkit || !smiles) return false;
+  try {
+    return countSubstruct(rdkit, smiles, smarts) > 0;
+  } catch {
+    return false;
+  }
+};
+
+const EQ_ANY_CARBONYL = '[CX3]=[OX1]';
+
+/**
+ * Which reactant is the carbonyl, and which is attacking it.
+ *
+ * This used to be read off POSITION - reactantSmiles[0] was taken to be the electrophile - and
+ * position is not a role. The engine passes the species it is EXPANDING first, so the order is
+ * just whichever half the search reached first. When an amine was the parent, the amine went to
+ * carbonylAffinityFactor and the carbonyl to nucleophileAffinityFactor; neither matched, both
+ * returned 1, and the structure-aware model quietly switched itself off for that step - a ketone
+ * then scored like formaldehyde. Roles come from structure instead, so the answer no longer
+ * depends on which way round the search happened to find the pair.
+ */
+function splitRoles(
+  rdkit: any,
+  reactantSmiles: string[]
+): { electrophile: string; nucleophile: string } {
+  const first = reactantSmiles[0] ?? '';
+  const rest = reactantSmiles.slice(1);
+  if (!rest.length) return { electrophile: first, nucleophile: first };
+  if (has(rdkit, first, EQ_ANY_CARBONYL)) return { electrophile: first, nucleophile: rest.join('.') };
+  const i = rest.findIndex((r) => has(rdkit, r, EQ_ANY_CARBONYL));
+  if (i < 0) return { electrophile: first, nucleophile: rest.join('.') };
+  return {
+    electrophile: rest[i],
+    nucleophile: [first, ...rest.filter((_, j) => j !== i)].join('.'),
+  };
+}
+
+/**
+ * How much more (or less) willing this carbonyl is to be added to than a plain alkyl aldehyde.
+ *
+ * Anchored to measured HYDRATION constants, which are the best-characterised equilibria of exactly
+ * this shape - a nucleophile adding across C=O to give a tetrahedral adduct. Relative to
+ * acetaldehyde at 1, K_hyd runs roughly:
+ *
+ *   formaldehyde 2000   acetaldehyde 1   benzaldehyde 0.008   acetone 0.0014
+ *   acetophenone 6e-5   benzophenone ~1e-6
+ *
+ * That is nine orders of magnitude, and more than a carbinolamine really spans: an amine is a far
+ * better nucleophile than water, which flattens the series. The factors below are close to the
+ * square root of those ratios, a standard way of carrying a trend from one nucleophile to another.
+ * It keeps the ordering and the honest size of the gaps while staying in a range a prediction can
+ * live with. This is the span a single step-type constant could not express at all.
+ */
+function carbonylAffinityFactor(rdkit: any, electrophile: string): number {
+  if (has(rdkit, electrophile, EQ_ACTIVATED_CARBONYL)) return 25;
+  if (has(rdkit, electrophile, EQ_FORMALDEHYDE)) return 45;
+  if (has(rdkit, electrophile, EQ_ALDEHYDE)) {
+    // Conjugation stabilises the carbonyl you start from, so there is less to gain by adding.
+    if (has(rdkit, electrophile, EQ_CONJ_ENONE)) return 0.06;
+    if (has(rdkit, electrophile, EQ_ARYL_ALDEHYDE)) return 0.09;
+    return 1;
+  }
+  if (has(rdkit, electrophile, EQ_DIARYL_KETONE)) return 0.001;
+  if (has(rdkit, electrophile, EQ_ARYL_KETONE)) return 0.008;
+  if (has(rdkit, electrophile, EQ_ALIPH_KETONE)) return 0.037;
+  return 1;
+}
+
+/**
+ * How much more (or less) willing this nucleophile is than a plain primary alkyl amine.
+ *
+ * Note how little of the hydrazine advantage lives here. The alpha effect is mostly KINETIC - it
+ * makes hydrazine and hydroxylamine better nucleophiles - and the thermodynamic part of why
+ * hydrazone and oxime ligation hold up in water is the conjugated C=N they end at, not the
+ * tetrahedral adduct on the way. Putting the whole advantage on the addition left the carbinolamine
+ * of a hydrazine sitting at 48% of the well and ranking as a confident product, which it is not.
+ * It belongs on the dehydration, below.
+ */
+function nucleophileAffinityFactor(rdkit: any, nu: string): number {
+  if (has(rdkit, nu, EQ_ALPHA_NUCLEOPHILE)) return 4;
+  // Ammonia, which arrives here only as something another step released. Its hemiaminal is not a
+  // species you can put on a plate: it reverts, or it runs on to an imine that oligomerises.
+  // Left at the default it was read as an ordinary primary amine and parked at 14-20% of an
+  // aldehyde - a confident-looking row for a compound nobody can isolate.
+  if (has(rdkit, nu, EQ_AMMONIA)) return 0.12;
+  if (has(rdkit, nu, EQ_AMIDE_N)) return 0.05;
+  if (has(rdkit, nu, EQ_ARYL_AMINE)) return 0.35;
+  if (has(rdkit, nu, EQ_SEC_AMINE)) return 0.6;
+  return 1;
+}
+
+/**
+ * How much the double bond being formed is stabilised, relative to a plain alkyl imine.
+ *
+ * This is where the real difference between an imine and a hydrazone, an oxime or a vinylogous
+ * amide sits: all of them are conjugated and an alkyl imine is not.
+ */
+function dehydrationProductFactor(rdkit: any, product: string): number {
+  // An unsubstituted C=N-H is the one imine with nothing holding it together: it hydrolyses and
+  // self-condenses. Applied as a multiplier, not a branch, so a conjugated N-H imine still ranks
+  // above an aliphatic one - it is the N-H that costs, not the rest of the molecule.
+  const nh = has(rdkit, product, EQ_NH_IMINE) ? 0.2 : 1;
+  if (has(rdkit, product, EQ_OXIME)) return 50;
+  if (has(rdkit, product, EQ_HYDRAZONE)) return 40;
+  if (has(rdkit, product, EQ_ENAMINONE)) return 18; // vinylogous amide, strongly delocalised
+  if (has(rdkit, product, EQ_DIARYL_IMINE)) return nh * 10;
+  if (has(rdkit, product, EQ_CONJ_IMINE)) return nh * 2.5;
+  if (has(rdkit, product, EQ_CONJ_ALKENE)) return 3;
+  return nh;
+}
+
+/**
+ * Where one reversible step sits at equilibrium: [product]/[reactant] at the well's concentration,
+ * dimensionless. 0 for a step that does not come back.
+ *
+ * This is the number a network solver would turn into a reverse rate (k_reverse = k_forward /
+ * ratio), and the same number `equilibriumPersistence` uses, so the two cannot drift apart.
+ */
+export function estimateEquilibriumRatio(
+  rule: ReactionRuleDef,
+  reactantSmiles: string[],
+  productSmiles: string | undefined,
+  ctx: ScoreContext = {},
+  rdkit?: any
+): number {
+  if (!rule.reversible) return 0;
+  const cM = Math.max(1, ctx.concMm ?? REF_CONC_MM) / 1000;
+  const water = Math.max(0, ctx.waterPct ?? 0);
+  const base = K_EQ_BY_RULE[rule.id] ?? K_EQ[rule.stepLabel] ?? DEFAULT_K_EQ;
+
+  if (rule.stepLabel === 'DH') {
+    const k = base * dehydrationProductFactor(rdkit, productSmiles ?? '');
+    return k / (1 + 0.35 * water);
+  }
+  if (rule.stepLabel === 'Tautomer') return base;
+
+  // Additions to a carbonyl: both halves of the step matter.
+  let k = base;
+  if (rule.stepLabel.startsWith('NA(') || rule.stepLabel.startsWith('MI(')) {
+    const { electrophile, nucleophile } = splitRoles(rdkit, reactantSmiles);
+    k *= carbonylAffinityFactor(rdkit, electrophile);
+    if (rule.stepLabel === 'NA(N)') k *= nucleophileAffinityFactor(rdkit, nucleophile);
+  }
+
+  return rule.numReactants >= 2 ? k * cM : k * EFFECTIVE_MOLARITY;
+}
+
+/** As above, for a step the engine has already built. */
+export function stepEquilibriumRatio(step: StepEvent, ctx: ScoreContext = {}): number {
+  if (!step.reversible) return 0;
+  if (typeof step.equilibriumRatio === 'number') return step.equilibriumRatio;
+  // Fallback for a chain built without the structural pass: the old step-type behaviour.
+  const cM = Math.max(1, ctx.concMm ?? REF_CONC_MM) / 1000;
+  const water = Math.max(0, ctx.waterPct ?? 0);
+  const k = K_EQ_BY_RULE[step.ruleId] ?? K_EQ[step.stepLabel] ?? DEFAULT_K_EQ;
+  if (step.stepLabel === 'DH') return k / (1 + 0.35 * water);
+  if (step.stepLabel === 'Tautomer') return k;
+  if (step.reactantSmiles.length >= 2) return k * cM;
+  return k * EFFECTIVE_MOLARITY;
+}
+
+/** Fraction of an intermediate consumed in `hours`, given the total rate of everything draining it. */
+export function nodeConversion(totalOutRatePerHour: number, hours: number): number {
+  if (!(totalOutRatePerHour > 0) || !(hours > 0)) return 0;
+  return 1 - Math.exp(-totalOutRatePerHour * hours);
 }
 
 /**
@@ -375,13 +688,7 @@ export function equilibriumPersistence(chain: StepEvent[], ctx: ScoreContext = {
   for (let i = chain.length - 1; i >= 0; i--) {
     const st = chain[i];
     if (!st.reversible) break;
-    const k = K_EQ_BY_RULE[st.ruleId] ?? K_EQ[st.stepLabel] ?? DEFAULT_K_EQ;
-    let xi: number;
-    if (st.stepLabel === 'DH') xi = k / (1 + 0.35 * water);
-    else if (st.stepLabel === 'Tautomer') xi = k;
-    else if (st.reactantSmiles.length >= 2) xi = k * cM;
-    else xi = k * EFFECTIVE_MOLARITY;
-    x *= xi;
+    x *= stepEquilibriumRatio(st, ctx);
     n++;
   }
   if (n === 0) return 1;
@@ -389,15 +696,28 @@ export function equilibriumPersistence(chain: StepEvent[], ctx: ScoreContext = {
 }
 
 /**
- * Pathway plausibility reported as likelihood (kinetics/conc/length) and persistence (equilibrium survival).
- * Uses an 8% per-step complexity discount (0.92) to curb 5+ step noise without penalizing 3-4 step cyclizations.
+ * Pathway plausibility.
+ *
+ * `pathFlux` is the fraction of the limiting substrate that reaches this species, computed by the
+ * engine from the whole reaction network: at every intermediate the material is split between the
+ * channels draining it in proportion to their rates, and only the part that reacts within the run
+ * time moves on. See `computePathFlux` in engine.ts.
+ *
+ * That single number replaces what used to be four separate guards - a bottleneck term, an 8%
+ * per-step depth discount, a concentration factor and a competition penalty. They were all
+ * approximating the same thing, so stacking them penalised a long chain four times over. Chain
+ * length now costs exactly what the kinetics say it costs: each extra step is another node where
+ * material is shared out and another conversion that has to finish in time.
+ *
+ * `bottleneckScore` is still computed and reported, because the UI shows it as a "weakest step"
+ * diagnostic, but it no longer feeds the score.
  */
 export function scoreChain(
   chain: StepEvent[],
   cumulativeThermoBonus: number,
   isTransient: boolean,
   lowestClass: ConfidenceClass,
-  competitionPenalty = 1.0,
+  pathFlux = 1.0,
   ctx: ScoreContext = {}
 ): {
   score: number;
@@ -405,10 +725,14 @@ export function scoreChain(
   persistence: number;
   bottleneckScore: number;
   thermoBoost: number;
+  pathFlux: number;
   tier: PredictionTier;
 } {
   if (chain.length === 0) {
-    return { score: 1.0, likelihood: 1.0, persistence: 1.0, bottleneckScore: 1.0, thermoBoost: 0, tier: 'High' };
+    return {
+      score: 1.0, likelihood: 1.0, persistence: 1.0, bottleneckScore: 1.0,
+      thermoBoost: 0, pathFlux: 1.0, tier: 'High',
+    };
   }
 
   const weights = chain.map((s) => Math.max(0.01, Math.min(1.15, s.stepWeight)));
@@ -416,35 +740,50 @@ export function scoreChain(
   const logSum = weights.reduce((acc, w) => acc + Math.log(w), 0);
   const geomMean = Math.exp(logSum / weights.length);
 
+  // Reported as a "weakest step" diagnostic only - the kinetics in pathFlux already price this in.
   const bottleneckScore = Math.pow(minW, 0.48) * Math.pow(geomMean, 0.52);
 
-  // Balanced 8% per-step discount: rejects speculative 5+ step bloat while keeping 3-4 step ring closures High
-  const depthPenalty = Math.pow(0.92, Math.max(0, chain.length - 1));
-
-  // Concentration effect on bimolecular steps relative to 50 mM reference
-  const c = Math.max(1, ctx.concMm ?? REF_CONC_MM);
-  const perBimolecular = c / (c + HALF_SAT_MM) / (REF_CONC_MM / (REF_CONC_MM + HALF_SAT_MM));
-  const bimolecularSteps = chain.filter((s) => s.reactantSmiles.length >= 2).length;
-  const concFactor = Math.pow(Math.min(1.15, perBimolecular), bimolecularSteps);
-
   const thermoBoost = Math.min(0.32, Math.max(-0.08, cumulativeThermoBonus * 0.42));
+  // A downhill step helps by locking the product in rather than by going faster, so thermodynamics
+  // is a modest nudge on the flux, not a driver of it.
+  const thermoFactor = Math.min(1.1, Math.max(0.8, 0.88 + thermoBoost));
 
-  const likelihood = Math.max(
-    0,
-    Math.min(0.98, bottleneckScore * depthPenalty * competitionPenalty * concFactor * (0.82 + thermoBoost))
-  );
+  const likelihood = Math.max(0, Math.min(0.98, Math.max(0, pathFlux) * thermoFactor));
   const persistence = isTransient ? equilibriumPersistence(chain, ctx) : 1.0;
-  const rawScore = likelihood * (0.4 + 0.6 * persistence);
+  // Straight multiplication, not the old `0.4 + 0.6 * persistence` floor. The floor was there to
+  // keep reversible intermediates visible when the score was an abstract plausibility; now that the
+  // score is a share of material it would be a lie, and it is what used to leave a hemiaminal
+  // scoring about as high as the imine it almost entirely turns into.
+  const rawScore = likelihood * persistence;
 
   const score = Math.max(0, Math.min(0.98, Math.round(rawScore * 1000) / 1000));
 
+  // Thresholds re-based for the new meaning. The score is now the predicted fraction of the
+  // limiting substrate, so the old 0.55 cut would have demanded that a product take more than half
+  // of everything - which almost nothing does once branches genuinely compete. The High cut is set
+  // at 0.30 to match the working definition in the lab's own compatibility matrix, where a
+  // reaction counts as working at roughly 20-30% yield.
+  // The Low line sits at 5%: below roughly that share of the material a spot is at or under what
+  // can be reliably seen on a plate. Under that line the share has stopped being the interesting
+  // number and the question becomes whether the route is real, so the two bottom tiers split on
+  // the plausibility of the chemistry rather than on how much of it there is.
   let tier: PredictionTier =
-    score >= 0.55 ? 'High' : score >= 0.28 ? 'Medium' : score >= 0.1 ? 'Low' : 'Speculative';
+    score >= 0.3
+      ? 'High'
+      : score >= 0.12
+        ? 'Medium'
+        : score >= 0.05
+          ? 'Low'
+          : bottleneckScore >= TRACE_PLAUSIBILITY
+            ? 'Trace'
+            : 'Speculative';
 
+  // A class-C rule is one we are not sure of, which is what Speculative actually means - so a
+  // C-grade route drops all the way there rather than one step at a time.
   if (lowestClass === 'C') {
     if (tier === 'High') tier = 'Medium';
     else if (tier === 'Medium') tier = 'Low';
-    else if (tier === 'Low') tier = 'Speculative';
+    else if (tier === 'Low' || tier === 'Trace') tier = 'Speculative';
   }
 
   return {
@@ -453,6 +792,7 @@ export function scoreChain(
     persistence: Math.round(persistence * 1000) / 1000,
     bottleneckScore: Math.round(bottleneckScore * 1000) / 1000,
     thermoBoost: Math.round(thermoBoost * 1000) / 1000,
+    pathFlux: Math.round(Math.max(0, pathFlux) * 1000) / 1000,
     tier,
   };
 }

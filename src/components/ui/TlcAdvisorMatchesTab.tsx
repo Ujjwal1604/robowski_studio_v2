@@ -103,7 +103,7 @@ interface CompoundMatchRecord {
   resolvedBySystem: SystemHitSummary[];
 }
 
-const TIER_RANK: Record<string, number> = { High: 4, Medium: 3, Low: 2, Speculative: 1 };
+const TIER_RANK: Record<string, number> = { High: 5, Medium: 4, Low: 3, Trace: 2, Speculative: 1 };
 const STATUS_PRIORITY: Record<MatchStatus, number> = {
   found: 5,
   coeluted: 4,
@@ -218,6 +218,16 @@ function tierBadgeStyle(tier?: PredictionTier): {
       fg: '#f59e0b',
       bg: 'rgba(245, 158, 11, 0.12)',
       border: 'rgba(245, 158, 11, 0.35)',
+    };
+  }
+  if (tier === 'Trace') {
+    // Sound chemistry, small amount - deliberately not the grey of Speculative, because the whole
+    // point of the tier is that this one IS worth looking for on the plate.
+    return {
+      label: 'Trace',
+      fg: '#a78bfa',
+      bg: 'rgba(167, 139, 250, 0.12)',
+      border: 'rgba(167, 139, 250, 0.35)',
     };
   }
   if (tier === 'Speculative') {

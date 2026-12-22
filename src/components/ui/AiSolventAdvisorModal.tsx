@@ -801,7 +801,7 @@ export const AiSolventAdvisorModal: React.FC<AiSolventAdvisorModalProps> = ({
                       checked={includeSpeculative}
                       onChange={(e) => setIncludeSpeculative(e.target.checked)}
                     />
-                    <span>Include Low/Speculative</span>
+                    <span>Show everything below 1%</span>
                   </label>
 
                   <label

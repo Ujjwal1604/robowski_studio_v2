@@ -19,9 +19,11 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { RouteSchemeFigure } from '../ui/RouteSchemeFigure';
 import { buildExportFilename } from '../../utils/exportFilename';
 import {
   MediumMode,
+  ConditionHint,
   PathwayFamily,
   PathwaySpeciesNode,
   PredictedSpecies,
@@ -175,8 +177,42 @@ function tierColor(tier: PredictedSpecies['tier']): { fg: string; bg: string; bd
   if (tier === 'High') return { fg: 'var(--ok)', bg: 'var(--okbg)', bd: 'color-mix(in srgb, var(--ok) 35%, transparent)' };
   if (tier === 'Medium') return { fg: 'var(--blue)', bg: 'color-mix(in srgb, var(--blue) 12%, transparent)', bd: 'color-mix(in srgb, var(--blue) 35%, transparent)' };
   if (tier === 'Low') return { fg: 'var(--warn)', bg: 'var(--warnbg)', bd: 'color-mix(in srgb, var(--warn) 35%, transparent)' };
+  // Trace is real chemistry in a small amount, so it gets a colour of its own rather than the grey
+  // that means "we doubt this route".
+  if (tier === 'Trace') return { fg: '#a78bfa', bg: 'rgba(167, 139, 250, 0.12)', bd: 'rgba(167, 139, 250, 0.35)' };
   return { fg: 'var(--mut)', bg: 'var(--soft)', bd: 'var(--line)' };
 }
+
+/**
+ * "This is small here, but it would be a real spot if you changed one thing."
+ *
+ * Only ever present on a product below the visible line, and the number on it came from actually
+ * re-running the well under that condition, not from an estimate.
+ */
+const ConditionHintBadges: React.FC<{ hints: ConditionHint[] }> = ({ hints }) => (
+  <>
+    {hints.map((h, i) => (
+      <span
+        key={`${h.lever}-${i}`}
+        className="mono"
+        title={h.detail}
+        style={{
+          fontSize: '11px',
+          fontWeight: 600,
+          padding: '2px 8px',
+          borderRadius: '6px',
+          color: '#5eead4',
+          background: 'rgba(94, 234, 212, 0.12)',
+          border: '1px solid rgba(94, 234, 212, 0.35)',
+          cursor: 'help',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        ↑ {(h.wouldBe * 100).toFixed(0)}% if {h.lever}
+      </span>
+    ))}
+  </>
+);
 
 function mediumLabel(m: string): string {
   if (m === 'free_acid') return 'Free Acid';
@@ -374,6 +410,9 @@ export const PredictionView: React.FC = () => {
     try {
       const res = predictWellReactions(rdkit, validSubs, currentExtraction.condition, {
         includeSpeculative,
+        // One well on screen, so it can afford the two extra runs that say what would make a
+        // minor product bigger. The plate-wide loop below deliberately does not ask for them.
+        conditionHints: true,
       });
       if (wellPredCacheRef.current.size > 600) {
         const firstKey = wellPredCacheRef.current.keys().next().value;
@@ -473,7 +512,10 @@ export const PredictionView: React.FC = () => {
     }
     const runId = ++sandboxRunIdRef.current;
     try {
-      const res = predictWellReactions(rdkit, valid, sandboxCond, { includeSpeculative });
+      const res = predictWellReactions(rdkit, valid, sandboxCond, {
+        includeSpeculative,
+        conditionHints: true,
+      });
       setSandboxResult(res);
       if (pythonStatus?.connected && pythonUrl && res.species.length > 0) {
         refineWellWithPythonBackend(res, pythonUrl).then((refined) => {
@@ -1063,7 +1105,7 @@ export const PredictionView: React.FC = () => {
                     setPlateResults({});
                   }}
                 />
-                <span>Include speculative candidates</span>
+                <span>Show everything below 1%</span>
               </label>
 
               <button
@@ -1424,7 +1466,7 @@ export const PredictionView: React.FC = () => {
                   checked={includeSpeculative}
                   onChange={(e) => setIncludeSpeculative(e.target.checked)}
                 />
-                <span>Include speculative</span>
+                <span>Show everything below 1%</span>
               </label>
             </div>
           </div>
@@ -2266,6 +2308,7 @@ const WellResultsDisplay: React.FC<WellResultsDisplayProps> = ({
                         >
                           {sp.score.toFixed(2)} · {sp.tier}
                         </span>
+                        {sp.conditionHints?.length ? <ConditionHintBadges hints={sp.conditionHints} /> : null}
                         <span className="mono" style={{ fontSize: '11.5px', color: 'var(--mut)' }}>
                           {sp.status === 'sink' ? 'Stable' : 'Equil.'} · L {sp.likelihood.toFixed(2)} · P{' '}
                           {sp.persistence.toFixed(2)}
@@ -2317,6 +2360,20 @@ const WellResultsDisplay: React.FC<WellResultsDisplayProps> = ({
                       >
                         {lineageText}
                       </div>
+                    )}
+
+                    {/* The route itself, drawn the way it would be drawn on a board: starting
+                        material, an arrow per step carrying what is added and what is lost, and
+                        the predicted share in the corner. Copyable as an image for a talk. */}
+                    {rdkitInst && (
+                      <RouteSchemeFigure
+                        species={sp}
+                        substrates={substrates}
+                        condition={condition}
+                        rdkit={rdkitInst}
+                        wellLabel={result.wellLabel}
+                        toast={toast}
+                      />
                     )}
 
                     <div
@@ -2520,6 +2577,7 @@ const WellResultsDisplay: React.FC<WellResultsDisplayProps> = ({
                       >
                         {sp.score.toFixed(2)} · {sp.tier}
                       </span>
+                        {sp.conditionHints?.length ? <ConditionHintBadges hints={sp.conditionHints} /> : null}
                       {stoichLabel && (
                         <span className="mono" style={{ fontSize: '11px', fontWeight: 600, color: 'var(--fg2)' }}>
                           {stoichLabel}
@@ -2655,6 +2713,7 @@ const WellResultsDisplay: React.FC<WellResultsDisplayProps> = ({
                         >
                           {sp.score.toFixed(2)} · {sp.tier}
                         </span>
+                        {sp.conditionHints?.length ? <ConditionHintBadges hints={sp.conditionHints} /> : null}
                         {stoichLabel && (
                           <span className="mono" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--fg2)' }}>
                             {stoichLabel}
@@ -2952,6 +3011,7 @@ const WellResultsDisplay: React.FC<WellResultsDisplayProps> = ({
                                   >
                                     {sp.score.toFixed(2)} · {sp.tier}
                                   </span>
+                        {sp.conditionHints?.length ? <ConditionHintBadges hints={sp.conditionHints} /> : null}
                                   <span className="mono" style={{ fontSize: '10.5px', color: 'var(--mut)', marginLeft: '5px' }}>
                                     {sp.likelihood.toFixed(2)}/{sp.persistence.toFixed(2)}
                                   </span>

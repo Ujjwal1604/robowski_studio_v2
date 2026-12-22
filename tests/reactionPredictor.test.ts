@@ -106,8 +106,12 @@ describe('Reaction Predictor Engine (RDKit WASM)', () => {
     const malonicAcid = res.species.find((s) => s.formula === 'C3H4O4');
     expect(malonicAcid).toBeUndefined();
 
-    // Knoevenagel adduct C21H25NO4 should appear
-    const knoev = res.species.find((s) => s.formula === 'C21H25NO4');
+    // Knoevenagel adduct C21H25NO4 should be reachable, and carry the right mass.
+    // It is a minor route here, not a major one: di-tert-butyl malonate is badly hindered for a
+    // Knoevenagel, and the guanidine takes most of the malonate by amidation. So it is looked for
+    // in the full list rather than the default view, which now hides what falls below ~1%.
+    const resAll = predictWellReactions(rdkit, subs, condAcid120, { includeSpeculative: true });
+    const knoev = resAll.species.find((s) => s.formula === 'C21H25NO4');
     expect(knoev).toBeDefined();
     expect(knoev!.mhPlus).toBeCloseTo(356.1856, 2);
 
@@ -276,9 +280,11 @@ describe('Reaction Predictor Engine (RDKit WASM)', () => {
     const res25 = predictWellReactions(rdkit, subsB6Isomer, cond25Base, { includeSpeculative: true });
     // Spurious zero-ring reduction C5H8O must NEVER appear
     expect(res25.species.find((s) => s.formula === 'C5H8O')).toBeUndefined();
-    // Direct azole aza-Michael products onto isomerized enone should surface as Medium
-    expect(res25.species.some((s) => s.formula === 'C9H10N2O2' && s.tier === 'Medium')).toBe(true);
-    expect(res25.species.some((s) => s.formula === 'C12H11ClN2O' && s.tier === 'Medium')).toBe(true);
+    // Direct azole aza-Michael products onto the isomerized enone should surface as real
+    // predictions. At 25 C they come out around 10% of the material, so Low rather than Medium -
+    // a conjugate addition of an azole N-H at room temperature is genuinely a partial conversion.
+    expect(res25.species.some((s) => s.formula === 'C9H10N2O2' && ['Medium', 'Low'].includes(s.tier))).toBe(true);
+    expect(res25.species.some((s) => s.formula === 'C12H11ClN2O' && ['Medium', 'Low'].includes(s.tier))).toBe(true);
     // Ketone aldol + dehydration product C9H8N2O (ketone + 2-imidazolecarboxaldehyde) should appear
     expect(res25.species.some((s) => s.formula === 'C9H8N2O')).toBe(true);
 
@@ -290,7 +296,14 @@ describe('Reaction Predictor Engine (RDKit WASM)', () => {
     ];
     const resConj = predictWellReactions(rdkit, subsB6Conj, cond25Base);
     expect(resConj.species.find((s) => s.formula === 'C5H8O')).toBeUndefined();
-    expect(resConj.species.some((s) => s.formula === 'C12H11ClN2O' && s.tier === 'Medium')).toBe(true);
+    // The already-conjugated enone adds directly and comes out High (~40%), well ahead of the
+    // isomer above (~10%), which has to tautomerize into conjugation first. That ordering is the
+    // real chemistry here and it only became visible once paths competed for the same azole.
+    const conjAdduct = resConj.species.find((s) => s.formula === 'C12H11ClN2O');
+    const isomerAdduct = res25.species.find((s) => s.formula === 'C12H11ClN2O');
+    expect(conjAdduct).toBeDefined();
+    expect(['High', 'Medium']).toContain(conjAdduct!.tier);
+    expect(conjAdduct!.score).toBeGreaterThan(isomerAdduct!.score);
     expect(resConj.species.some((s) => s.formula === 'C9H8N2O' && s.bestChain.some((st) => st.stepLabel === 'DH'))).toBe(true);
 
     // At 80 °C, unactivated 5-chlorobenzimidazole azole SNAr product (C11H8N4O) appears as Speculative via AR_azole_het_broad
@@ -345,7 +358,14 @@ describe('Reaction Predictor Engine (RDKit WASM)', () => {
       additiveName: 'DBU',
       additivePka: 13.9,
     });
-    expect(resBase.species[0].formula).toBe('C10H10O');
+    // Compared head to head rather than by list position. The top of this list is now the
+    // formaldehyde/amine hemiaminal, a fast shallow equilibrium that is genuinely there; what the
+    // test is about is that switching to strong base flips aldol ahead of Mannich.
+    const aldolBase = resBase.species.find((s) => s.formula === 'C10H10O');
+    const mannichBase = resBase.species.find((s) => s.formula === 'C14H21NO3');
+    expect(aldolBase).toBeDefined();
+    expect(mannichBase).toBeDefined();
+    expect(aldolBase!.score).toBeGreaterThan(mannichBase!.score);
 
     // 1° amine ketone Mannich (propiophenone + benzaldehyde + aniline)
     const resPrimary = predictWellReactions(

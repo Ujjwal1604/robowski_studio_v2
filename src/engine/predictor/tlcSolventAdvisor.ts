@@ -2677,12 +2677,21 @@ export async function optimizePlateTlcSolvents(
         return true;
       })
       .slice(0, 8);
+    // Weigh each product against the best one in this well rather than against an absolute number.
+    // What the eluent has to resolve is "the main spot and the ones near it in size", which is a
+    // relative statement; keying it to the raw score silently tied this to whatever the score's
+    // scale happened to be, so a rescale of the predictor would quietly shift solvent advice.
+    const bestProdScore = Math.max(0.001, ...rawProds.map((sp) => sp.score ?? 0));
     const products = rawProds.map((sp) => {
       // Weight each candidate product continuously by mechanistic confidence & step depth so
       // high-confidence primary adducts anchor the eluent choice over deep speculative cascades.
-      const tierBase =
-        sp.tier === 'High' ? 1.15 : sp.tier === 'Medium' ? 0.85 : lowTierWeight;
-      const scoreFactor = 0.35 + 0.65 * Math.max(0.1, Math.min(1, sp.score ?? 0.5));
+      // Tier is read relative to the best product in the well too. The tier labels are cut at
+      // fixed shares of the material, so in a well that genuinely splits several ways the leading
+      // product can sit a tier lower than it would alone - which says nothing about whether the
+      // eluent has to resolve it. What matters is its size next to the other spots on that lane.
+      const relScore = Math.max(0.1, Math.min(1, (sp.score ?? 0.5) / bestProdScore));
+      const tierBase = relScore >= 0.6 ? 1.15 : relScore >= 0.25 ? 0.85 : lowTierWeight;
+      const scoreFactor = 0.35 + 0.65 * relScore;
       const steps = sp.stepsCount ?? 1;
       const depthFactor = steps <= 2 ? 1.0 : steps === 3 ? 0.88 : 0.76;
       const imp = tierBase * scoreFactor * depthFactor;

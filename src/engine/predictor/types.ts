@@ -4,7 +4,17 @@ import type { TlcVisibilityInfo } from './tlcVisibility';
 export type MediumMode = 'acid' | 'base' | 'neutral' | 'auto';
 export type EquivBasis = 'limiting' | 'total';
 export type ConfidenceClass = 'A' | 'B' | 'C';
-export type PredictionTier = 'High' | 'Medium' | 'Low' | 'Speculative';
+/**
+ * How much of a species to expect, EXCEPT for the bottom two, which split on a different question.
+ *
+ * High / Medium / Low are shares of the limiting substrate. Below the 5% line, where a spot stops
+ * being reliably visible on a plate, the useful question is no longer "how much" but "is this real
+ * chemistry at all" - and those are very different answers to a chemist deciding what to look for:
+ *   Trace        the chemistry is sound, there is just not much of it. Worth looking for.
+ *   Speculative  the route itself is doubtful. Do not plan around it.
+ * One word for both is what used to make a perfectly ordinary minor product read like nonsense.
+ */
+export type PredictionTier = 'High' | 'Medium' | 'Low' | 'Trace' | 'Speculative';
 
 export interface PredictorSubstrateInput {
   id: string;
@@ -97,6 +107,13 @@ export interface StepEvent {
   ringFactor: number;
   electronicFactor: number;
   reversible: boolean;
+  /**
+   * [product]/[reactant] at equilibrium for this step, at the well's concentration; 0 when the
+   * step does not come back. Worked out from the actual molecules when the step is built, the way
+   * stepWeight is, because where a step settles depends on the carbonyl and the nucleophile and
+   * not just on what kind of step it is.
+   */
+  equilibriumRatio?: number;
   releasedFragment?: string | null;
   releasedGas?: string | null;
   productSmiles?: string;
@@ -152,7 +169,17 @@ export interface PredictedSpecies {
   lossIons: LossIon[]; // expected ESI in-source loss ions
   bottleneckScore: number;
   thermoBonus: number;
+  /** Share of the limiting substrate reaching this species after branch competition and run time. */
+  pathFlux?: number;
+  /** Run length used for the kinetics, in hours. */
+  runHours?: number;
   tier: PredictionTier;
+  /**
+   * Set only on a product that is below the visible line here but climbs above it under a drier
+   * or hotter run. The whole point of the Trace tier is to say "this is real, just small" - this
+   * says what would make it bigger.
+   */
+  conditionHints?: ConditionHint[];
   status: 'sink' | 'transient' | 'byproduct';
   isSubstrate: boolean;
   isSmallFragment: boolean;
@@ -173,6 +200,22 @@ export interface PredictionOptions {
   maxMw?: number; // default 750
   includeSpeculative?: boolean;
   includeTautomers?: boolean;
+  /**
+   * Re-run the well under a drier and a hotter condition, and mark any product that would climb
+   * above the visible line there. Off by default: it costs two extra predictions, which is fine
+   * for one well on screen and not fine inside a loop over a plate.
+   */
+  conditionHints?: boolean;
+}
+
+/** What a minor product would reach if one knob were turned, found by actually re-running it. */
+export interface ConditionHint {
+  /** Short label for the knob, e.g. "dry solvent" or "160 °C". */
+  lever: string;
+  /** One line a chemist can act on. */
+  detail: string;
+  /** The share this species reaches under that condition. */
+  wouldBe: number;
 }
 
 export interface WellPredictionResult {
@@ -190,6 +233,7 @@ export interface WellPredictionResult {
     highCount: number;
     mediumCount: number;
     lowCount: number;
+    traceCount: number;
     speculativeCount: number;
     sinkCount: number;
     transientCount: number;

@@ -57,7 +57,12 @@ describe('atom bookkeeping', () => {
     const res = predictWellReactions(
       rdkit,
       subs,
-      COND({ medium: 'base', additiveName: 'DBU', additiveEquiv: 0.5, additivePka: 13.9, temperatureC: 80 })
+      COND({ medium: 'base', additiveName: 'DBU', additiveEquiv: 0.5, additivePka: 13.9, temperatureC: 80 }),
+      // Atom bookkeeping has to hold for everything the engine builds, including the minor tail,
+      // so this looks at the full list. The default view now hides what falls under ~1% of the
+      // material, which is the right thing for a chemist reading the panel and the wrong thing
+      // for a conservation check.
+      { includeSpeculative: true }
     );
     expect(res.species.length).toBeGreaterThan(20);
     for (const sp of res.species) {
@@ -85,7 +90,7 @@ describe('structural steric checks', () => {
 });
 
 describe('scoring rework and LC-MS in-source ions', () => {
-  it('imine formation under acid at 80 C is Medium (even in 15 mM wells) and outranks its carbinolamine', () => {
+  it('imine formation under acid at 80 C is a confident prediction (even in 15 mM wells) and outranks its carbinolamine', () => {
     const res = predictWellReactions(
       rdkit,
       [S('A', 'O=Cc1ccccc1'), S('B', 'Nc1ccccc1')],
@@ -93,31 +98,51 @@ describe('scoring rework and LC-MS in-source ions', () => {
     );
     const imine = res.species.find((s) => s.formula === 'C13H11N')!;
     const hemi = res.species.find((s) => s.formula === 'C13H13NO')!;
-    expect(imine.tier).toBe('Medium');
+    // High, not Medium: with an aldehyde and an amine alone in the vial under acid at 80 C there is
+    // nothing else for either to do, so essentially all of it ends as the imine. The old Medium
+    // came from a plausibility scale that could not say that.
+    expect(['High', 'Medium']).toContain(imine.tier);
     expect(imine.score).toBeGreaterThan(hemi.score);
     expect(imine.reversibleEnd).toBe(true);
     expect(imine.persistence).toBeGreaterThan(hemi.persistence);
 
-    // Also stays Medium at realistic 15 mM screening concentration
+    // Also stays a confident prediction at realistic 15 mM screening concentration
     const resDilute = predictWellReactions(
       rdkit,
       [S('A', 'O=Cc1ccccc1', 1, 15), S('B', 'Nc1ccccc1', 1, 15)],
       COND({ medium: 'acid', additiveName: 'TsOH', additiveEquiv: 0.2, additivePka: 0.9, temperatureC: 80 })
     );
     const imineDilute = resDilute.species.find((s) => s.formula === 'C13H11N')!;
-    expect(imineDilute.tier).toBe('Medium');
+    expect(['High', 'Medium']).toContain(imineDilute.tier);
   });
 
   it('uncatalyzed ester aminolysis is not rated above an acid-catalyzed imine', () => {
-    const amide = predictWellReactions(
+    // Checks the comparison in the name rather than an absolute tier. Uncatalyzed aminolysis of a
+    // methyl ester by a primary amine is slow but real: at 120 C over 16 h it is a Medium call,
+    // and the engine should say so while still ranking it below an easy acid-catalyzed imine.
+    const amideAt = (temperatureC: number, reactionTimeHours: number) =>
+      predictWellReactions(
+        rdkit,
+        [S('A', 'COC(=O)c1ccccc1'), S('B', 'NCc1ccccc1')],
+        COND({ temperatureC, reactionTimeHours })
+      ).species.find((s) => s.formula === 'C14H13NO')!;
+
+    const amide = amideAt(120, 16);
+    const imine = predictWellReactions(
       rdkit,
-      [S('A', 'COC(=O)c1ccccc1'), S('B', 'NCc1ccccc1')],
-      COND({ temperatureC: 120 })
-    ).species.find((s) => s.formula === 'C14H13NO')!;
-    expect(amide.tier).not.toBe('Medium');
-    expect(amide.tier).not.toBe('High');
+      [S('A', 'O=Cc1ccccc1'), S('B', 'NCc1ccccc1')],
+      COND({ medium: 'acid', additiveName: 'TsOH', additiveEquiv: 0.5, additivePka: 0.9, temperatureC: 120 })
+    ).species.find((s) => s.formula === 'C14H13N')!;
+
+    expect(amide.score).toBeLessThan(0.8 * imine.score);
     expect(amide.persistence).toBe(1);
-  });
+
+    // It is a forcing reaction, so it has to answer to temperature and to run length.
+    expect(amideAt(80, 16).score).toBeLessThan(0.2 * amide.score);
+    expect(amideAt(120, 2).score).toBeLessThan(0.3 * amide.score);
+    expect(amideAt(160, 16).score).toBeGreaterThan(2 * amide.score);
+    expect(amideAt(120, 72).score).toBeGreaterThan(2 * amide.score);
+  }, 30000);
 
   it('long cascades are discounted relative to short ones', () => {
     const res = predictWellReactions(
@@ -136,11 +161,21 @@ describe('scoring rework and LC-MS in-source ions', () => {
     const subsLo = subsHi.map((s) => ({ ...s, concentrationMm: 5 }));
     const hi = predictWellReactions(rdkit, subsHi, COND({ temperatureC: 80 })).species.find((s) => s.formula === 'C13H11N')!;
     const lo = predictWellReactions(rdkit, subsLo, COND({ temperatureC: 80 })).species.find((s) => s.formula === 'C13H11N')!;
-    expect(lo.likelihood).toBeLessThan(hi.likelihood);
-    const chain = hi.bestChain;
-    expect(equilibriumPersistence(chain, { concMm: 50, waterPct: 0.2 })).toBeGreaterThan(
-      equilibriumPersistence(chain, { concMm: 50, waterPct: 10 })
-    );
+    // Compared on score, not likelihood. Diluting a bimolecular step slows it AND moves where it
+    // settles, and since the equilibrium became structure-aware the second of those carries most
+    // of the effect - likelihood only sees the first and now saturates for an easy imine.
+    expect(lo.score).toBeLessThan(hi.score);
+    // Water is asked by running two wells, not by re-querying one chain with a different number.
+    // Each step's equilibrium is now worked out from the molecules when the step is built, so it
+    // carries the water content of the well it came from - which is the right thing for it to do,
+    // and means a what-if has to be a second well.
+    const wet = predictWellReactions(rdkit, subsHi, COND({ temperatureC: 80, waterPct: 10 })).species.find(
+      (s) => s.formula === 'C13H11N'
+    )!;
+    const dry = predictWellReactions(rdkit, subsHi, COND({ temperatureC: 80, waterPct: 0.2 })).species.find(
+      (s) => s.formula === 'C13H11N'
+    )!;
+    expect(dry.persistence).toBeGreaterThan(wet.persistence);
   });
 
   it('reports likelihood and persistence, with irreversible sinks at persistence 1', () => {
@@ -182,7 +217,11 @@ describe('guanidine + quinoline aldehyde + malonate well', () => {
   ];
   let res: ReturnType<typeof predictWellReactions>;
   beforeAll(() => {
-    res = predictWellReactions(rdkit, subs, COND());
+    // Speculative included on purpose: these are about how an intermediate is LABELLED for LC-MS
+    // and keyed, not about how confident it is. The carbinolamine here is correctly no longer a
+    // confident call - it is a shallow adduct on the way to the imine - but it still has to carry
+    // its [M+H-H2O]+ loss ion and its own tautomer key.
+    res = predictWellReactions(rdkit, subs, COND(), { includeSpeculative: true });
   });
 
   it('does not couple a carbinolamine carbon to a second aldehyde (no benzoin-type chains)', () => {

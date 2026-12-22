@@ -7,6 +7,7 @@ export type StepCategory =
   | 'NA(C)'
   | 'NA(O)'
   | 'NA(S)'
+  | 'NA(P)'
   | 'DH'
   | 'MI(N)'
   | 'MI(C)'
@@ -26,6 +27,7 @@ export type StepCategory =
   | 'DC'
   | 'EL'
   | 'OX'
+  | 'RD'
   | 'PC';
 
 export interface ReactionRuleDef {
@@ -90,13 +92,48 @@ const SN2_FAST_C = `[CX4;H3,H2;${SN2_FORBIDS};$([CH3]),$([CH2]-c),$([CH2]-[CX3]=
 const SN2_PRIMARY_C = `[CX4;H2;${SN2_FORBIDS};!$([CH2]-c);!$([CH2]-[CX3]=[CX3]);!$([CH2]-[CX2]#[CX2]);!$([CH2]-[CX3]=O);!$([CH2]-[CX2]#[NX1]):1]`;
 const SN2_SECONDARY_C = `[CX4;H1;${SN2_FORBIDS}:1]`;
 const SN2_SULFONATE_C = `[CX4;H3,H2,H1;!$([CX4]-[CX4;H0]([#6])([#6])[#6]):1][OX2][SX4](=[OX1])(=[OX1])[#6]`;
-// SNAr activated aromatic carbons: strictly ortho (2 atoms) or para (4 atoms in same 6-ring) to EWG / ring N
-const SNAR_EWG_OP =
-  '$(c:n),$(c1:[c,n]:[c,n]:n:[c,n]:[c,n]:1),$(c:c-[NX3+](=O)[O-]),$(c1:[c,n]:[c,n]:c(-[NX3+](=O)[O-]):[c,n]:[c,n]:1),$(c:c-C#N),$(c1:[c,n]:[c,n]:c(-C#N):[c,n]:[c,n]:1),$(c:c-[CX3](=O)[#6,O]),$(c1:[c,n]:[c,n]:c(-[CX3](=O)[#6,O]):[c,n]:[c,n]:1),$(c:c-[SX4](=O)=O),$(c1:[c,n]:[c,n]:c(-[SX4](=O)=O):[c,n]:[c,n]:1)';
+// SNAr activated aromatic carbons: strictly ortho (2 atoms) or para (4 atoms in same 6-ring) to EWG / ring N.
+// Ring nitrogen only activates when it is pyridine-type ([nX2]: two-connected, no NH / no N-substituent).
+// A pyrrole-type [nH]/[n](R) is a pi-DONOR, so 2-halopyrrole, 2-haloindole and N-alkylpyrrole must NOT
+// be treated as activated here - they need Pd/Cu coupling, not uncatalysed SNAr.
+/**
+ * A REAL ketone or aldehyde carbon, for rules that must not fire on an ester, amide or acid.
+ *
+ * The obvious spelling, `$(C(=O)[#6])`, does not work: inside a 1,3-dicarbonyl the central CH2 is
+ * itself the `[#6]` neighbour, so an ester carbon satisfies it and a beta-ketoester is mistaken
+ * for a 1,3-diketone. That is what made an arylhydrazine and ethyl benzoylacetate come out as a
+ * 5-ethoxypyrazole instead of a pyrazol-5-one. So the slot says what it means positively: an
+ * aldehyde, or a carbonyl with TWO carbon neighbours.
+ */
+/**
+ * A pi-donor strong enough to make a benzene ring attack an iminium (Friedel-Crafts / the
+ * non-indole half of Pictet-Spengler): a phenol, an alkyl aryl ether, or an amine nitrogen.
+ * An amide or sulfonamide nitrogen is NOT one - its lone pair is already spoken for.
+ */
+const PI_DONOR = '$([OX2H1]),$([OX2][CX4]),$([NX3;!$(N[CX3]=[OX1]);!$(N[SX4]);!$(N=*)])';
+
+/**
+ * A ring carbon nucleophilic enough to close a Pictet-Spengler: indole C2 or C3, or a benzene
+ * C-H ortho or para to a donor.
+ *
+ * The old third branch was just `$(c(c[OX2,NX3]))` - "an aromatic CH next to a carbon carrying O
+ * or N". That asked nothing about the ring, so the electron-POOR C3-H of a 2-substituted
+ * quinoline qualified, and a pyrazolone made from 2-hydrazinoquinoline cyclised to a spiro
+ * compound at 35%. Spelling the benzene ring out excludes every pyridine-type ring, and taking
+ * the para position in as well fixes a second, quieter fault: para to a donor is as activated as
+ * ortho, and the old pattern only ever looked at the neighbour.
+ */
+const PICTET_ARENE_C = `cX3;H1;$(c1[nH,n]c2ccccc2c1),$(c1c[nH,n]c2ccccc12),$([cH]1[c]([${PI_DONOR}])[c][c][c][c]1),$([cH]1[c][c][c]([${PI_DONOR}])[c][c]1)`;
+
+export const KETONE_OR_ALDEHYDE_C =
+  'CX3;$([CX3;H1](=[OX1])[#6]),$([CX3;H0](=[OX1])([#6])[#6])';
+
+export const SNAR_EWG_OP =
+  '$(c:[nX2]),$(c1:[c,n]:[c,n]:[nX2]:[c,n]:[c,n]:1),$(c:c-[NX3+](=O)[O-]),$(c1:[c,n]:[c,n]:c(-[NX3+](=O)[O-]):[c,n]:[c,n]:1),$(c:c-C#N),$(c1:[c,n]:[c,n]:c(-C#N):[c,n]:[c,n]:1),$(c:c-[CX3](=O)[#6,O]),$(c1:[c,n]:[c,n]:c(-[CX3](=O)[#6,O]):[c,n]:[c,n]:1),$(c:c-[SX4](=O)=O),$(c1:[c,n]:[c,n]:c(-[SX4](=O)=O):[c,n]:[c,n]:1)';
 const SNAR_NITRO_OP =
   '$(c:c-[NX3+](=O)[O-]),$(c1:[c,n]:[c,n]:c(-[NX3+](=O)[O-]):[c,n]:[c,n]:1)';
 const SNAR_DOUBLE_ACT =
-  '$(c(:n):n),$(c1:n:[c,n]:c(-[NX3+](=O)[O-]):[c,n]:[c,n]:1),$(c1:c(-[NX3+](=O)[O-]):[c,n]:n:[c,n]:[c,n]:1),$(c1:n:[c,n]:[c,n]:[c,n]:c1-[NX3+](=O)[O-]),$(c1:c(-[NX3+](=O)[O-]):[c,n]:c(-[NX3+](=O)[O-]):[c,n]:[c,n]:1)';
+  '$(c(:[nX2]):n),$(c1:[nX2]:[c,n]:c(-[NX3+](=O)[O-]):[c,n]:[c,n]:1),$(c1:c(-[NX3+](=O)[O-]):[c,n]:[nX2]:[c,n]:[c,n]:1),$(c1:[nX2]:[c,n]:[c,n]:[c,n]:c1-[NX3+](=O)[O-]),$(c1:c(-[NX3+](=O)[O-]):[c,n]:c(-[NX3+](=O)[O-]):[c,n]:[c,n]:1)';
 // Activated esters (NHS, pentafluorophenyl, ortho/para-nitrophenyl)
 const ACTIVATED_ESTER_O =
   '[OX2H0;$(O[NX3;r5]([CX3]=O)[CX3]=O),$(Oc1c(F)c(F)c(F)c(F)c1F),$(Oc1ccc([NX3+](=O)[O-])cc1),$(Oc1ccccc1[NX3+](=O)[O-]):4]';
@@ -1898,7 +1935,7 @@ export const REACTION_RULES: ReactionRuleDef[] = [
     stepLabel: 'EA',
     name: 'Intramolecular Pictet-Spengler / Friedel-Crafts cyclization',
     description: 'Tethered electron-rich arene/indole closes onto imine or activated alkene',
-    smarts: '([cX3;H1;$(c1[nH,n]c2ccccc2c1),$(c1c[nH,n]c2ccccc12),$(c(c[OX2,NX3])):3].[CX3:1]=[NX2:2])>>[c:3][C:1][NH1:2]',
+    smarts: `([${PICTET_ARENE_C}:3].[CX3:1]=[NX2:2])>>[c:3][C:1][NH1:2]`,
     intramolecular: true,
     numReactants: 1,
     acidFactor: 0.98,
@@ -2037,7 +2074,11 @@ export const REACTION_RULES: ReactionRuleDef[] = [
     stepLabel: 'DC',
     name: 'Thermal / acid decarboxylation of malonic or β-keto acid',
     description: 'Loss of CO2 gas from malonic acid or β-keto carboxylic acid under heat',
-    smarts: '[CX3](=[OX1])[OX2H1]-[CX4;H1,H0;$(C(C=O)),$(C(C#N)),$(C(c:n)):1]>>[C:1]',
+    // The alpha carbon hangs off the acid CARBON, not off its OH oxygen, and must carry a SECOND
+    // anion-stabilising group besides the carboxyl being lost - otherwise every carboxylic acid
+    // would decarboxylate, because the carboxyl satisfies a bare $(C(C=O)) on its own neighbour.
+    smarts:
+      '[CX3](=[OX1])([OX2H1])[CX4;$(C(C=O)C=O),$(C(C#N)C=O),$(C([NX3+](=O)[O-])C=O),$(C(S(=O)=O)C=O),$(C(c:[nX2])C=O):1]>>[C:1]',
     intramolecular: false,
     numReactants: 1,
     acidFactor: 0.9,
@@ -2056,16 +2097,24 @@ export const REACTION_RULES: ReactionRuleDef[] = [
     id: 'DC_krapcho_dmso',
     stepLabel: 'DC',
     name: 'Krapcho decarbalkoxylation in wet hot DMSO',
-    description: 'Malonate diesters, β-ketoesters, and α-cyanoesters lose –CO₂R in heated moist DMSO',
-    smarts: '[CX4;H2,H1;$(C(C=O)),$(C(C#N)):1][CX3](=[OX1])[OX2H0][#6]>>[C:1]',
+    description:
+      'Malonate diesters, β-ketoesters and α-cyanoesters lose –CO₂R in wet DMSO at 150–190 °C, normally with a halide salt (NaCl / LiCl) to do the SN2 on the alkyl',
+    // The retained carbon needs a SECOND electron-withdrawing group besides the ester being cleaved.
+    // A bare $(C(C=O)) is satisfied by that same ester, which would fire on every plain aliphatic ester.
+    smarts:
+      '[CX4;H2,H1;$(C(C=O)C=O),$(C(C#N)C=O),$(C(S(=O)=O)C=O),$(C([NX3+](=O)[O-])C=O):1][CX3](=[OX1])[OX2H0][#6]>>[C:1]',
     intramolecular: false,
     numReactants: 1,
     acidFactor: 0.45,
     baseFactor: 0.72,
     neutralFactor: 0.88,
-    t50: 118,
+    // Krapcho is a real reaction and a slow one. At t50 118 it was half-on at the 120 °C these
+    // plates run at, which made ethyl benzoylacetate 61% acetophenone and put a decarboxylation
+    // at the top of three wells. The literature window is 150-190 °C AND a halide salt; there is
+    // no salt in these wells, so the prior carries what the missing salt costs.
+    t50: 165,
     width: 16,
-    prior: 0.7,
+    prior: 0.55,
     reversible: false,
     kClass: 'favorable',
     thermoBonus: 0.2,
@@ -2294,7 +2343,7 @@ export const REACTION_RULES: ReactionRuleDef[] = [
     name: 'Knorr pyrazole synthesis (substituted hydrazine + 1,3-diketone)',
     description: '1,3-Diketone or β-ketoaldehyde condenses with monosubstituted hydrazine to form 1-substituted pyrazole',
     smarts:
-      '[CX3;$([CH1]=O),$(C(=O)[#6]):1](=[OX1])[CX4;H2,H1:2][CX3;$([CH1]=O),$(C(=O)[#6]):3](=[OX1]).[NX3;H2:4][NX3;H1:5]>>[c:1]1[c:2][c:3][n:4][n:5]1',
+      `[${KETONE_OR_ALDEHYDE_C}:1](=[OX1])[CX4;H2,H1:2][${KETONE_OR_ALDEHYDE_C}:3](=[OX1]).[NX3;H2:4][NX3;H1:5]>>[c:1]1[c:2][c:3][n:4][n:5]1`,
     intramolecular: false,
     numReactants: 2,
     acidFactor: 0.92,
@@ -2314,7 +2363,7 @@ export const REACTION_RULES: ReactionRuleDef[] = [
     name: 'Knorr pyrazole synthesis (hydrazine + 1,3-diketone)',
     description: '1,3-Diketone or β-ketoaldehyde condenses with hydrazine to form NH-pyrazole',
     smarts:
-      '[CX3;$([CH1]=O),$(C(=O)[#6]):1](=[OX1])[CX4;H2,H1:2][CX3;$([CH1]=O),$(C(=O)[#6]):3](=[OX1]).[NX3;H2:4][NX3;H2:5]>>[c:1]1[c:2][c:3][n:4][nH:5]1',
+      `[${KETONE_OR_ALDEHYDE_C}:1](=[OX1])[CX4;H2,H1:2][${KETONE_OR_ALDEHYDE_C}:3](=[OX1]).[NX3;H2:4][NX3;H2:5]>>[c:1]1[c:2][c:3][n:4][nH:5]1`,
     intramolecular: false,
     numReactants: 2,
     acidFactor: 0.92,
@@ -2329,12 +2378,57 @@ export const REACTION_RULES: ReactionRuleDef[] = [
     confidenceClass: 'A',
   },
   {
+    // What a beta-ketoester and a hydrazine ACTUALLY give. Until now the Knorr rules above
+    // mistook the ester for a second ketone and produced an alkoxy-pyrazole, a compound this
+    // reaction does not make; with that slot fixed they correctly refuse the substrate, and
+    // without this rule the real product had no route at all. The ketone condenses with the
+    // terminal NH2, then the substituted N closes on the ester and expels the alcohol.
+    id: 'PC_pyrazolone_sub',
+    stepLabel: 'PC',
+    name: 'Knorr pyrazolone synthesis (substituted hydrazine + β-ketoester)',
+    description:
+      'β-Ketoester + monosubstituted hydrazine gives a 1-substituted pyrazol-5(4H)-one, releasing the ester alcohol',
+    smarts: `[${KETONE_OR_ALDEHYDE_C}:1](=[OX1])[CX4;H2,H1:2][CX3:3](=[OX1:7])[OX2H0:8][#6:9].[NX3;H2:4][NX3;H1:5]>>[C:1]1=[N:4][N:5][C:3](=[O:7])[C:2]1.[OX2H1:8][#6:9]`,
+    intramolecular: false,
+    numReactants: 2,
+    acidFactor: 0.95,
+    baseFactor: 0.55,
+    neutralFactor: 0.85,
+    t50: 55,
+    width: 18,
+    prior: 0.9,
+    reversible: false,
+    kClass: 'favorable',
+    thermoBonus: 0.3,
+    confidenceClass: 'A',
+  },
+  {
+    id: 'PC_pyrazolone_unsub',
+    stepLabel: 'PC',
+    name: 'Knorr pyrazolone synthesis (hydrazine + β-ketoester)',
+    description:
+      'β-Ketoester + hydrazine gives an NH-pyrazol-5(4H)-one, releasing the ester alcohol',
+    smarts: `[${KETONE_OR_ALDEHYDE_C}:1](=[OX1])[CX4;H2,H1:2][CX3:3](=[OX1:7])[OX2H0:8][#6:9].[NX3;H2:4][NX3;H2:5]>>[C:1]1=[N:4][N:5][C:3](=[O:7])[C:2]1.[OX2H1:8][#6:9]`,
+    intramolecular: false,
+    numReactants: 2,
+    acidFactor: 0.95,
+    baseFactor: 0.55,
+    neutralFactor: 0.85,
+    t50: 55,
+    width: 18,
+    prior: 0.9,
+    reversible: false,
+    kClass: 'favorable',
+    thermoBonus: 0.3,
+    confidenceClass: 'A',
+  },
+  {
     id: 'PC_isoxazole',
     stepLabel: 'PC',
     name: 'Isoxazole condensation (hydroxylamine + 1,3-diketone)',
     description: '1,3-Diketone or β-ketoaldehyde condenses with hydroxylamine to form aromatic isoxazole',
     smarts:
-      '[CX3;$([CH1]=O),$(C(=O)[#6]):1](=[OX1])[CX4;H2,H1:2][CX3;$([CH1]=O),$(C(=O)[#6]):3](=[OX1]).[NX3;H2:4][OX2;H1:5]>>[c:1]1[c:2][c:3][n:4][o:5]1',
+      `[${KETONE_OR_ALDEHYDE_C}:1](=[OX1])[CX4;H2,H1:2][${KETONE_OR_ALDEHYDE_C}:3](=[OX1]).[NX3;H2:4][OX2;H1:5]>>[c:1]1[c:2][c:3][n:4][o:5]1`,
     intramolecular: false,
     numReactants: 2,
     acidFactor: 0.9,
@@ -2354,7 +2448,7 @@ export const REACTION_RULES: ReactionRuleDef[] = [
     name: 'Pinner pyrimidine condensation (amidine/guanidine + 1,3-diketone)',
     description: '1,3-Diketone condenses with amidine or guanidine to form aromatic pyrimidine',
     smarts:
-      '[CX3;$([CH1]=O),$(C(=O)[#6]):1](=[OX1])[CX4;H2,H1:2][CX3;$([CH1]=O),$(C(=O)[#6]):3](=[OX1]).[NX3;H2:4][CX3:5](=[NX2;H1:6])>>[c:1]1[c:2][c:3][n:4][c:5][n:6]1',
+      `[${KETONE_OR_ALDEHYDE_C}:1](=[OX1])[CX4;H2,H1:2][${KETONE_OR_ALDEHYDE_C}:3](=[OX1]).[NX3;H2:4][CX3:5](=[NX2;H1:6])>>[c:1]1[c:2][c:3][n:4][c:5][n:6]1`,
     intramolecular: false,
     numReactants: 2,
     acidFactor: 0.72,
@@ -2374,7 +2468,7 @@ export const REACTION_RULES: ReactionRuleDef[] = [
     name: 'Paal–Knorr pyrrole synthesis (1,4-dicarbonyl + primary amine)',
     description: '1,4-Diketone or 1,4-dialdehyde condenses with primary amine to form aromatic pyrrole',
     smarts:
-      '[CX3;$([CH1]=O),$(C(=O)[#6]):1](=[OX1])[CX4;H2,H1:2][CX4;H2,H1:3][CX3;$([CH1]=O),$(C(=O)[#6]):4](=[OX1]).[NX3;H2;!$(N-C=[O,S]);!$(N-S=O):5]>>[c:1]1[c:2][c:3][c:4][n:5]1',
+      `[${KETONE_OR_ALDEHYDE_C}:1](=[OX1])[CX4;H2,H1:2][CX4;H2,H1:3][${KETONE_OR_ALDEHYDE_C}:4](=[OX1]).[NX3;H2;!$(N-C=[O,S]);!$(N-S=O):5]>>[c:1]1[c:2][c:3][c:4][n:5]1`,
     intramolecular: false,
     numReactants: 2,
     acidFactor: 0.95,
@@ -2413,9 +2507,14 @@ export const REACTION_RULES: ReactionRuleDef[] = [
     id: 'PC_fischer_indole',
     stepLabel: 'PC',
     name: 'Fischer indole synthesis (concerted [3,3])',
-    description: 'Arylhydrazine + enolizable aldehyde/ketone rearranges to indole + released NH3',
+    description:
+      'Aryl or heteroaryl hydrazine + enolizable aldehyde/ketone rearranges to an indole (or an azaindole) + released NH3',
+    // The ring used to be spelled out as six aromatic CARBONS, which quietly excluded every
+    // heteroaryl hydrazine - including 2-hydrazinopyridine, whose Fischer reaction is the standard
+    // 7-azaindole prep. Only two atoms actually matter: the carbon carrying the hydrazine and an
+    // ortho C-H. `@` keeps that bond inside a ring, so a biaryl cannot stand in for an ortho pair.
     smarts:
-      '[c;H1:1]1[c:2]([NX3;H1][NX3;H2])[c:3][c:4][c:5][c:6]1.[CX3:7](=[OX1])[CX4;H2,H3:8]>>[c:1]12[c:2]([nH][c:7][c:8]1)[c:3][c:4][c:5][c:6]2.[NX3H3]',
+      '[c;H1:1]@[c:2]([NX3;H1][NX3;H2]).[CX3:7](=[OX1])[CX4;H2,H3:8]>>[c:1]1[c:2][nH][c:7][c:8]1.[NX3H3]',
     intramolecular: false,
     numReactants: 2,
     acidFactor: 0.98,
@@ -2488,5 +2587,332 @@ export const REACTION_RULES: ReactionRuleDef[] = [
     thermoBonus: 0.14,
     confidenceClass: 'A',
     releasesReactiveFragment: true,
+  },
+
+  // =========================================================================
+  // 7. FURTHER NAMED CONDENSATIONS & NEW REAGENT CLASSES
+  //    (hydride reduction, elemental sulfur, isocyanide/acid, P–H, boronic acid)
+  // =========================================================================
+  {
+    id: 'PC_paal_knorr_furan',
+    stepLabel: 'PC',
+    name: 'Paal–Knorr furan synthesis',
+    description: '1,4-Diketone or 1,4-ketoaldehyde cyclodehydrates under acid to an aromatic furan',
+    smarts:
+      `[${KETONE_OR_ALDEHYDE_C}:1](=[OX1:2])[CX4;H2,H1:3][CX4;H2,H1:4][${KETONE_OR_ALDEHYDE_C}:5]=[OX1]>>[c:1]1[c:3][c:4][c:5][o:2]1`,
+    intramolecular: false,
+    numReactants: 1,
+    acidFactor: 0.95,
+    baseFactor: 0.1,
+    neutralFactor: 0.35,
+    t50: 75,
+    width: 18,
+    prior: 0.82,
+    reversible: false,
+    kClass: 'favorable',
+    thermoBonus: 0.28,
+    confidenceClass: 'A',
+    waterSensitiveReverse: true,
+  },
+  {
+    id: 'PC_niementowski_quinazolinone',
+    stepLabel: 'PC',
+    name: 'Niementowski quinazolin-4(3H)-one cyclocondensation',
+    description: 'Anthranilic acid condenses with formamide or an amide at high temperature to give a quinazolin-4(3H)-one',
+    smarts:
+      '[NX3;H2:1][c:2]:[c:3][CX3:4](=[OX1:5])[OX2H1].[NX3;H2:6][CX3;H1,H0;$([CX3][#6]),$([CX3;H1]):7]=[OX1]>>[n:1]1[c:7][nH:6][c:4](=[O:5])[c:3][c:2]1',
+    intramolecular: false,
+    numReactants: 2,
+    acidFactor: 0.8,
+    baseFactor: 0.25,
+    neutralFactor: 0.6,
+    t50: 118,
+    width: 18,
+    prior: 0.72,
+    reversible: false,
+    kClass: 'favorable',
+    thermoBonus: 0.28,
+    confidenceClass: 'B',
+    reactiveSiteKind: 'amine_nuc',
+  },
+  {
+    id: 'PC_debus_imidazole',
+    stepLabel: 'PC',
+    name: 'Debus–Radziszewski imidazole synthesis',
+    description:
+      '1,2-Diimine (from a 1,2-dicarbonyl and 2 NH3) condenses with an aldehyde to give a 2-substituted imidazole',
+    smarts:
+      '[NX2;H1:1]=[CX3:2][CX3:3]=[NX2;H1:4].[CX3;$([CH1](=O)[#6]),$([CH2]=O):5]=[OX1]>>[n:1]1[c:5][nH:4][c:3][c:2]1',
+    intramolecular: false,
+    numReactants: 2,
+    acidFactor: 0.9,
+    baseFactor: 0.45,
+    neutralFactor: 0.8,
+    t50: 85,
+    width: 18,
+    prior: 0.8,
+    reversible: false,
+    kClass: 'favorable',
+    thermoBonus: 0.28,
+    confidenceClass: 'B',
+  },
+  {
+    id: 'PC_hantzsch_dhp',
+    stepLabel: 'PC',
+    name: 'Hantzsch 1,4-dihydropyridine ring closure',
+    description:
+      'Knoevenagel alkylidene β-ketoester and a β-enaminoester combine (Michael then cyclodehydration) to a 1,4-dihydropyridine',
+    smarts:
+      '[CX3;H1:1]=[CX3:2][CX3;$(C(=O)[CX4]):3]=[OX1:4].[NX3;H2:5][CX3:6]=[CX3;H1:7]>>[N:5]1[C:6]=[C:7][C:1][C:2]=[C:3]1',
+    intramolecular: false,
+    numReactants: 2,
+    acidFactor: 0.9,
+    baseFactor: 0.5,
+    neutralFactor: 0.8,
+    t50: 60,
+    width: 18,
+    prior: 0.82,
+    reversible: false,
+    kClass: 'favorable',
+    thermoBonus: 0.28,
+    confidenceClass: 'A',
+    waterSensitiveReverse: true,
+  },
+  {
+    id: 'PC_van_leusen_oxazole',
+    stepLabel: 'PC',
+    name: 'Van Leusen oxazole synthesis (TosMIC + aldehyde)',
+    description: 'TosMIC adds to an aldehyde under base and cyclises to a 5-substituted oxazole, expelling sulfinate',
+    smarts:
+      '[CX4;H2:1]([SX4](=[OX1])(=[OX1])[#6])[NX2+:2]#[CX1-:3].[CX3;H1:4]=[OX1:5]>>[o:5]1[cH1+0:3][n+0:2][cH1:1][c:4]1',
+    intramolecular: false,
+    numReactants: 2,
+    acidFactor: 0.05,
+    baseFactor: 0.95,
+    neutralFactor: 0.25,
+    t50: 45,
+    width: 18,
+    prior: 0.82,
+    reversible: false,
+    kClass: 'favorable',
+    thermoBonus: 0.28,
+    confidenceClass: 'A',
+  },
+  {
+    id: 'AS_N_vinylogous_ester',
+    stepLabel: 'AS(N)',
+    name: 'Amine addition–elimination on an alkoxymethylene malonate (Gould–Jacobs step 1)',
+    description:
+      'Amine displaces the alkoxy group of an ethoxymethylenemalonate / -cyanoacetate to give the anilinomethylene adduct and releases ROH',
+    smarts:
+      '[#6:1][OX2:2][CX3;H1:3]=[CX3;$(C([CX3]=[OX1])[CX3]=[OX1]),$(C([CX3]=[OX1])C#N),$(C(C#N)C#N):4].[NX3;H2,H1;!$(N-C=[O,S]);!$(N-S=O);!$([N+]):5]>>[N:5][C:3]=[C:4].[OX2H1:2][#6:1]',
+    intramolecular: false,
+    numReactants: 2,
+    acidFactor: 0.4,
+    baseFactor: 0.8,
+    neutralFactor: 0.85,
+    t50: 55,
+    width: 18,
+    prior: 0.86,
+    reversible: false,
+    kClass: 'favorable',
+    thermoBonus: 0.2,
+    confidenceClass: 'A',
+    releasesReactiveFragment: true,
+    reactiveSiteKind: 'amine_nuc',
+    stericRule: 'nucleophile_crowding',
+  },
+  {
+    id: 'PC_gewald_thiophene',
+    stepLabel: 'PC',
+    name: 'Gewald 2-aminothiophene synthesis',
+    description:
+      'Elemental sulfur inserts into the Knoevenagel adduct of a ketone and a cyanoacetate, closing onto the nitrile to give a 2-aminothiophene',
+    smarts:
+      '[CX4;H2:2][CX3:3]=[CX3:4][CX2:5]#[NX1:6].[SX2;r8:1]1[SX2;r8][SX2;r8][SX2;r8][SX2;r8][SX2;r8][SX2;r8][SX2;r8]1>>[c:2]1[s:1][c:5]([NX3;H2:6])[c:4][c:3]1',
+    intramolecular: false,
+    numReactants: 2,
+    acidFactor: 0.05,
+    baseFactor: 0.92,
+    neutralFactor: 0.3,
+    t50: 55,
+    width: 18,
+    prior: 0.78,
+    reversible: false,
+    kClass: 'favorable',
+    thermoBonus: 0.28,
+    confidenceClass: 'B',
+  },
+  {
+    id: 'NA_O_acid_carbonyl',
+    stepLabel: 'NA(O)',
+    name: 'Carboxylic acid addition to an aldehyde (acyl hemiacetal)',
+    description:
+      'Carboxylic acid adds reversibly across an aldehyde to give the 1-hydroxyalkyl ester that opens the Passerini manifold',
+    smarts: '[CX3;H1:1]=[OX1:2].[CX3:3](=[OX1:4])[OX2H1:5]>>[C:1]([OX2H1:2])[O:5][C:3]=[O:4]',
+    intramolecular: false,
+    numReactants: 2,
+    acidFactor: 0.9,
+    baseFactor: 0.05,
+    neutralFactor: 0.4,
+    t50: 30,
+    width: 18,
+    prior: 0.5,
+    reversible: true,
+    kClass: 'unfavorable',
+    thermoBonus: 0.0,
+    confidenceClass: 'B',
+  },
+  {
+    id: 'IS_passerini',
+    stepLabel: 'IS',
+    name: 'Passerini three-component reaction (Mumm rearrangement)',
+    description:
+      'Isocyanide attacks the acyl hemiacetal of an aldehyde and a carboxylic acid; Mumm rearrangement gives the α-acyloxy amide',
+    smarts:
+      '[CX4;H1:1]([OX2H1:2])[OX2:3][CX3:4]=[OX1:5].[CX1-;H0:6]#[NX2+;H0:7]>>[C:1]([O:3][C:4]=[O:5])[C+0:6](=[O:2])[NH1+0:7]',
+    intramolecular: false,
+    numReactants: 2,
+    acidFactor: 0.9,
+    baseFactor: 0.05,
+    neutralFactor: 0.5,
+    t50: 45,
+    width: 18,
+    prior: 0.72,
+    reversible: false,
+    kClass: 'favorable',
+    thermoBonus: 0.24,
+    confidenceClass: 'B',
+  },
+  {
+    id: 'NA_P_imine',
+    stepLabel: 'NA(P)',
+    name: 'Kabachnik–Fields α-aminophosphonate formation',
+    description: 'Dialkyl phosphite P–H adds to an imine to give an α-aminophosphonate',
+    smarts: '[CX3:1]=[NX2;!$(N=O):2].[PX4;H1:3](=[OX1:4])([OX2:5])[OX2:6]>>[C:1]([NH1:2])[P:3](=[O:4])([O:5])[O:6]',
+    intramolecular: false,
+    numReactants: 2,
+    acidFactor: 0.9,
+    baseFactor: 0.65,
+    neutralFactor: 0.7,
+    t50: 45,
+    width: 18,
+    prior: 0.8,
+    reversible: false,
+    kClass: 'favorable',
+    thermoBonus: 0.2,
+    confidenceClass: 'B',
+  },
+  {
+    id: 'PC_petasis_borono_mannich',
+    stepLabel: 'PC',
+    name: 'Petasis borono–Mannich reaction',
+    description:
+      'Boronic acid transfers its aryl/vinyl group to a carbinolamine carrying a neighbouring OH or COOH: α-keto acids give α-amino acids, salicylaldehydes give aminomethylphenols, α-hydroxy carbonyls give amino alcohols',
+    // The reaction is amine + carbonyl + aryl/vinylboronic acid, NOT amine + keto acid only. What
+    // it does need is a free OH or COOH next to the carbonyl: that is what binds the boron and
+    // delivers the group intramolecularly, which is why Petasis runs without a metal and under
+    // mild, non-anhydrous conditions. A plain aldehyde with a plain amine does not go, so the
+    // directing group is a requirement of the rule rather than a convenience - without it the
+    // predictor would invent a Petasis in every amine + aldehyde + boronic acid well.
+    //
+    // The three motifs below are the established substrate classes, written as recursive SMARTS so
+    // the directing group is only a condition: it is left unmapped and carried into the product
+    // untouched, along with whatever else hangs off the carbinolamine carbon.
+    //   $(...[CX3](=O)[OX2H1])  alpha-keto acid     (glyoxylic, pyruvic)      -> alpha-amino acid
+    //   $(...c:c[OX2H1])        ortho-hydroxy aryl  (salicylaldehyde)         -> aminomethylphenol
+    //   $(...[CX4][OX2H1])      alpha-hydroxy       (glycolaldehyde, lactald) -> amino alcohol
+    smarts:
+      '[CX4;H1;$(C([OX2H1])([NX3])[CX3](=[OX1])[OX2H1]),$(C([OX2H1])([NX3])c:c[OX2H1]),$(C([OX2H1])([NX3])[CX4][OX2H1]):1]([OX2H1])[NX3;!$(N-C=[O,S]);!$(N-S=O):2].[#6;a,$([CX3]=[CX3]):6][BX3]([OX2H1])[OX2H1]>>[C:1]([N:2])[#6:6]',
+    intramolecular: false,
+    numReactants: 2,
+    acidFactor: 0.6,
+    baseFactor: 0.6,
+    neutralFactor: 0.85,
+    t50: 50,
+    width: 18,
+    prior: 0.74,
+    reversible: false,
+    kClass: 'favorable',
+    thermoBonus: 0.24,
+    confidenceClass: 'B',
+  },
+  {
+    id: 'PC_petasis_undirected',
+    stepLabel: 'PC',
+    name: 'Petasis borono–Mannich (undirected, via iminium)',
+    description:
+      'Boronic acid transfers its aryl/vinyl group to a plain carbinolamine: the carbinolamine OH binds boron, the ate complex collapses to the iminium, and the group migrates',
+    // The directed rule above is not the whole reaction. The carbinolamine's OWN hydroxyl can
+    // coordinate the boronic acid, and the resulting ate complex collapses to an iminium with the
+    // boronate alongside, which then delivers R to that iminium:
+    //
+    //   R2C(=O)R3 + R4R5NH  ->  R4R5N-CR2R3-OH
+    //   R4R5N-CR2R3-OH + R(HO)2B  ->  [R4R5N...CR2R3-O-B(OH)2R]  ->  [R4R5N+=CR2R3  +  RB(OH)3-]
+    //   -> R4R5N-CR2R3-R
+    //
+    // So no alpha-OH, alpha-COOH or ortho-phenol is needed and plain aldehydes have real examples.
+    // It is kept separate from the directed rule rather than merged into it because it is a harder
+    // reaction: the directing group in the classic substrates pre-organises the boronate, while
+    // this route has to build a free iminium first. Hence a much lower prior, a higher t50, and
+    // confidence C (which the engine demotes a tier on its own). The negative recursive SMARTS
+    // exclude the three directed motifs so the two rules never both fire on one substrate.
+    //
+    // Aldehyde-derived carbinolamines only (H1). Ketone-derived Petasis is genuinely rare.
+    smarts:
+      '[CX4;H1;!$(C([OX2H1])([NX3])[CX3](=[OX1])[OX2H1]);!$(C([OX2H1])([NX3])c:c[OX2H1]);!$(C([OX2H1])([NX3])[CX4][OX2H1]):1]([OX2H1])[NX3;!$(N-C=[O,S]);!$(N-S=O):2].[#6;a,$([CX3]=[CX3]):6][BX3]([OX2H1])[OX2H1]>>[C:1]([N:2])[#6:6]',
+    intramolecular: false,
+    numReactants: 2,
+    acidFactor: 0.7,
+    baseFactor: 0.45,
+    neutralFactor: 0.8,
+    t50: 85,
+    width: 20,
+    prior: 0.36,
+    reversible: false,
+    kClass: 'favorable',
+    thermoBonus: 0.2,
+    confidenceClass: 'C',
+  },
+  {
+    id: 'RD_imine_hydride',
+    stepLabel: 'RD',
+    name: 'Hydride reduction of an imine (reductive amination step 2)',
+    description:
+      'Borohydride reagent (NaBH4, NaBH3CN, STAB) delivers hydride to a pre-formed imine to give the secondary amine',
+    smarts: '[CX3:1]=[NX2;!$(N=O):2].[BH1-,BH2-,BH3-,BH4-:3]>>[C:1][N:2]',
+    intramolecular: false,
+    numReactants: 2,
+    acidFactor: 0.25, // cyanoborohydride survives mild acid; borohydride is destroyed by strong acid
+    baseFactor: 0.85,
+    neutralFactor: 0.9,
+    t50: 10,
+    width: 18,
+    prior: 0.88,
+    reversible: false,
+    kClass: 'favorable',
+    thermoBonus: 0.26,
+    confidenceClass: 'A',
+  },
+  {
+    id: 'RD_carbinolamine_hydride',
+    stepLabel: 'RD',
+    name: 'Hydride reduction of a carbinolamine / iminium (reductive amination of a 2° amine)',
+    description:
+      'Borohydride reduces the iminium in equilibrium with a carbinolamine, giving the tertiary amine',
+    smarts:
+      '[CX4:1]([OX2H1])[NX3;H0;!$(N-C=[O,S]);!$(N-S=O);!$([N+]):2].[BH1-,BH2-,BH3-,BH4-:3]>>[C:1][N:2]',
+    intramolecular: false,
+    numReactants: 2,
+    acidFactor: 0.3,
+    baseFactor: 0.8,
+    neutralFactor: 0.88,
+    t50: 15,
+    width: 18,
+    prior: 0.84,
+    reversible: false,
+    kClass: 'favorable',
+    thermoBonus: 0.26,
+    confidenceClass: 'A',
   },
 ];

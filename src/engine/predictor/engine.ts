@@ -25,10 +25,17 @@ import {
   evaluateNewRingFactor,
   scoreChain,
   temperatureGate,
+  stepRateConstant,
+  estimateEquilibriumRatio,
+  nodeConversion,
+  DEFAULT_HOURS,
 } from './scoring';
 import { stepIsAtomBalanced, countSubstruct } from './molQueries';
 import { hasAntiBredtDoubleBond, hasImpossibleBridgedAromaticRing } from './rdkitGraph';
 import { analyzeTlcVisibility } from './tlcVisibility';
+
+/** Smallest predicted share of material still worth listing in the default view: ~1%. */
+const VIEW_FLOOR = 0.01;
 
 const PROTON_MASS = 1.00727647;
 const NA_MASS = 22.989218;
@@ -183,7 +190,9 @@ function getUnmodeledReactiveQueries(rdkit: any): Array<{ label: string; qmol: a
     ['ketene (C=C=O)', '[CX3]=[CX2]=[OX1]'],
     ['aziridine (3-membered N-ring)', '[CX4]1[NX3][CX4]1'],
     ['diazonium salt ([N+]#N)', '[#6][NX2+]#[NX1]'],
-    ['boronic acid/ester (requires Pd/Cu catalyst)', '[#6][BX3]([OX2])[OX2]'],
+    // Not "(requires Pd/Cu catalyst)" any more: Petasis borono-Mannich is modeled and needs no
+    // metal. Whether it can run is a question about the well, which the two messages below answer.
+    ['boronic acid/ester', '[#6][BX3]([OX2])[OX2]'],
     ['phosphorochloridate / P–Cl reagent', '[PX4,PX3]Cl'],
     ['organic peroxide (O–O)', '[OX2][OX2]'],
   ];
@@ -198,17 +207,74 @@ function getUnmodeledReactiveQueries(rdkit: any): Array<{ label: string; qmol: a
   return cached;
 }
 
-function detectUnmodeledSubstrateGroups(rdkit: any, smi: string): string[] {
-  const hits: string[] = [];
+/** Atom-index sets for every match of a query in a molecule. */
+function substructAtomSets(mol: any, qmol: any): number[][] {
+  try {
+    const matches: Array<{ atoms?: number[] }> = JSON.parse(mol.get_substruct_matches(qmol) || '[]');
+    return matches.filter((m) => m.atoms && m.atoms.length).map((m) => m.atoms!);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Reactive groups on a substrate that end the run untouched, and why.
+ *
+ * "Is this group modeled" is a question about the rule set and "will anything here use it" is a
+ * question about the well, and they have different answers and different fixes. Keeping one
+ * hand-written list of "unmodeled" groups answered neither: the Petasis rule was added and boronic
+ * acids went on being reported as not modeled by any rule, which was simply false.
+ *
+ *   no_rule     - no active rule's reactant template covers the group at all. Add a rule.
+ *   no_partner  - a rule covers it, but no step in this well's network actually consumed it.
+ *                 Nothing to fix in the code; the well lacks the partner that rule needs.
+ *
+ * Coverage needs at least half the group's atoms, so a rule brushing one shared atom - the ring
+ * carbon a boronic acid hangs off, say - does not count as handling the group.
+ */
+interface UnmodeledGroupFinding {
+  label: string;
+  reason: 'no_rule' | 'no_partner';
+}
+
+function detectUnmodeledSubstrateGroups(
+  rdkit: any,
+  smi: string,
+  activeRuleStates: Array<{ rule: ReactionRuleDef; entry: CompiledRuleEntry }>,
+  firedRuleIds: Set<string>
+): UnmodeledGroupFinding[] {
+  const hits: UnmodeledGroupFinding[] = [];
   let mol: any = null;
   try {
     mol = rdkit.get_mol(smi);
     if (!mol || !mol.is_valid()) return hits;
-    for (const { label, qmol } of getUnmodeledReactiveQueries(rdkit)) {
-      try {
-        const m = mol.get_substruct_match(qmol);
-        if (m && m !== '{}') hits.push(label);
-      } catch {}
+
+    const groups = getUnmodeledReactiveQueries(rdkit)
+      .map(({ label, qmol }) => ({ label, occurrences: substructAtomSets(mol, qmol) }))
+      .filter((g) => g.occurrences.length > 0);
+    if (groups.length === 0) return hits;
+
+    const anyRuleAtoms: Set<number>[] = [];
+    const firedRuleAtoms: Set<number>[] = [];
+    for (const { rule, entry } of activeRuleStates) {
+      for (const q of entry.templates) {
+        for (const atoms of substructAtomSets(mol, q)) {
+          const s = new Set(atoms);
+          anyRuleAtoms.push(s);
+          if (firedRuleIds.has(rule.id)) firedRuleAtoms.push(s);
+        }
+      }
+    }
+
+    const coveredBy = (occurrences: number[][], sets: Set<number>[]): boolean =>
+      occurrences.some((occ) => {
+        const need = Math.ceil(occ.length / 2);
+        return sets.some((rs) => occ.filter((a) => rs.has(a)).length >= need);
+      });
+
+    for (const { label, occurrences } of groups) {
+      if (coveredBy(occurrences, firedRuleAtoms)) continue; // something here actually used it
+      hits.push({ label, reason: coveredBy(occurrences, anyRuleAtoms) ? 'no_partner' : 'no_rule' });
     }
   } catch {
   } finally {
@@ -474,6 +540,7 @@ const LEAVING_GROUP_STEPS = new Set([
   'EL',
   'DC',
   'OX',
+  'RD', // hydride reagent leaves as borane/borate
   'PC',
   'AO',
   'EA',
@@ -657,6 +724,18 @@ export function predictWellReactions(
   // 2. Solve exact DMSO proton balance
   const acidBase = solveAcidBaseEquilibrium(activeSubs, effectiveCondition);
 
+  // The limiting concentration and the water content are needed as soon as steps are built, since
+  // each step's equilibrium position is worked out then, the way its rate is.
+  const limitingConcMm = Math.max(
+    1,
+    Math.min(...activeSubs.map((s) => (Number(s.concentrationMm) > 0 ? Number(s.concentrationMm) : 50)), 200)
+  );
+  const scoreCtxForSteps = {
+    concMm: limitingConcMm,
+    waterPct: effectiveCondition.waterPct,
+  };
+
+
   const allRules = includeTautomers ? [...REACTION_RULES, ...TAUTOMER_RULES] : [...REACTION_RULES];
   const rulesById = new Map(allRules.map((r) => [r.id, r]));
 
@@ -699,6 +778,14 @@ export function predictWellReactions(
   const siteInfoBySmiles = new Map<string, Array<{ kind: string; label: string; freeFraction: number }>>();
 
   let speciesSeq = 0;
+
+  /**
+   * Every step that made it into the network, with the species it consumes. This is the full
+   * reaction graph, not just the winning path per species, which is what branching ratios need:
+   * the question "what share of this intermediate goes my way" can only be answered by knowing
+   * every channel draining it, including ones that lost.
+   */
+  const networkEdges: Array<{ step: StepEvent; parentKeys: string[] }> = [];
 
   activeSubs.forEach((sub, idx) => {
     const meta = inspectMol(rdkit, sub.neutralSmiles, molCache);
@@ -875,6 +962,13 @@ export function predictWellReactions(
           ringFactor: Math.round(ringEval.factor * 1000) / 1000,
           electronicFactor: Math.round(elecFactor * 1000) / 1000,
           reversible: rule.reversible,
+          equilibriumRatio: estimateEquilibriumRatio(
+            rule,
+            reactantSmis,
+            mainMeta.smiles,
+            scoreCtxForSteps,
+            rdkit
+          ),
           releasedFragment: releasedFragMeta ? classifyFragmentName(releasedFragMeta.smiles) : null,
           releasedGas: rule.releasesGas || null,
           productSmiles: mainMeta.smiles,
@@ -918,6 +1012,10 @@ export function predictWellReactions(
           (0.9 + Math.min(0.25, newCumThermo * 0.35));
 
         if (priority < minFrontierScore) continue;
+
+        // Record the edge whether or not this becomes the species' best chain: a losing route still
+        // consumes its parents, which is exactly what the branching ratio has to account for.
+        networkEdges.push({ step: stepEvt, parentKeys: pair.map((p) => p.key) });
 
         const existing = speciesMap.get(mainMeta.smiles);
         if (existing) {
@@ -1134,11 +1232,44 @@ export function predictWellReactions(
     }
   }
 
-  // 4. Final Classification (Sink vs Transient vs Byproduct) & Competition Adjustment
+  // 3c. Named-condensation closing pass.
+  // Two-component PC rules are the terminal, ring-forming steps of a cascade (Hantzsch
+  // dihydropyridine, Debus imidazole, Biginelli, GBB, Gewald ...). Both halves have to be built first,
+  // so in a dense multi-component well the species cap is often reached while the two finished halves
+  // are sitting in the pool having never been offered to each other. Give those rules one explicit
+  // pass over the best intermediates. Cheap: a pair only reaches RDKit when both templates already
+  // matched during indexing, which is a map lookup.
+  const closingRules = activeRuleStates.filter(
+    ({ rule }) => rule.numReactants === 2 && rule.stepLabel === 'PC'
+  );
+  if (closingRules.length > 0) {
+    const closingSpeciesCap = maxSpecies + 90;
+    const ranked = Array.from(speciesMap.values())
+      .filter((s) => s.chain.length < maxDepth && s.priorityScore >= minFrontierScore)
+      .sort((a, b) => b.priorityScore - a.priorityScore)
+      .slice(0, 28);
+
+    for (const { rule, cGate, tGate, entry } of closingRules) {
+      const pairs: InternalSpecies[][] = [];
+      for (const a of ranked) {
+        if (!(a.tplMatchMap.get(rule.id) || [])[0]) continue;
+        for (const b of ranked) {
+          const bFlags = b.tplMatchMap.get(rule.id) || [];
+          if (!bFlags[1]) continue;
+          if (a === b && !bFlags[0]) continue;
+          if (a.fragmentUses + b.fragmentUses > 1) continue;
+          pairs.push([a, b]);
+        }
+      }
+      if (pairs.length > 0) {
+        applyRuleToPairs(rule, cGate, tGate, entry.rxn, pairs, closingSpeciesCap);
+      }
+    }
+  }
+
+  // 4. Final Classification (Sink vs Transient vs Byproduct) & Flux Partitioning
   const nonSubSpecies = Array.from(speciesMap.values()).filter((s) => !s.isSubstrate);
 
-  // Count how many competing high-scoring sinks each starting substrate feeds into
-  const sinksPerSubstrate = new Array(activeSubs.length).fill(0);
   const preliminaryStatus = new Map<string, 'sink' | 'transient' | 'byproduct'>();
 
   for (const sp of nonSubSpecies) {
@@ -1147,8 +1278,19 @@ export function predictWellReactions(
       continue;
     }
     const last = sp.chain[sp.chain.length - 1];
+    // A ring closure or an aromatisation only holds a species together if nothing reversible comes
+    // AFTER it. This used to scan the whole chain, so any lock anywhere made the species a sink -
+    // and that is wrong in two ways. A later reversible addition can still unwind, whatever
+    // happened before it; and when the earlier step released a small fragment, the lock belongs to
+    // the fragment's SIBLING, not to what the fragment went on to form. That is how the ammonia a
+    // Fischer indolisation expels came to sit on an aldehyde as a 14% hemiaminal: its chain carried
+    // the Fischer step, the Fischer step was a ring closure, so the hemiaminal was declared a sink
+    // and its equilibrium - correctly computed, at K = 0.018 - was thrown away.
+    const lastReversibleIdx = sp.chain.reduce((acc, st, i) => (st.reversible ? i : acc), -1);
     const hasRingOrAromaticLock = sp.chain.some(
-      (st) => (!st.reversible && st.ringFactor > 1.15) || st.stepLabel === 'AO' || st.stepLabel === 'PC' || st.stepLabel === 'DC'
+      (st, i) =>
+        i > lastReversibleIdx &&
+        ((!st.reversible && st.ringFactor > 1.15) || st.stepLabel === 'AO' || st.stepLabel === 'PC' || st.stepLabel === 'DC')
     );
     // If the terminal step is reversible AND hasn't reached an irreversible lock (e.g. hemiaminal, uncyclized imine, simple enamine, open aza-Michael), treat as transient
     const isTransient = Boolean(last && last.reversible && !hasRingOrAromaticLock && last.stepLabel !== 'DH');
@@ -1159,17 +1301,143 @@ export function predictWellReactions(
     const finalTransient = isTransient || isUncyclizedImineOrEnamine;
 
     preliminaryStatus.set(sp.key, finalTransient ? 'transient' : 'sink');
-    if (!finalTransient && sp.priorityScore >= 0.45) {
-      sp.inventory.forEach((c, idx) => {
-        if (c > 0) sinksPerSubstrate[idx]++;
-      });
+  }
+
+  // How long the well actually runs. The ELN already collects this and it used to be thrown away,
+  // so a 1 h well and an overnight well scored identically.
+  const rawHours =
+    typeof effectiveCondition.reactionTimeHours === 'string'
+      ? parseFloat(effectiveCondition.reactionTimeHours)
+      : effectiveCondition.reactionTimeHours;
+  const runHours =
+    Number.isFinite(rawHours) && (rawHours as number) > 0
+      ? Math.min(336, rawHours as number)
+      : DEFAULT_HOURS;
+
+  const scoreCtx = { concMm: limitingConcMm, waterPct: effectiveCondition.waterPct, hours: runHours };
+
+  // Flux partitioning. At every species, the channels draining it compete in proportion to their
+  // rates, and only the share that reacts within runHours moves on:
+  //
+  //   totalOut(p) = sum of k over the steps consuming p
+  //   convert(p)  = 1 - exp(-totalOut(p) * runHours)      how much of p reacts at all
+  //   flux(step)  = k(step) / totalOut(p) * convert(p)     the part that goes this way
+  //
+  // A step consuming two species is limited by whichever parent is shared out hardest, so the two
+  // are combined with min(). The flux along a whole chain is the product of its steps, which makes
+  // the final score a predicted fraction of the limiting substrate rather than a bare plausibility.
+  //
+  // Every arrow here points ONE WAY: material that goes down a reversible step is spent and does
+  // not come back, and `REVERSIBLE_RATE_DISCOUNT` is a flat stand-in for the part that would. The
+  // real thing was built and measured, and it is not in because of what it needs underneath it -
+  // see the note on K_EQ_BY_RULE in scoring.ts and the write-up in the shared notes. In short: with
+  // reverse edges the equilibrium constants stop being a display number and start deciding where
+  // every step settles, and keyed by step type as they are they cannot say that formaldehyde adds
+  // far more favourably than a ketone, or that a vinylogous amide beats an imine. Switching the
+  // solver on without re-fitting them first gets the enaminone from a beta-ketoester and the
+  // Mannich base from formaldehyde backwards, which is worse than the one-way flow it replaces.
+  //
+  // Edges are first grouped by (rule, reactants, product). The search reaches the same
+  // transformation from several directions and the closing pass can re-find it, but one reaction
+  // found four times is one channel, not four: counting it four times would quarter everyone's
+  // share of the parent and make every dense well look like nothing happens.
+  const groupKeyOf = (e: { step: StepEvent; parentKeys: string[] }): string =>
+    `${e.step.ruleId}|${[...e.parentKeys].sort().join('+')}>>${e.step.productSmiles ?? ''}`;
+
+  const groupRate = new Map<string, number>();
+  const groupParents = new Map<string, string[]>();
+  const groupProduct = new Map<string, string>();
+  const groupOfStep = new Map<StepEvent, string>();
+  for (const e of networkEdges) {
+    const g = groupKeyOf(e);
+    groupOfStep.set(e.step, g);
+    if (!groupRate.has(g)) {
+      groupRate.set(g, stepRateConstant(e.step, scoreCtx));
+      groupParents.set(g, e.parentKeys);
+      groupProduct.set(g, e.step.productSmiles ?? '');
     }
   }
 
-  const limitingConcMm = Math.max(
-    1,
-    Math.min(...activeSubs.map((s) => (Number(s.concentrationMm) > 0 ? Number(s.concentrationMm) : 50)), 200)
+  // A bimolecular step goes at k[A][B], so a channel only competes for A as hard as there is B to
+  // react with. Without this, a trace intermediate pulls on a starting material just as strongly as
+  // the reagent actually in the flask, and the share of every real channel collapses.
+  //
+  // Abundance depends on flux and flux depends on abundance, so this is solved by iterating from
+  // "substrates present, nothing else yet". Chains are at most maxDepth long, so it settles quickly.
+  //
+  // What is tracked is a flow, in units of "fraction of the limiting substrate", so the quantities
+  // stay comparable: the flow down a channel is the share of a parent it takes, times how much of
+  // that parent reacts in time, times how much of that parent there is. Two parents are combined
+  // with min(), which is now meaningful - both terms are flows in the same units, and the scarcer
+  // reactant caps the product.
+  let abundance = new Map<string, number>();
+  for (const s of speciesMap.values()) abundance.set(s.key, s.isSubstrate ? 1 : 0);
+  const substrateKeys = new Set(
+    Array.from(speciesMap.values()).filter((s) => s.isSubstrate).map((s) => s.key)
   );
+
+  let flowByGroup = new Map<string, number>();
+
+  for (let iter = 0; iter < 8; iter++) {
+    const totalOutRate = new Map<string, number>();
+    const rateSeenByParent = new Map<string, number[]>();
+
+    for (const [g, k] of groupRate) {
+      const parents = groupParents.get(g)!;
+      // What this channel looks like from each parent's point of view: its own rate scaled by how
+      // much of every OTHER reactant is around. A parent's own amount is not folded in, because the
+      // share it computes is a share of itself.
+      const seen = parents.map((_, i) => {
+        let r = k;
+        parents.forEach((q, j) => {
+          if (j !== i) r *= Math.max(0, Math.min(1, abundance.get(q) ?? 0));
+        });
+        return r;
+      });
+      rateSeenByParent.set(g, seen);
+      parents.forEach((p, i) => totalOutRate.set(p, (totalOutRate.get(p) ?? 0) + seen[i]));
+    }
+
+    flowByGroup = new Map<string, number>();
+    for (const [g] of groupRate) {
+      const parents = groupParents.get(g)!;
+      const seen = rateSeenByParent.get(g)!;
+      let flow = Infinity;
+      parents.forEach((p, i) => {
+        const total = totalOutRate.get(p) ?? seen[i];
+        const share = total > 0 ? seen[i] / total : 0;
+        flow = Math.min(
+          flow,
+          share * nodeConversion(total, runHours) * Math.max(0, abundance.get(p) ?? 0)
+        );
+      });
+      flowByGroup.set(g, Number.isFinite(flow) ? flow : 0);
+    }
+
+    // Everything flowing into a species is what there is of it. A species reachable several ways
+    // collects all of them, which is why this is a sum and not the best route alone.
+    const next = new Map<string, number>();
+    for (const s of speciesMap.values()) next.set(s.key, s.isSubstrate ? 1 : 0);
+    for (const [g, flow] of flowByGroup) {
+      const prod = groupProduct.get(g);
+      if (prod && next.has(prod) && !substrateKeys.has(prod)) {
+        next.set(prod, Math.min(1, (next.get(prod) ?? 0) + flow));
+      }
+    }
+    // A released small fragment is not any group's main product, so it takes the flow of the step
+    // that let it go.
+    for (const s of speciesMap.values()) {
+      if (s.isSubstrate || (next.get(s.key) ?? 0) > 0) continue;
+      const last = s.chain[s.chain.length - 1];
+      const g = last ? groupOfStep.get(last) : undefined;
+      if (g) next.set(s.key, flowByGroup.get(g) ?? 0);
+    }
+    abundance = next;
+  }
+
+  const fluxOfSpecies = (sp: InternalSpecies): number =>
+    Math.max(0, Math.min(1, abundance.get(sp.key) ?? 0));
+
   const finalSpecies: PredictedSpecies[] = [];
   const finalFragments: PredictedSpecies[] = [];
 
@@ -1177,25 +1445,13 @@ export function predictWellReactions(
     const status = preliminaryStatus.get(sp.key) || 'sink';
     const lowestCls = hasLowestClass(sp.chain, rulesById);
 
-    // Gentle competition moderation when a substrate splits cleanly across >= 3 distinct sinks
-    let maxCompetingSinks = 1;
-    sp.inventory.forEach((c, idx) => {
-      if (c > 0 && sinksPerSubstrate[idx] > maxCompetingSinks) {
-        maxCompetingSinks = sinksPerSubstrate[idx];
-      }
-    });
-    const competitionFactor =
-      status === 'sink' && maxCompetingSinks > 2
-        ? Math.max(0.78, 1 / (1 + 0.04 * (maxCompetingSinks - 2)))
-        : 1.0;
-
     const scored = scoreChain(
       sp.chain,
       sp.cumulativeThermo,
       status === 'transient',
       lowestCls,
-      competitionFactor,
-      { concMm: limitingConcMm, waterPct: effectiveCondition.waterPct }
+      fluxOfSpecies(sp),
+      scoreCtx
     );
 
     const molAlerts = sp.isSmallFragment ? [] : detectMolAlerts(rdkit, sp.meta.smiles);
@@ -1237,6 +1493,8 @@ export function predictWellReactions(
       lossIons: sp.isSmallFragment ? [] : inSourceLossIons(rdkit, sp.meta.smiles, sp.meta.exactMass),
       bottleneckScore: scored.bottleneckScore,
       thermoBonus: scored.thermoBoost,
+      pathFlux: scored.pathFlux,
+      runHours,
       tier: scored.tier,
       status,
       isSubstrate: false,
@@ -1303,13 +1561,42 @@ export function predictWellReactions(
   }
   const isDmsoSolvent =
     !effectiveCondition.solvent || /dmso|dimethyl\s*sulfoxide/i.test(effectiveCondition.solvent);
+  // Which rules actually fired on each starting material, so the alert below can tell "no rule
+  // covers this group" apart from "a rule covers it but this well has no partner for it".
+  const firedRulesByParent = new Map<string, Set<string>>();
+  for (const e of networkEdges) {
+    for (const pk of e.parentKeys) {
+      let s = firedRulesByParent.get(pk);
+      if (!s) {
+        s = new Set<string>();
+        firedRulesByParent.set(pk, s);
+      }
+      s.add(e.step.ruleId);
+    }
+  }
+
   for (const sub of activeSubs) {
-    const unmodeled = detectUnmodeledSubstrateGroups(rdkit, sub.neutralSmiles);
-    if (unmodeled.length > 0) {
+    const subKey = inspectMol(rdkit, sub.neutralSmiles, molCache)?.smiles ?? sub.neutralSmiles;
+    const unmodeled = detectUnmodeledSubstrateGroups(
+      rdkit,
+      sub.neutralSmiles,
+      activeRuleStates,
+      firedRulesByParent.get(subKey) ?? new Set<string>()
+    );
+    const noRule = unmodeled.filter((u) => u.reason === 'no_rule').map((u) => u.label);
+    const noPartner = unmodeled.filter((u) => u.reason === 'no_partner').map((u) => u.label);
+    if (noRule.length > 0) {
       wellAlerts.push({
         kind: 'unmodeled_reactive_group',
         severity: 'warn',
-        message: `${sub.code} contains reactive group(s) not modeled by rules: ${unmodeled.join(', ')}`,
+        message: `${sub.code} contains reactive group(s) not modeled by rules: ${noRule.join(', ')}`,
+      });
+    }
+    if (noPartner.length > 0) {
+      wellAlerts.push({
+        kind: 'unmodeled_reactive_group',
+        severity: 'info',
+        message: `${sub.code}: ${noPartner.join(', ')} is modeled, but nothing in this well reacts with it — expect it to stay unchanged`,
       });
     }
     if (isDmsoSolvent) {
@@ -1356,7 +1643,7 @@ export function predictWellReactions(
       message: `${uvInvisibleMajor.length} expected product${uvInvisibleMajor.length > 1 ? 's are' : ' is'} not UV-254 active — stain TLC with ${stains.join(' or ') || 'KMnO₄ / I₂'} to see ${uvInvisibleMajor.length > 1 ? 'them' : 'it'}.`,
     });
   }
-  const hasHighOrMed = finalSpecies.some((s) => s.score >= 0.28);
+  const hasHighOrMed = finalSpecies.some((s) => s.score >= 0.12);
   if (activeSubs.length > 0 && !hasHighOrMed) {
     wellAlerts.push({
       kind: 'blank_likely',
@@ -1365,9 +1652,78 @@ export function predictWellReactions(
     });
   }
 
+  // ---------------------------------------------------------------------------------------
+  // What would make a minor product bigger?
+  //
+  // A Trace row says "this is real chemistry, there is just not much of it here". The obvious
+  // next question is what to change, and the engine already knows: it only has to be asked the
+  // same well under a different condition. So that is what this does - it RE-RUNS the prediction
+  // rather than estimating, because an estimate could disagree with the engine's own answer and
+  // the hint would then be worse than nothing.
+  //
+  // Only on request: two extra predictions is right for the one well on screen and wrong inside a
+  // loop over a plate. The probes pass conditionHints: false, so this never recurses.
+  // ---------------------------------------------------------------------------------------
+  if (options.conditionHints) {
+    const baseTemp = effectiveCondition.temperatureC;
+    const probes: Array<{ lever: string; detail: string; cond: WellConditionConfig }> = [];
+    if ((effectiveCondition.waterPct ?? 0) > 0.5) {
+      probes.push({
+        lever: 'dry solvent',
+        detail: 'dry the solvent or add molecular sieves - water is holding this back',
+        // Built from the ORIGINAL condition, never from effectiveCondition: the latter carries
+        // baseWaterPct, which the engine re-reads in preference to waterPct, so a probe spread
+        // from it silently reinstated the well's own water and every hint came back "no change".
+        // baseWaterPct is set as well as waterPct so this holds whatever the caller passed.
+        // Water from hydrate reagents is deliberately still added on top - you cannot dry away
+        // water that a reagent brings with it, and the hint should not pretend otherwise.
+        cond: { ...condition, waterPct: 0.1, baseWaterPct: 0.1 },
+      });
+    }
+    if (baseTemp <= 140) {
+      const hotter = Math.min(160, baseTemp + 40);
+      probes.push({
+        lever: `${hotter} \u00b0C`,
+        detail: `run hotter - ${hotter} \u00b0C instead of ${baseTemp} \u00b0C`,
+        cond: { ...condition, temperatureC: hotter },
+      });
+    }
+
+    const probeOpts: PredictionOptions = { ...options, conditionHints: false, includeSpeculative: true };
+    for (const probe of probes) {
+      let probed: WellPredictionResult;
+      try {
+        probed = predictWellReactions(rdkit, substrateInputs, probe.cond, probeOpts);
+      } catch {
+        continue;
+      }
+      const byKey = new Map<string, number>();
+      for (const sp of probed.species) {
+        byKey.set(sp.tautomerKey, Math.max(byKey.get(sp.tautomerKey) ?? 0, sp.score));
+      }
+      for (const sp of finalSpecies) {
+        // Only for things that are currently too small to plan around. A product that is already
+        // High does not need advice, and saying "it would be higher still" is just noise.
+        if (sp.tier === 'High' || sp.tier === 'Medium') continue;
+        const wouldBe = byKey.get(sp.tautomerKey) ?? 0;
+        // Has to clear the visible-spot line AND be a real change, not rounding.
+        if (wouldBe < 0.05 || wouldBe < sp.score * 1.5) continue;
+        (sp.conditionHints ||= []).push({
+          lever: probe.lever,
+          detail: probe.detail,
+          wouldBe: Math.round(wouldBe * 1000) / 1000,
+        });
+      }
+    }
+    for (const sp of finalSpecies) {
+      if (sp.conditionHints) sp.conditionHints.sort((a, b) => b.wouldBe - a.wouldBe);
+    }
+  }
+
   const highCount = finalSpecies.filter((s) => s.tier === 'High').length;
   const mediumCount = finalSpecies.filter((s) => s.tier === 'Medium').length;
   const lowCount = finalSpecies.filter((s) => s.tier === 'Low').length;
+  const traceCount = finalSpecies.filter((s) => s.tier === 'Trace').length;
   const speculativeCount = finalSpecies.filter((s) => s.tier === 'Speculative').length;
   const sinkCount = finalSpecies.filter((s) => s.status === 'sink').length;
   const transientCount = finalSpecies.filter((s) => s.status === 'transient').length;
@@ -1378,9 +1734,13 @@ export function predictWellReactions(
     condition: effectiveCondition,
     substrates: parsedSubs,
     acidBase,
+    // The default view hides noise, not minor products. The score is a share of material, so the
+    // only thing that decides whether a spot could be on the plate is how much of it there is -
+    // NOT what tier it carries. A 2% spot is often visible, Speculative or not. So the cut is the
+    // share alone, and the tier is left to say what it is for: whether to believe the route.
     species: options.includeSpeculative
       ? finalSpecies
-      : finalSpecies.filter((s) => s.tier !== 'Speculative' || finalSpecies.length <= 8),
+      : finalSpecies.filter((s) => s.score >= VIEW_FLOOR || finalSpecies.length <= 8),
     releasedFragments: finalFragments,
     releasedGases: Array.from(releasedGases),
     alerts: wellAlerts,
@@ -1388,6 +1748,7 @@ export function predictWellReactions(
       highCount,
       mediumCount,
       lowCount,
+      traceCount,
       speculativeCount,
       sinkCount,
       transientCount,

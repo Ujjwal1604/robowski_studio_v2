@@ -116,7 +116,10 @@ describe('New-Bond Highlighting in Cascade Products', () => {
       solvent: 'DMSO',
       equivBasis: 'limiting',
     };
-    const res = predictWellReactions(rdkit, subs, cond);
+    // Bond highlighting has to work for every species the engine builds, however minor, so this
+    // reads the full list. The default view now hides what falls below ~1% of the material, and
+    // the deep 3- and 4-step cascade adducts this test inspects are exactly that.
+    const res = predictWellReactions(rdkit, subs, cond, { includeSpeculative: true });
     expect(res.species.length).toBeGreaterThan(10);
 
     // Every predicted species in this cascade should resolve at least one newly formed bond

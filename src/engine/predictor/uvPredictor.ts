@@ -807,9 +807,14 @@ export function predictWellUv(
     }
   }
 
-  // 2. Predicted reaction products (top persistent/major predicted species weighted by score)
+  // 2. Predicted reaction products, weighted by score.
+  // The score is a predicted share of the limiting substrate, so the cut here is a share too: a
+  // species contributes to the spectrum in proportion to how much of it there is, and 5% of the
+  // material is already a visible band. (This was 0.25 when the score was an abstract plausibility
+  // rather than an amount, which under the current scale would keep only near-dominant products.)
+  const PRODUCT_SHARE_FLOOR = 0.05;
   const rawProducts = (reactionPred?.species || [])
-    .filter((sp) => sp.status !== 'byproduct' && sp.smiles && sp.score >= 0.25)
+    .filter((sp) => sp.status !== 'byproduct' && sp.smiles && sp.score >= PRODUCT_SHARE_FLOOR)
     .slice(0, 3);
   const hasReactionPrediction = rawProducts.length > 0;
 

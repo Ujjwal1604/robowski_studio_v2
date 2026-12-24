@@ -171,6 +171,13 @@ export interface PredictedSpecies {
   thermoBonus: number;
   /** Share of the limiting substrate reaching this species after branch competition and run time. */
   pathFlux?: number;
+  /**
+   * How much of the limiting substrate ever passed THROUGH this species, as opposed to how much
+   * of it is left at the end (`score`). For anything that just accumulates the two are the same;
+   * for an intermediate that is consumed onward they are not, and without this an imine that all
+   * of the material travelled through would leave no trace of having existed.
+   */
+  throughput?: number;
   /** Run length used for the kinetics, in hours. */
   runHours?: number;
   tier: PredictionTier;

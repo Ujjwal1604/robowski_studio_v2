@@ -500,6 +500,7 @@ const EQ_AMMONIA = '[NX3;H3]';
 const EQ_NH_IMINE = '[CX3]=[NX2;H1]';
 
 const EQ_ENAMINONE = '[NX3][CX3]=[CX3][CX3]=[OX1]'; // vinylogous amide
+const EQ_ENAMINE = '[NX3;!$(N[CX3]=[OX1])][CX3]=[CX3]';
 const EQ_HYDRAZONE = '[CX3]=[NX2][NX3]';
 const EQ_OXIME = '[CX3]=[NX2][OX2H1]';
 const EQ_CONJ_IMINE = '[CX3](=[NX2])[c,$([CX3]=[CX3])]';
@@ -644,7 +645,7 @@ export function estimateEquilibriumRatio(
     const k = base * dehydrationProductFactor(rdkit, productSmiles ?? '');
     return k / (1 + 0.35 * water);
   }
-  if (rule.stepLabel === 'Tautomer') return base;
+  if (rule.stepLabel === 'Tautomer') return base * tautomerProductFactor(rdkit, productSmiles ?? '');
 
   // Additions to a carbonyl: both halves of the step matter.
   let k = base;
@@ -655,6 +656,34 @@ export function estimateEquilibriumRatio(
   }
 
   return rule.numReactants >= 2 ? k * cM : k * EFFECTIVE_MOLARITY;
+}
+
+/**
+ * How far a tautomerisation actually goes, from the structure of the form it produces.
+ *
+ * The flat K of 0.6 said that 37% of ANY imine sits as its enamine. That is not what an
+ * imine/enamine pair does: unlike keto/enol, the C=N form is the stable one, by two or three
+ * orders of magnitude, and the enamine is a reactive trace. Only when the enamine is held in
+ * conjugation - a vinylogous amide above all - does it take a real share. The flat value was
+ * harmless while each form was priced on its own, and stopped being harmless the moment the two
+ * forms had to divide one pool between them: it took a third of every ketone hydrazone away and
+ * dropped it a tier.
+ *
+ * This does not throttle what the enamine goes on to DO. Its rate constant is untouched, so
+ * enamine chemistry still runs; what changes is how much of the pool the enamine itself is
+ * reported as holding.
+ */
+function tautomerProductFactor(rdkit: any, product: string): number {
+  if (!product) return 1;
+  if (has(rdkit, product, EQ_ENAMINONE)) return 30; // vinylogous amide: the enamine wins
+  // Being an enamine is the deciding feature, so it is asked FIRST. Conjugation was asked first
+  // once, and the enamine of an acetophenone imine - a styrene, so a conjugated alkene - took the
+  // 2.5x meant for a plain C=C isomerisation and outscored the imine it came from. Conjugation
+  // does steady an enamine, but nothing like enough to beat a C=N that is conjugated to the very
+  // same ring.
+  if (has(rdkit, product, EQ_ENAMINE)) return has(rdkit, product, EQ_CONJ_ALKENE) ? 0.08 : 0.03;
+  if (has(rdkit, product, EQ_CONJ_ALKENE)) return 2.5; // a C=C moving into conjugation
+  return 1;
 }
 
 /** As above, for a step the engine has already built. */
@@ -680,6 +709,27 @@ export function nodeConversion(totalOutRatePerHour: number, hours: number): numb
 /**
  * Share of a reversible end-species expected to persist at equilibrium.
  */
+/**
+ * The raw equilibrium ratio of a species against the last thing it cannot go back past, or null
+ * when nothing at the end of its chain is reversible.
+ *
+ * `equilibriumPersistence` turns this into x/(1+x), which answers "this form against everything
+ * else" and so cannot be added up: an imine at 0.607 and its own enamine tautomer at 0.481 came
+ * to 109% of one pool. The engine needs the bare ratio to share one reversible pool out among all
+ * the forms sitting in it.
+ */
+export function equilibriumRatio(chain: StepEvent[], ctx: ScoreContext = {}): number | null {
+  let x = 1;
+  let n = 0;
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const st = chain[i];
+    if (!st.reversible) break;
+    x *= stepEquilibriumRatio(st, ctx);
+    n++;
+  }
+  return n === 0 ? null : x;
+}
+
 export function equilibriumPersistence(chain: StepEvent[], ctx: ScoreContext = {}): number {
   const cM = Math.max(1, ctx.concMm ?? REF_CONC_MM) / 1000;
   const water = Math.max(0, ctx.waterPct ?? 0);
@@ -718,7 +768,12 @@ export function scoreChain(
   isTransient: boolean,
   lowestClass: ConfidenceClass,
   pathFlux = 1.0,
-  ctx: ScoreContext = {}
+  ctx: ScoreContext = {},
+  /**
+   * The share of its reversible pool this species gets, when the engine has worked that out
+   * across every form sitting in the same pool. Left out, the species is priced on its own.
+   */
+  persistenceOverride?: number
 ): {
   score: number;
   likelihood: number;
@@ -746,10 +801,22 @@ export function scoreChain(
   const thermoBoost = Math.min(0.32, Math.max(-0.08, cumulativeThermoBonus * 0.42));
   // A downhill step helps by locking the product in rather than by going faster, so thermodynamics
   // is a modest nudge on the flux, not a driver of it.
-  const thermoFactor = Math.min(1.1, Math.max(0.8, 0.88 + thermoBoost));
+  //
+  // Capped at 1, never above. `pathFlux` is already a share of the limiting substrate, so a
+  // thermodynamic BONUS on top of it would conjure material that was never charged to a
+  // substrate: at the old ceiling of 1.1 a favourable reaction was reported 10% higher than the
+  // flux it was given, and two bis(indolyl)methane regioisomers carrying 0.862 and 0.131 of the
+  // benzaldehyde between them came out at 94.8% and 14.4% - 109% of an aldehyde there was one
+  // equivalent of. Downhill now means no penalty rather than a prize; uphill still costs.
+  const thermoFactor = Math.min(1, Math.max(0.8, 0.88 + thermoBoost));
 
   const likelihood = Math.max(0, Math.min(0.98, Math.max(0, pathFlux) * thermoFactor));
-  const persistence = isTransient ? equilibriumPersistence(chain, ctx) : 1.0;
+  // The override wins even for a species that ends irreversibly: it may still be the ANCHOR of a
+  // reversible pool - the pyrazolone that its own enol tautomer sits in equilibrium with - and an
+  // anchor that keeps all of itself while its tautomer draws a share as well puts the pair over
+  // 100% of the pool.
+  const persistence =
+    persistenceOverride ?? (isTransient ? equilibriumPersistence(chain, ctx) : 1.0);
   // Straight multiplication, not the old `0.4 + 0.6 * persistence` floor. The floor was there to
   // keep reversible intermediates visible when the score was an abstract plausibility; now that the
   // score is a share of material it would be a lie, and it is what used to leave a hemiaminal

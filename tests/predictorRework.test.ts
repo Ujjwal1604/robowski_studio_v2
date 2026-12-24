@@ -199,7 +199,12 @@ describe('scoring rework and LC-MS in-source ions', () => {
         S('A', 'O=Cc1ccc(F)cc1'),
         S('D', 'CC(C)(C)OC(=O)NCCN=C(N)N'),
       ],
-      COND({ medium: 'acid', additiveName: 'TsOH', additiveEquiv: 0.5, additivePka: 0.9, temperatureC: 80 })
+      COND({ medium: 'acid', additiveName: 'TsOH', additiveEquiv: 0.5, additivePka: 0.9, temperatureC: 80 }),
+      // Every species, because what is being checked here is how a Boc group is LABELLED, which
+      // has nothing to do with how much of it there is. The Boc carbinolamine and Boc imine are
+      // both on their way to the cyclised guanidine, so their standing amounts sit near the
+      // view's floor and the default view kept or dropped them by a rounding error.
+      { includeSpeculative: true }
     );
     const bocProducts = res.species.filter((sp) => sp.lossIons.some((l) => l.label === '[M+H-Boc]+'));
     expect(bocProducts.length).toBeGreaterThan(0);

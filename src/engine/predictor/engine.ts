@@ -24,6 +24,7 @@ import {
   estimateStericFactor,
   evaluateNewRingFactor,
   scoreChain,
+  equilibriumRatio,
   temperatureGate,
   stepRateConstant,
   estimateEquilibriumRatio,
@@ -787,9 +788,26 @@ export function predictWellReactions(
    */
   const networkEdges: Array<{ step: StepEvent; parentKeys: string[] }> = [];
 
+  /**
+   * How much of each substrate there is, in units of the limiting substrate.
+   *
+   * The flux solver below used to start every substrate at 1, so a reagent at 2 eq pulled on its
+   * partner exactly as hard as one at 1 eq and the predicted split did not move at all when the
+   * equivalents were changed - the one knob a chemist turns first. Capped, because a reagent used
+   * as a co-solvent should not be able to drive a channel arbitrarily hard.
+   */
+  const substrateAmountBySmiles = new Map<string, number>();
+  const subEquivs = activeSubs.map((s) => (Number(s.equivalents) > 0 ? Number(s.equivalents) : 1));
+  const minEquiv = Math.min(...subEquivs);
+
   activeSubs.forEach((sub, idx) => {
     const meta = inspectMol(rdkit, sub.neutralSmiles, molCache);
     if (!meta) return;
+    substrateAmountBySmiles.set(
+      meta.smiles,
+      (substrateAmountBySmiles.get(meta.smiles) ?? 0) +
+        Math.min(20, subEquivs[idx] / (minEquiv > 0 ? minEquiv : 1))
+    );
     siteInfoBySmiles.set(
       meta.smiles,
       sub.sites.map((st) => ({ kind: st.kind, label: st.label, freeFraction: st.freeFraction }))
@@ -1348,6 +1366,7 @@ export function predictWellReactions(
   const groupParents = new Map<string, string[]>();
   const groupProduct = new Map<string, string>();
   const groupOfStep = new Map<StepEvent, string>();
+  const groupReversible = new Map<string, boolean>();
   for (const e of networkEdges) {
     const g = groupKeyOf(e);
     groupOfStep.set(e.step, g);
@@ -1355,6 +1374,7 @@ export function predictWellReactions(
       groupRate.set(g, stepRateConstant(e.step, scoreCtx));
       groupParents.set(g, e.parentKeys);
       groupProduct.set(g, e.step.productSmiles ?? '');
+      groupReversible.set(g, Boolean(e.step.reversible));
     }
   }
 
@@ -1370,13 +1390,17 @@ export function predictWellReactions(
   // that parent reacts in time, times how much of that parent there is. Two parents are combined
   // with min(), which is now meaningful - both terms are flows in the same units, and the scarcer
   // reactant caps the product.
+  const startingAmount = (sp: InternalSpecies): number =>
+    sp.isSubstrate ? (substrateAmountBySmiles.get(sp.key) ?? 1) : 0;
   let abundance = new Map<string, number>();
-  for (const s of speciesMap.values()) abundance.set(s.key, s.isSubstrate ? 1 : 0);
+  for (const s of speciesMap.values()) abundance.set(s.key, startingAmount(s));
   const substrateKeys = new Set(
     Array.from(speciesMap.values()).filter((s) => s.isSubstrate).map((s) => s.key)
   );
 
   let flowByGroup = new Map<string, number>();
+  /** How much actually LEFT each species down irreversible channels, kept from the last pass. */
+  let irrevOutflow = new Map<string, number>();
 
   for (let iter = 0; iter < 8; iter++) {
     const totalOutRate = new Map<string, number>();
@@ -1390,7 +1414,9 @@ export function predictWellReactions(
       const seen = parents.map((_, i) => {
         let r = k;
         parents.forEach((q, j) => {
-          if (j !== i) r *= Math.max(0, Math.min(1, abundance.get(q) ?? 0));
+          // No upper clamp: clamping this at 1 was the other half of the same fault, since it
+          // threw away every excess before it could count. Amounts are already capped at seeding.
+          if (j !== i) r *= Math.max(0, abundance.get(q) ?? 0);
         });
         return r;
       });
@@ -1414,10 +1440,27 @@ export function predictWellReactions(
       flowByGroup.set(g, Number.isFinite(flow) ? flow : 0);
     }
 
+    // What actually left each species, as a flow rather than a rate. Only IRREVERSIBLE channels
+    // take material away for good: a reversible one puts parent and product into equilibrium
+    // instead, and `equilibriumPersistence` already decides how that splits, so charging it here
+    // as well would spend the same material twice - left in, tautomerisation emptied its own
+    // parent and the imine read 0.0% while its enamine sat at 42.6%.
+    //
+    // A flow, not a rate, because `flow` is already capped by the scarcest reactant. Draining the
+    // parent by `conversion(rate)` instead let one fast but starved channel zero a real product:
+    // the Pictet-Spengler product and the bis(indolyl)methane both vanished that way.
+    irrevOutflow = new Map<string, number>();
+    for (const [g, flow] of flowByGroup) {
+      if (groupReversible.get(g)) continue;
+      for (const p of groupParents.get(g)!) {
+        irrevOutflow.set(p, (irrevOutflow.get(p) ?? 0) + flow);
+      }
+    }
+
     // Everything flowing into a species is what there is of it. A species reachable several ways
     // collects all of them, which is why this is a sum and not the best route alone.
     const next = new Map<string, number>();
-    for (const s of speciesMap.values()) next.set(s.key, s.isSubstrate ? 1 : 0);
+    for (const s of speciesMap.values()) next.set(s.key, startingAmount(s));
     for (const [g, flow] of flowByGroup) {
       const prod = groupProduct.get(g);
       if (prod && next.has(prod) && !substrateKeys.has(prod)) {
@@ -1435,8 +1478,72 @@ export function predictWellReactions(
     abundance = next;
   }
 
-  const fluxOfSpecies = (sp: InternalSpecies): number =>
-    Math.max(0, Math.min(1, abundance.get(sp.key) ?? 0));
+  /**
+   * What is LEFT of a species once the run is over, not how much ever passed through it.
+   *
+   * `abundance` is cumulative inflow, and using it directly meant a precursor kept its whole
+   * inflow even after nearly all of it had moved on - parent and child each carrying the same
+   * material. Summed over a dense well the predicted mixture then claimed about 1.7 equivalents
+   * of a substrate that only had 1.0. It also let an imine and its enamine tautomer both report
+   * the parent's flux whole instead of splitting it.
+   *
+   * Subtracting what drained away fixes both, because tautomerisation is itself one of the
+   * channels draining the parent.
+   */
+  const fluxOfSpecies = (sp: InternalSpecies): number => {
+    const inflow = Math.max(0, abundance.get(sp.key) ?? 0);
+    if (inflow <= 0) return 0;
+    return Math.max(0, Math.min(1, inflow - (irrevOutflow.get(sp.key) ?? 0)));
+  };
+
+  // Every form sitting in ONE reversible pool, sharing it out between them.
+  //
+  // `equilibriumPersistence` prices a species as x/(1+x) - this form against everything else -
+  // which is right on its own and wrong the moment two forms of the same pool are listed side by
+  // side: an imine at 0.607 and its own enamine tautomer at 0.481 came to 109% of a pool holding
+  // one equivalent. A pool of forms with ratios x1..xn against unreacted starting material holds
+  // them in the proportions xi / (1 + sum xj), and the leading 1 is the starting material still
+  // sitting there - which is why these now add up to less than one rather than more.
+  //
+  // A pool is keyed by which substrates went into it and by the part of the chain BEFORE the last
+  // irreversible step, since nothing can equilibrate back past that.
+  const poolKeyOf = (sp: InternalSpecies): string => {
+    let lastIrrev = -1;
+    sp.chain.forEach((st, i) => {
+      if (!st.reversible) lastIrrev = i;
+    });
+    const prefix = sp.chain
+      .slice(0, lastIrrev + 1)
+      .map((st) => `${st.ruleId}>${st.productSmiles ?? ''}`)
+      .join('|');
+    return `${(sp.inventory ?? []).join(',')}#${prefix}`;
+  };
+
+  const poolRatioSum = new Map<string, number>();
+  const ratioOf = new Map<string, number>();
+  for (const sp of nonSubSpecies) {
+    if ((preliminaryStatus.get(sp.key) || 'sink') !== 'transient') continue;
+    const x = equilibriumRatio(sp.chain, scoreCtx);
+    if (x === null || !(x > 0)) continue;
+    ratioOf.set(sp.key, x);
+    const k = poolKeyOf(sp);
+    poolRatioSum.set(k, (poolRatioSum.get(k) ?? 0) + x);
+  }
+
+  const poolShareOf = (sp: InternalSpecies): number | undefined => {
+    const x = ratioOf.get(sp.key);
+    const total = poolRatioSum.get(poolKeyOf(sp));
+    // A species that ends irreversibly is the anchor of its own pool - the `1` in the sum. It
+    // only gives anything up when something actually equilibrates with it, and then it keeps
+    // 1/(1+sum): a pyrazolone and its enol are one spot on a plate, not two.
+    // A much lower floor than the 0.02 a species gets when it is priced on its own. That floor
+    // was there to keep a lone reversible intermediate visible; applied to a pool share it
+    // INVENTS material, because a dense well enumerates dozens of minor reversible adducts and
+    // 0.02 apiece adds up to more than the pool holds. Visibility no longer depends on it:
+    // `throughput` says what passed through whatever the standing amount is.
+    if (x === undefined) return total && total > 0 ? Math.max(0.002, 1 / (1 + total)) : undefined;
+    return Math.max(0.002, Math.min(0.97, x / (1 + (total ?? x))));
+  };
 
   const finalSpecies: PredictedSpecies[] = [];
   const finalFragments: PredictedSpecies[] = [];
@@ -1451,7 +1558,8 @@ export function predictWellReactions(
       status === 'transient',
       lowestCls,
       fluxOfSpecies(sp),
-      scoreCtx
+      scoreCtx,
+      poolShareOf(sp)
     );
 
     const molAlerts = sp.isSmallFragment ? [] : detectMolAlerts(rdkit, sp.meta.smiles);
@@ -1494,6 +1602,7 @@ export function predictWellReactions(
       bottleneckScore: scored.bottleneckScore,
       thermoBonus: scored.thermoBoost,
       pathFlux: scored.pathFlux,
+      throughput: Math.round(Math.max(0, Math.min(1, abundance.get(sp.key) ?? 0)) * 1000) / 1000,
       runHours,
       tier: scored.tier,
       status,

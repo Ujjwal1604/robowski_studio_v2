@@ -746,3 +746,145 @@ describe('the equilibrium does not depend on which reactant the search reached f
     expect(K('O=CC1CCC=CC1', 'N')).toBeLessThan(0.25 * K('O=CC1CCC=CC1', 'NCc1ccccc1'));
   }, 60000);
 });
+
+/**
+ * Equivalents are the first knob a chemist turns, and for a long time they did nothing.
+ * The flux solver started every substrate at 1 whatever its equivalents, and then clamped the
+ * other-reactant term at 1 as well, so two aldehydes competing for one amine split the same way
+ * at 1:1 and at 8:1. Found from a real well: 2 eq of one aldehyde still lost to 1 eq of the other.
+ */
+describe('two reagents competing for the same partner answer to their equivalents', () => {
+  const ALKYL_ALD = 'O=CC1CCC=CC1';   // 3-cyclohexene-1-carboxaldehyde
+  const AMINE = 'O=C1Oc2ccccc2C=C1N'; // 3-aminocoumarin, the limiting partner
+  const ARYL_ALD = 'OB(O)c1ccc(C=O)s1';
+
+  /** share of the two imines when the two aldehydes are present at eqC : eqE */
+  const split = (eqC: number, eqE: number) => {
+    const res = predictWellReactions(
+      rdkit,
+      [
+        S('C', ALKYL_ALD, eqC, 12.5 * eqC),
+        S('D', AMINE, 1, 12.5),
+        S('E', ARYL_ALD, eqE, 12.5 * eqE),
+      ],
+      COND(),
+      OPTS
+    );
+    const pick = (formula: string) =>
+      res.species.find((s) => s.formula === formula && s.bestChain.length === 2)?.score ?? 0;
+    return { c: pick('C16H15NO2'), e: pick('C14H10BNO4S') };
+  };
+
+  it('gives more of the imine whose aldehyde is in excess', async () => {
+    const even = split(1, 1);
+    const moreC = split(4, 1);
+    expect(moreC.c).toBeGreaterThan(even.c);
+    expect(moreC.e).toBeLessThan(even.e);
+  }, 120000);
+
+  it('keeps shifting as the excess grows, rather than saturating at the first step', async () => {
+    const ratio = (eqC: number, eqE: number) => {
+      const { c, e } = split(eqC, eqE);
+      return e > 0 ? c / e : Infinity;
+    };
+    const r1 = ratio(1, 1);
+    const r2 = ratio(2, 1);
+    const r4 = ratio(4, 1);
+    expect(r2).toBeGreaterThan(r1 * 1.4);
+    expect(r4).toBeGreaterThan(r2 * 1.4);
+  }, 180000);
+
+  it('is symmetric - an excess of the other aldehyde swings it the other way', async () => {
+    expect(split(1, 4).c).toBeLessThan(split(1, 1).c);
+    expect(split(1, 4).e).toBeGreaterThan(split(4, 1).e);
+  }, 180000);
+});
+
+/**
+ * The predicted mixture cannot contain more of a substrate than was weighed into the well.
+ *
+ * `score` is documented as the share of the limiting substrate, so adding up
+ * `inventory[i] x score` over every species says how many equivalents of substrate i the
+ * prediction claims. A dense well used to claim 1.68 of a substrate there was 1.00 of, through
+ * three separate faults: a precursor kept its whole inflow after nearly all of it had reacted on,
+ * a thermodynamic bonus multiplied a number that was already a share, and two forms of one
+ * equilibrium each took the whole pool.
+ */
+describe('the well never contains more of a substrate than was put into it', () => {
+  const A = 'O=C1CCCc2[nH]c3ccccc3c12'; // cyclic ketone on an indole
+  const B = 'NNc1ccc2ccccc2n1'; // heteroaryl hydrazine
+  const C = 'O=CC1CCC=CC1'; // aliphatic aldehyde
+  const F = 'CCOC(=O)CC(=O)c1ccccc1'; // beta-ketoester
+
+  /** Equivalents of substrate `i` the predicted mixture accounts for. */
+  const claimed = (res: ReturnType<typeof predictWellReactions>, i: number): number =>
+    res.species.reduce((acc, s) => acc + (s.inventory?.[i] ?? 0) * s.score, 0);
+
+  it('a dense three-component well hands out no more than one equivalent of each', () => {
+    for (const combo of [
+      [S('A', A), S('B', B), S('C', C)],
+      [S('A', A), S('B', B), S('F', F)],
+      [S('B', B), S('C', C), S('F', F)],
+    ]) {
+      const res = predictWellReactions(rdkit, combo, COND({ waterPct: 2 }), OPTS);
+      combo.forEach((sub, i) => {
+        expect(claimed(res, i), `${combo.map((s) => s.code).join('+')} claims too much ${sub.code}`)
+          .toBeLessThanOrEqual(1.05);
+      });
+    }
+  }, 180000);
+
+  it('nothing is ever reported above the material that reached it', () => {
+    const res = predictWellReactions(rdkit, [S('A', A), S('B', B), S('F', F)], COND({ waterPct: 2 }), OPTS);
+    expect(res.species.length).toBeGreaterThan(3);
+    for (const s of res.species) {
+      // The thermodynamic factor used to run to 1.1 and multiply the flux, so a favourable
+      // reaction was reported above the material it was actually given.
+      expect(s.score, `${s.formula} scores above its own throughput`).toBeLessThanOrEqual(
+        (s.throughput ?? 0) + 1e-6
+      );
+    }
+  }, 120000);
+
+  it('a precursor empties out as the thing it turns into fills up', () => {
+    // Indole + benzaldehyde under acid: the mono-carbinol is not a compound you can isolate, it
+    // is taken on by a second indole to the bis(indolyl)methane. So almost none of it is left at
+    // the end, and the regiochemistry lives in how much material went THROUGH it.
+    const res = predictWellReactions(
+      rdkit,
+      [S('I', 'c1ccc2[nH]ccc2c1', 2.0, 100), S('P', 'O=Cc1ccccc1', 1.0, 50)],
+      COND({ medium: 'acid', additiveName: 'TsOH', additiveEquiv: 0.2, additivePka: 0.9, temperatureC: 60, waterPct: 0.5 }),
+      OPTS
+    );
+    const carbinol = res.species.find((s) => s.smiles === canon('OC(c1ccccc1)c1c[nH]c2ccccc12'));
+    const bis = res.species.find((s) => s.smiles === canon('c1ccc(C(c2c[nH]c3ccccc23)c2c[nH]c3ccccc23)cc1'));
+    expect(carbinol, 'the carbinol must still be listed').toBeDefined();
+    expect(bis, 'the bis(indolyl)methane must be predicted').toBeDefined();
+    expect(carbinol!.throughput!, 'most of the aldehyde goes through the carbinol').toBeGreaterThan(0.5);
+    expect(carbinol!.score, 'but almost none of it is left standing').toBeLessThan(0.05);
+    expect(bis!.score, 'the bis adduct is what is actually in the well').toBeGreaterThan(0.5);
+  }, 120000);
+
+  it('two forms of one equilibrium divide a pool rather than each taking it whole', () => {
+    // A ketimine and its enamine tautomer are one pool of material. Priced one at a time they
+    // came to 109% of it. They must now add up to less than what reached them, and the C=N form
+    // has to be the major one - unlike keto/enol, the imine is the stable tautomer.
+    const res = predictWellReactions(
+      rdkit,
+      [S('K', 'CC(=O)c1ccccc1'), S('N', 'NCc1ccccc1')],
+      COND({ waterPct: 2 }),
+      OPTS
+    );
+    const forms = res.species.filter((s) => s.formula === 'C15H15N');
+    expect(forms.length, 'both the imine and its enamine are listed').toBeGreaterThanOrEqual(2);
+    const imine = forms.find((s) => s.bestChain.some((st) => st.ruleId === 'DH_imine') && !s.bestChain.some((st) => st.stepLabel === 'Tautomer'));
+    const enamine = forms.find((s) => s.bestChain.some((st) => st.stepLabel === 'Tautomer'));
+    expect(imine).toBeDefined();
+    expect(enamine).toBeDefined();
+    expect(imine!.score).toBeGreaterThan(enamine!.score);
+    const pool = forms.reduce((a, s) => a + s.score, 0);
+    expect(pool, 'the pool cannot hold more than what arrived in it').toBeLessThanOrEqual(
+      Math.max(...forms.map((s) => s.throughput ?? 0)) + 1e-6
+    );
+  }, 120000);
+});

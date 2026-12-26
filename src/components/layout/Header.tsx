@@ -199,6 +199,15 @@ export const Header: React.FC = () => {
 
           <button
             type="button"
+            className={`runsl ${view === 'catalogue' ? 'on' : ''}`}
+            onClick={() => setView('catalogue')}
+            title="Substrate catalogue and stock solution preparation"
+          >
+            Catalogue
+          </button>
+
+          <button
+            type="button"
             className={`runsl ${view === 'runs' ? 'on' : ''}`}
             onClick={() => setView('runs')}
           >

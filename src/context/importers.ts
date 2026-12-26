@@ -82,6 +82,9 @@ export async function parseLibrarySpreadsheet(
       name,
       molarMass: mm,
       density: Number.isFinite(dens) && dens > 0 ? dens : 0,
+      // Importing a file is a deliberate edit, so stamp it: without this the imported rows look
+      // older than anything the lab PC holds and the next sync puts the old values back.
+      updated: Date.now(),
     };
     if (cols.cas != null && row[cols.cas]) item.cas = String(row[cols.cas]).trim();
     if (cols.smiles != null && row[cols.smiles]) item.smiles = String(row[cols.smiles]).trim();

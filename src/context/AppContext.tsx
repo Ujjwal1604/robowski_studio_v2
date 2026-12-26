@@ -25,6 +25,10 @@ import {
   saveSavedRuns,
   loadSavedLib,
   saveSavedLib,
+  mergeLibraries,
+  loadLibTombstones,
+  saveLibTombstones,
+  pruneLibTombstones,
   loadConfirmedPlates,
   saveConfirmedPlates,
   loadDraftState,
@@ -778,6 +782,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         let mergedRunsCount = 0;
         let mergedLibCount = 0;
+        let libChanged = 0;
 
         if (remoteRuns) {
           const byId = new Map<string, SavedRun>();
@@ -803,30 +808,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         if (remoteLib) {
-          const byId = new Map<string, LibraryReagent>();
-          for (const item of remoteLib) {
-            if (item?.id) byId.set(item.id, item);
-          }
-          const toPushLib: LibraryReagent[] = [];
-          for (const local of libRef.current) {
-            if (!local?.id) continue;
-            if (!byId.has(local.id)) {
-              byId.set(local.id, local);
-              toPushLib.push(local);
-            }
-          }
-          const mergedLib = Array.from(byId.values());
+          // Newest wins, the same way runs are merged. Without this the lab PC's copy always won,
+          // so every edit made here - a density, a SMILES, a corrected name - was quietly
+          // replaced by an older one on the next sync.
+          const tombstones = pruneLibTombstones(loadLibTombstones());
+          const {
+            merged: mergedLib,
+            toPush: toPushLib,
+            toDelete: toDeleteLib,
+            fromRemote: fromRemoteLib,
+          } = mergeLibraries(remoteLib, libRef.current, tombstones);
+          libChanged = fromRemoteLib.length;
           mergedLibCount = mergedLib.length;
           setLib(mergedLib);
           saveSavedLib(mergedLib);
           if (toPushLib.length > 0) {
             await Core.bulkSaveBackendLibrary(toPushLib, targetUrl);
           }
+          // Carry the deletions made offline over to the lab PC, and only forget one once the lab
+          // PC has actually taken it. A tombstone that never gets through expires on its own.
+          const left = { ...tombstones };
+          for (const id of toDeleteLib) {
+            if (await Core.deleteBackendLibraryItem(id, targetUrl)) delete left[id];
+          }
+          saveLibTombstones(left);
         }
 
         const freshStatus = await Core.testPythonBackend(targetUrl);
         setBackendStatus(freshStatus);
-        if (!opts?.silent) {
+        // This runs by itself on every page load. Staying quiet about a sync that changed nothing
+        // is fine; staying quiet about one that rewrote the catalogue is how a list quietly turns
+        // back into an older one with no idea why.
+        if (libChanged > 0) {
+          toast(
+            `Lab PC sync brought in ${libChanged} reagent${
+              libChanged === 1 ? '' : 's'
+            }; your catalogue has changed.`
+          );
+        } else if (!opts?.silent) {
           toast(`Synced with Lab PC (${mergedRunsCount} runs, ${mergedLibCount} library reagents).`);
         }
       } finally {
@@ -943,15 +962,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const next = [...prev];
         const idx = next.findIndex((x) => x.id === item.id);
         if (idx < 0) {
-          savedItem = item as LibraryReagent;
+          savedItem = { ...item, updated: Date.now() } as LibraryReagent;
           next.push(savedItem);
         } else {
-          savedItem = { ...next[idx], ...item } as LibraryReagent;
+          savedItem = { ...next[idx], ...item, updated: Date.now() } as LibraryReagent;
           next[idx] = savedItem;
         }
         saveSavedLib(next);
         return next;
       });
+      // Putting a reagent back makes any record of its deletion wrong.
+      const tombstones = loadLibTombstones();
+      if (tombstones[item.id] != null) {
+        delete tombstones[item.id];
+        saveLibTombstones(tombstones);
+      }
       if (Core.getPythonBackendUrl() && savedItem) {
         void Core.saveBackendLibraryItem(savedItem);
       }
@@ -965,8 +990,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       saveSavedLib(next);
       return next;
     });
+    // Remember the deletion even when the lab PC takes it now: the call can fail, and this is
+    // what stops the reagent walking back in on the next sync.
+    const tombstones = pruneLibTombstones(loadLibTombstones());
+    tombstones[id] = Date.now();
+    saveLibTombstones(tombstones);
     if (Core.getPythonBackendUrl()) {
-      void Core.deleteBackendLibraryItem(id);
+      void Core.deleteBackendLibraryItem(id).then((ok) => {
+        if (!ok) return;
+        const current = loadLibTombstones();
+        delete current[id];
+        saveLibTombstones(current);
+      });
     }
   }, []);
 

@@ -334,6 +334,12 @@ export interface RunResult {
 export interface LibraryReagent {
   id: string;
   name: string;
+  /**
+   * When this reagent was last changed here, ms since the epoch. Used to decide who wins when the
+   * lab PC has its own copy. Missing on anything saved before this field existed, which counts as
+   * the oldest possible.
+   */
+  updated?: number;
   molarMass: number;
   density?: number;
   solvent?: string;

@@ -3,6 +3,8 @@
 import { DeckConfig, RobotProfile, RobotProfileId } from '../types';
 
 export const PLATE_CAPACITY = 54;
+/** Breadboard plates that hold a 54-vial rack, on both robots (breadboard.py plate0-plate2). */
+export const VIAL_PLATE_IDS = [0, 1, 2];
 export const MAX_REACTION_SLOTS = 3;
 export const BOTTLE_CAPACITY_ML = 20;
 /** 40 mL bottles share the exact 24.6 mm inner diameter and fit the same bottle_20ml rack positions */

@@ -329,17 +329,21 @@ export function workbookSheets(run: RunResult, data?: any): Array<{ name: string
   }));
 }
 
-export function workbookBytes(data: any, run: RunResult): Uint8Array {
-  const sheetsData = workbookSheets(run, data);
+/**
+ * Wraps a set of named sheets into a complete .xlsx package.
+ * Shared by the run workbook and the stock-preparation workbook so both stay byte-identical
+ * in structure and only their sheet contents differ.
+ */
+export function packageXlsxBytes(
+  sheetsData: Array<{ name: string; rows: any[][] }>,
+  opts: { title?: string; sheetOptions?: (index: number) => { freeze?: string; filter?: boolean } } = {}
+): Uint8Array {
   const names = sheetsData.map((s) => s.name);
   const sheets: Record<string, string> = {};
   sheetsData.forEach(
-    (s, i) =>
-      (sheets[`xl/worksheets/sheet${i + 1}.xml`] = worksheetXml(s.rows, {
-        freeze: i === 2 ? 'B3' : 'A2',
-        filter: i < 2,
-      }))
+    (s, i) => (sheets[`xl/worksheets/sheet${i + 1}.xml`] = worksheetXml(s.rows, opts.sheetOptions?.(i) ?? {}))
   );
+  const docTitle = opts.title || 'Robowski Studio run';
 
   const workbook = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><bookViews><workbookView/></bookViews><sheets>${names
     .map((n, i) => `<sheet name="${n}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`)
@@ -368,9 +372,18 @@ export function workbookBytes(data: any, run: RunResult): Uint8Array {
     'xl/workbook.xml': workbook,
     'xl/_rels/workbook.xml.rels': rels,
     'xl/styles.xml': styles,
-    'docProps/core.xml': `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Robowski Studio run</dc:title><dc:creator>Robowski Studio</dc:creator></cp:coreProperties>`,
+    'docProps/core.xml': `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>${xmlEsc(
+      docTitle
+    )}</dc:title><dc:creator>Robowski Studio</dc:creator></cp:coreProperties>`,
     'docProps/app.xml': `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>Robowski Studio</Application></Properties>`,
     ...sheets,
   };
   return zipStore(files);
+}
+
+export function workbookBytes(data: any, run: RunResult): Uint8Array {
+  return packageXlsxBytes(workbookSheets(run, data), {
+    title: 'Robowski Studio run',
+    sheetOptions: (i) => ({ freeze: i === 2 ? 'B3' : 'A2', filter: i < 2 }),
+  });
 }

@@ -18,6 +18,7 @@ export { DataAnalysisView } from './views/DataAnalysisView';
 export { ElnView } from './views/ElnView';
 export { RunsView } from './views/RunsView';
 export { CompareView } from './views/CompareView';
+export { CatalogueView } from './views/CatalogueView';
 
 // UI Utilities & Modals
 export { Tooltip } from './ui/Tooltip';

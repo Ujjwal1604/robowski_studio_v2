@@ -607,3 +607,27 @@ export function computeMolecularWeightFromSmiles(
     return null;
   }
 }
+
+/**
+ * Standard InChI from a SMILES, offline. Used as the key for looking a substance up in Wikidata:
+ * an InChI names one structure, while a name can be shared by a salt, a hydrate and a free base.
+ */
+export function computeInchiFromSmiles(rdkit: any, smiles: string): string | null {
+  if (!rdkit || !smiles || !smiles.trim()) return null;
+  let mol: any = null;
+  try {
+    mol = rdkit.get_mol(smiles.trim());
+    if (!mol || !mol.is_valid()) {
+      mol?.delete?.();
+      return null;
+    }
+    const inchi = mol.get_inchi?.() || '';
+    mol.delete();
+    return inchi && inchi.startsWith('InChI=') ? inchi : null;
+  } catch {
+    try {
+      mol?.delete?.();
+    } catch {}
+    return null;
+  }
+}

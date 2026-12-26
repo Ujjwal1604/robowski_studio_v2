@@ -16,6 +16,7 @@ import {
   ElnView,
   RunsView,
   CompareView,
+  CatalogueView,
   PreviewModal,
   Toast,
   Tooltip,
@@ -47,16 +48,19 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [saveRun, previewModal, closePreview]);
 
+  // Views that are reference shelves rather than steps of a run: they carry no step nav.
+  const isStandaloneView = view === 'runs' || view === 'compare' || view === 'catalogue';
+
   return (
     <div id="app">
       <Header />
-      {view !== 'runs' && view !== 'compare' && (
+      {!isStandaloneView && (
         <div className="stepsbar">
           <StepsNav />
         </div>
       )}
 
-      {view !== 'runs' && view !== 'compare' && <SummaryStrip />}
+      {!isStandaloneView && <SummaryStrip />}
 
       <main id="main">
         {view === 'setup' && <SetupView />}
@@ -85,6 +89,7 @@ export const App: React.FC = () => {
         {view === 'export' && <ExportView />}
         {view === 'runs' && <RunsView />}
         {view === 'compare' && <CompareView />}
+        {view === 'catalogue' && <CatalogueView />}
       </main>
 
       <BottomStepper />

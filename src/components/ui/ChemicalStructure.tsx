@@ -84,7 +84,10 @@ export async function resolveChemicalNameToSmiles(
 
   // 1. Try PubChem PUG REST API
   try {
-    const url = `https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/${encodeURIComponent(clean)}/property/CID,CanonicalSMILES,ConnectivitySMILES,IsomericSMILES,MolecularWeight,IUPACName/JSON`;
+    // Do NOT ask for CID here. PubChem rejects it as a property name and returns 400 for the
+    // whole request, which silently dropped every lookup through to the Cactus fallback -
+    // and Cactus has no density, IUPAC name or molecular weight. The CID comes back anyway.
+    const url = `https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/${encodeURIComponent(clean)}/property/ConnectivitySMILES,IsomericSMILES,MolecularWeight,IUPACName/JSON`;
     const res = await fetch(url);
     if (res.ok) {
       const data = await res.json();
@@ -116,7 +119,11 @@ export async function resolveChemicalNameToSmiles(
                     str.match(/^([0-9]+\.[0-9]+)$/);
                   if (m) {
                     const parsed = parseFloat(m[1]);
-                    if (parsed >= 0.4 && parsed <= 3.8) {
+                    // Floor 0.6: anything lower is a powder's bulk (tap) density, which counts the
+                    // air between the grains and is not the density of the solid itself.
+                    // Ceiling 6.0: covers dense reagents such as iodine (4.93 g/cm3), which the
+                    // old 3.8 ceiling silently threw away.
+                    if (parsed >= 0.6 && parsed <= 6.0) {
                       density = parsed;
                       break;
                     }

@@ -799,12 +799,11 @@ export function predictWellUv(
     });
 
     const molar = concMm / 1000;
-    const leftoverMolar = Math.max(0, concMm - limitingMm) / 1000;
     for (let i = 0; i < nWl; i++) {
       reactantAbs[i] += eps[i] * molar * pathlengthCm;
-      // At 100% conversion, excess starting material stays in the vial
-      productMixAbs[i] += eps[i] * leftoverMolar * pathlengthCm;
     }
+    // What is left of this reagent at 100% conversion is added once the products below say how
+    // much of it they actually eat.
   }
 
   // 2. Predicted reaction products, weighted by score.
@@ -818,11 +817,63 @@ export function predictWellUv(
     .slice(0, 3);
   const hasReactionPrediction = rawProducts.length > 0;
 
+  /**
+   * How much of each starting material one unit of a product consumes.
+   *
+   * `inventory` counts equivalents taken from the predictor's own substrate list, and that list is
+   * the VALID subset of what it was handed, so the same filter has to be repeated here or the
+   * indices point at the wrong reagent.
+   */
+  const engineSubs = (reactionPred?.substrates || []).filter(
+    (s) => s.valid && Number(s.equivalents) > 0
+  );
+  const concMmByCode = new Map<string, number>();
+  for (const sub of organicSubs) {
+    concMmByCode.set(sub.code, Math.max(0, Number(sub.concentrationMm) || 0));
+  }
+
+  const consumptionOf = (sp: { inventory?: number[] }): Array<{ code: string; units: number }> => {
+    const inv = sp.inventory;
+    if (!Array.isArray(inv)) return [];
+    const out: Array<{ code: string; units: number }> = [];
+    for (let i = 0; i < inv.length && i < engineSubs.length; i++) {
+      const units = Number(inv[i]) || 0;
+      const code = engineSubs[i].code;
+      if (units > 0 && concMmByCode.has(code)) out.push({ code, units });
+    }
+    return out;
+  };
+
+  /**
+   * The most of a product the well can hold, in mM: whichever reagent it is built from runs out
+   * first.
+   *
+   * This used to be the lowest concentration anywhere in the well, whatever it belonged to. A
+   * catalyst, or any other reagent the product is not built from, then capped the product at its
+   * own concentration: 5 mM of proline beside 50 mM substrates predicted a tenth of the product
+   * and asked for a tenth of the dilution, which puts a real sample far off scale.
+   */
+  const productCapMm = (sp: { inventory?: number[] }): number => {
+    let cap = Infinity;
+    for (const { code, units } of consumptionOf(sp)) {
+      cap = Math.min(cap, (concMmByCode.get(code) ?? 0) / units);
+    }
+    return Number.isFinite(cap) ? cap : limitingMm;
+  };
+
+  // Results cached before this existed, and any other source that drops `inventory`, carry no
+  // stoichiometry at all; those fall back to the old whole-well limiting concentration.
+  const stoichKnown = hasReactionPrediction && rawProducts.every((sp) => consumptionOf(sp).length > 0);
+  const consumedMmByCode = new Map<string, number>();
+
   if (hasReactionPrediction && limitingMm > 0) {
     const scoreSum = rawProducts.reduce((acc, sp) => acc + Math.max(0.05, sp.score), 0);
     rawProducts.forEach((sp, pIdx) => {
       const frac = Math.max(0.05, sp.score) / scoreSum;
-      const prodConcMm = limitingMm * frac;
+      const prodConcMm = (stoichKnown ? productCapMm(sp) : limitingMm) * frac;
+      for (const { code, units } of consumptionOf(sp)) {
+        consumedMmByCode.set(code, (consumedMmByCode.get(code) ?? 0) + prodConcMm * units);
+      }
       const profile = predictMoleculeUvProfile(rdkit, sp.smiles, { solvent: solvent.solvent, medium });
       const rawEps = synthesizeEpsilonSpectrum(profile.bands);
       const eps = epsilonScale === 1 ? rawEps : rawEps.map((v) => v * epsilonScale);
@@ -844,6 +895,18 @@ export function predictWellUv(
         productMixAbs[i] += contrib;
       }
     });
+
+    // Whatever the products did not eat is still in the vial at 100% conversion. A catalyst is
+    // eaten by nothing, so all of it stays, and an excess reagent keeps only its excess.
+    for (const sp of species) {
+      if (sp.role !== 'reagent') continue;
+      const consumed = stoichKnown ? consumedMmByCode.get(sp.code) ?? 0 : limitingMm;
+      const leftoverMolar = Math.max(0, sp.concMm - consumed) / 1000;
+      if (leftoverMolar <= 0) continue;
+      for (let i = 0; i < nWl; i++) {
+        productMixAbs[i] += sp.epsilonSpectrum[i] * leftoverMolar * pathlengthCm;
+      }
+    }
   } else {
     // No reaction products predicted — 100% mix equals starting materials
     for (let i = 0; i < nWl; i++) {

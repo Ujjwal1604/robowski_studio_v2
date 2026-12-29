@@ -454,5 +454,83 @@ describe('RDKit Chromophore & Beer-Lambert Plate UV-Vis Predictor', () => {
     );
     expect(manualAssigned[1]).toBe('x2');
   });
+
+  it('sizes predicted product on the reagents it is built from, so a catalyst no longer shrinks it', () => {
+    const base = exampleState();
+    const state: RunState = {
+      ...base,
+      reactionSolvent: 'Ethanol',
+      reagents: [
+        { ...base.reagents[0], code: 'A', name: 'Benzaldehyde', smiles: 'O=Cc1ccccc1' },
+        { ...base.reagents[1], code: 'B', name: 'Aniline', smiles: 'Nc1ccccc1' },
+        { ...base.reagents[2], code: 'C', name: 'Proline', smiles: 'OC(=O)C1CCCN1' },
+      ],
+    };
+
+    const mkRow = (concByCode: Record<string, number>): RunRow =>
+      ({
+        global_index: 0,
+        plate_number: 0,
+        container_id: 0,
+        solvent_volume: 500,
+        total_volume: 700,
+        recipe: Object.entries(concByCode)
+          .filter(([, mm]) => mm > 0)
+          .map(([code, mm]) => ({
+            code,
+            name: state.reagents.find((r) => r.code === code)!.name,
+            target_concentration: mm,
+            transfer_volume: 50,
+          })),
+      }) as unknown as RunRow;
+
+    const uvFor = (row: RunRow, mutate?: (pred: any) => any) => {
+      const ext = extractWellForPrediction(state, row);
+      const raw = predictWellReactions(rdkit, ext.substrates, ext.condition);
+      return predictWellUv(rdkit, state, row, 0, mutate ? mutate(raw) : raw, { pathlengthCm: 1.0 });
+    };
+
+    // Benzaldehyde + aniline, both at 50 mM, condense to ~50 mM of one imine
+    const plain = uvFor(mkRow({ A: 50, B: 50 }));
+    const imine = plain.species.find((s) => s.role === 'product');
+    expect(imine).toBeTruthy();
+    expect(imine!.concMm).toBeCloseTo(50, 1);
+
+    // A 5 mM catalyst is consumed by nothing, so it must not cap the imine (or the dilution) at 5 mM
+    const withCatalyst = uvFor(mkRow({ A: 50, B: 50, C: 5 }));
+    const catalystImine = withCatalyst.species.find(
+      (s) => s.role === 'product' && s.smiles === imine!.smiles
+    );
+    expect(catalystImine).toBeTruthy();
+    expect(catalystImine!.concMm).toBeCloseTo(imine!.concMm, 1);
+    expect(withCatalyst.recommendedDilution).toBe(plain.recommendedDilution);
+    // ...and the catalyst itself is still in the well, unconsumed
+    expect(withCatalyst.species.find((s) => s.code === 'C')!.concMm).toBe(5);
+
+    // The imine is still capped by a reagent it IS built from
+    const halfAldehyde = uvFor(mkRow({ A: 25, B: 50 }));
+    const cappedImine = halfAldehyde.species.find(
+      (s) => s.role === 'product' && s.smiles === imine!.smiles
+    )!;
+    expect(cappedImine.concMm).toBeLessThanOrEqual(25.01);
+    expect(cappedImine.concMm).toBeLessThan(imine!.concMm);
+
+    // Excess aniline is not consumed, so it still absorbs in the 100% conversion mixture
+    const excessAniline = uvFor(mkRow({ A: 50, B: 100 }));
+    const anilineBandIdx = UV_PRED_WAVELENGTHS.indexOf(290);
+    expect(excessAniline.productMixAbs[anilineBandIdx]).toBeGreaterThan(
+      plain.productMixAbs[anilineBandIdx] + 50
+    );
+
+    // Results that carry no `inventory` have no stoichiometry to go on and keep the old whole-well limit
+    const noInventory = uvFor(mkRow({ A: 50, B: 50, C: 5 }), (pred) => ({
+      ...pred,
+      species: pred.species.map((s: any) => ({ ...s, inventory: undefined })),
+    }));
+    const fallbackImine = noInventory.species.find(
+      (s) => s.role === 'product' && s.smiles === imine!.smiles
+    )!;
+    expect(fallbackImine.concMm).toBeCloseTo(5, 1);
+  });
 });
 

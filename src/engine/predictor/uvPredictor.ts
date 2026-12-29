@@ -1,16 +1,12 @@
-// Robowski Studio - RDKit Chromophore & Beer-Lambert Plate UV-Vis Prediction Engine
+// Robowski Studio - Beer-Lambert plate UV-Vis prediction.
+// The structure-to-band model it rests on lives in chromophores.ts.
 import { RunResult, RunRow, RunState } from '../../types';
-import { countSubstruct } from './molQueries';
+import { createSubstructCounter } from './molQueries';
+import { analyzeChromophores, type ChromophoreResult, type UvBand } from './chromophores';
 import { extractWellForPrediction } from './plateBridge';
 import { MediumMode, WellPredictionResult } from './types';
 
-export interface UvBand {
-  lambdaMaxNm: number;
-  epsilonMax: number; // M^-1 cm^-1
-  fwhmNm: number;
-  transition: 'pi-pi*' | 'n-pi*' | 'ct';
-  label: string;
-}
+export type { UvBand };
 
 export interface PredictedUvProfile {
   smiles: string;
@@ -213,7 +209,9 @@ export function predictMoleculeUvProfile(
     return fallbackHeuristicProfile(clean, solventInfo);
   }
 
-  const cacheKey = `${clean}|${solventInfo.polarity}|${medium}`;
+  // The solvent name matters, not just its polarity: the Woodward-Fieser solvent correction is
+  // tabulated per solvent.
+  const cacheKey = `${clean}|${solventInfo.solvent}|${solventInfo.polarity}|${medium}`;
   let map = profileCache.get(rdkit);
   if (!map) {
     map = new Map();
@@ -222,303 +220,23 @@ export function predictMoleculeUvProfile(
   const hit = map.get(cacheKey);
   if (hit) return hit;
 
-  const q = (sma: string) => countSubstruct(rdkit, clean, sma);
+  // The structure-to-band model lives in chromophores.ts. One parsed molecule is handed to it so
+  // the hundred-odd SMARTS the rule tables ask about cost one parse, not one each.
+  const counter = createSubstructCounter(rdkit, clean);
+  if (!counter) return fallbackHeuristicProfile(clean, solventInfo);
 
-  const aromAtoms = q('[a]');
-  const hasArom = aromAtoms >= 5;
-  const fusedBicyclic = q('[a]1[a][a][a]2[a]([a]1)[a][a][a][a]2'); // naphthalene/quinoline/quinoxaline
-  const fusedTricyclic = q('[a]1[a][a][a]2[a]([a]1)[a][a]3[a][a][a][a][a]3[a]2'); // anthracene/acridine/phenazine
-  const fused56 = q('[a]1[a][a][a]2[a]([a]1)[n,o,s,c][a][a]2'); // indole/benzimidazole/benzothiazole/benzofuran
-  const biaryl = q('[a]1[a][a][a][a][a]1-[a]2[a][a][a][a][a]2');
-
-  // Conjugated extended systems
-  const arylAzo = q('c-[NX2]=[NX2]-c');
-  const aliphAzo = q('[#6]-[NX2]=[NX2]-[#6]');
-  const stilbene = q('c-[CX3]=[CX3]-c');
-  const chalcone = q('c-[CX3]=[CX3]-[CX3](=O)-c');
-  const cinnamoyl = q('c-[CX3]=[CX3]-[CX3]=O');
-  const arylVinylCn = q('c-[CX3]=[CX3]-C#N');
-  const arylVinylNitro = q('c-[CX3]=[CX3]-[NX3+](=O)[O-]');
-  const arylImineAryl = q('c-[CX3]=[NX2]-c');
-  const arylHydrazone = q('c-[CX3]=[NX2]-[NX3]');
-  const arylImine = q('c-[CX3]=[NX2]-[#6]');
-  const arylKetoneAld = q('c-[CX3H1]=O') + q('c-[CX3](=O)-[#6]');
-  const arylEsterAcid = q('c-[CX3](=O)[OX2]');
-  const arylAmide = q('c-[CX3](=O)[NX3]');
-  const arylNitro = q('c-[NX3+](=O)[O-]');
-  const arylCyano = q('c-C#N');
-  const arylVinyl = q('c-[CX3]=[CX3]');
-  const arylAlkyne = q('c-[CX2]#[CX2]');
-
-  // Auxochromes on aromatic rings (EDGs)
-  const arylAmine = q('c-[NX3;H2,H1,H0;!$(N=O);!$(N-C=O);!$(N-S=O)]');
-  const arylAmideN = q('c-[NX3]-[CX3]=O'); // acetanilide-type
-  const arylPhenol = q('c-[OX2H1]');
-  const arylEther = q('c-[OX2][#6]');
-  const arylThio = q('c-[SX2]');
-  const arylHalo = q('c-[F,Cl,Br,I]');
-  const pyridineN = q('[nX2]1[c,n][c,n][c,n][c,n][c,n]1');
-  const hetero5 = q('[n,o,s]1[a][a][a][a]1');
-  const coumarinLike = q('O=c1ccc2ccccc2o1') + q('O=c1cc[nH,o]c2ccccc12');
-
-  // Non-aromatic conjugated & isolated chromophores
-  const conjEnone = q('[CX3]=[CX3]-[CX3]=O');
-  const conjDiene = q('[CX3]=[CX3]-[CX3]=[CX3]');
-  const conjTriene = q('[CX3]=[CX3]-[CX3]=[CX3]-[CX3]=[CX3]');
-  const enamineOrEnaminone = q('[NX3]-[CX3]=[CX3]-[CX3]=O');
-  const aliphImine = q('[#6]-[CX3]=[NX2]-[#6]');
-  const aliphAldKet = q('[CX4]-[CX3H1]=O') + q('[CX4]-[CX3](=O)-[CX4]');
-  const aliphNitro = q('[CX4]-[NX3+](=O)[O-]');
-  const aliphAcidEster = q('[CX4]-[CX3](=O)[OX2,NX3]');
-  const thiocarbonyl = q('[CX3]=[SX1]');
-
-  const edgStrength =
-    (arylAmine > 0 ? (medium === 'acid' ? 0.15 : 1.0) : 0) +
-    (arylPhenol > 0 ? (medium === 'base' ? 1.15 : 0.65) : 0) +
-    (arylEther > 0 ? 0.45 : 0) +
-    (arylAmideN > 0 ? 0.4 : 0) +
-    (arylThio > 0 ? 0.5 : 0);
-
-  const ewgStrength =
-    (arylNitro > 0 ? 1.0 : 0) +
-    (arylKetoneAld > 0 ? 0.7 : 0) +
-    (arylCyano > 0 ? 0.55 : 0) +
-    (arylEsterAcid > 0 ? 0.5 : 0) +
-    (arylImine > 0 || arylImineAryl > 0 ? 0.65 : 0);
-
-  const isPushPull = hasArom && edgStrength >= 0.45 && ewgStrength >= 0.5;
-  const solvPiShift = solventInfo.polarity === 'protic' ? 4 : solventInfo.polarity === 'aprotic-polar' ? 2 : -2;
-  const solvNShift = solventInfo.polarity === 'protic' ? -8 : solventInfo.polarity === 'aprotic-polar' ? -3 : 3;
-
-  const bands: UvBand[] = [];
-  const notes: string[] = [];
-  let chromophoreClass = 'Aliphatic / UV-silent';
-
-  // Priority classification of primary π-system + additive auxochrome/push-pull shifts
-  if (arylAzo > 0) {
-    chromophoreClass = isPushPull ? 'Push–pull azobenzene dye' : 'Azobenzene / aryl azo';
-    const ctShift = Math.round(edgStrength * 65 + ewgStrength * 22);
-    bands.push({
-      lambdaMaxNm: 320 + ctShift + solvPiShift,
-      epsilonMax: Math.round(19000 + edgStrength * 9000),
-      fwhmNm: 58,
-      transition: isPushPull ? 'ct' : 'pi-pi*',
-      label: isPushPull ? 'Azo CT π→π*' : 'Azo π→π*',
+  let analysis: ChromophoreResult;
+  try {
+    analysis = analyzeChromophores(counter.count, {
+      solventName: solventInfo.solvent,
+      polarity: solventInfo.polarity,
+      medium,
     });
-    bands.push({
-      lambdaMaxNm: 440 + Math.round(edgStrength * 20) + solvNShift,
-      epsilonMax: 900,
-      fwhmNm: 62,
-      transition: 'n-pi*',
-      label: 'Azo n→π*',
-    });
-    bands.push({ lambdaMaxNm: 230, epsilonMax: 11000, fwhmNm: 28, transition: 'pi-pi*', label: 'Phenyl E2' });
-  } else if (fusedTricyclic > 0) {
-    chromophoreClass = 'Fused tricyclic polyaromatic (anthracene/acridine-type)';
-    const shift = Math.round(edgStrength * 22 + ewgStrength * 18);
-    bands.push({ lambdaMaxNm: 254 + Math.round(shift * 0.4), epsilonMax: 45000, fwhmNm: 26, transition: 'pi-pi*', label: 'Polyaromatic S2' });
-    bands.push({ lambdaMaxNm: 368 + shift + solvPiShift, epsilonMax: 8500, fwhmNm: 46, transition: 'pi-pi*', label: 'Polyaromatic S1' });
-  } else if (chalcone > 0) {
-    chromophoreClass = isPushPull ? 'Push–pull chalcone / diaryl enone' : 'Chalcone (Ar–CH=CH–CO–Ar)';
-    const shift = Math.round(edgStrength * 45 + (medium === 'acid' ? 18 : 0));
-    bands.push({ lambdaMaxNm: 232, epsilonMax: 11000, fwhmNm: 30, transition: 'pi-pi*', label: 'Aryl π→π*' });
-    bands.push({
-      lambdaMaxNm: 312 + shift + solvPiShift,
-      epsilonMax: 22000,
-      fwhmNm: 50,
-      transition: isPushPull ? 'ct' : 'pi-pi*',
-      label: 'Chalcone conjugated band',
-    });
-  } else if (arylVinylNitro > 0) {
-    chromophoreClass = 'β-Nitrostyrene / conjugated nitroalkene';
-    const shift = Math.round(edgStrength * 52);
-    bands.push({ lambdaMaxNm: 230, epsilonMax: 9500, fwhmNm: 28, transition: 'pi-pi*', label: 'Aryl π→π*' });
-    bands.push({
-      lambdaMaxNm: 312 + shift + solvPiShift,
-      epsilonMax: 17500,
-      fwhmNm: 48,
-      transition: 'ct',
-      label: 'Nitrostyrene CT band',
-    });
-  } else if (cinnamoyl > 0 || arylVinylCn > 0) {
-    chromophoreClass = cinnamoyl > 0 ? 'Cinnamoyl / aryl enone' : 'Cinnamonitrile / aryl vinyl nitrile';
-    const shift = Math.round(edgStrength * 42);
-    bands.push({ lambdaMaxNm: 222, epsilonMax: 11000, fwhmNm: 26, transition: 'pi-pi*', label: 'Aryl E2' });
-    bands.push({
-      lambdaMaxNm: 286 + shift + solvPiShift,
-      epsilonMax: 21000,
-      fwhmNm: 44,
-      transition: isPushPull ? 'ct' : 'pi-pi*',
-      label: 'Conjugated π→π*',
-    });
-  } else if (stilbene > 0) {
-    chromophoreClass = isPushPull ? 'Push–pull stilbene' : 'Stilbene / diaryl alkene';
-    const shift = Math.round(edgStrength * 38 + ewgStrength * 30);
-    bands.push({ lambdaMaxNm: 228, epsilonMax: 14000, fwhmNm: 28, transition: 'pi-pi*', label: 'Aryl E2' });
-    bands.push({
-      lambdaMaxNm: 305 + shift + solvPiShift,
-      epsilonMax: 25000,
-      fwhmNm: 46,
-      transition: isPushPull ? 'ct' : 'pi-pi*',
-      label: 'Stilbene π→π*',
-    });
-  } else if (arylImineAryl > 0 || arylHydrazone > 0) {
-    chromophoreClass =
-      arylHydrazone > 0 ? 'Aryl hydrazone (Ar–CH=N–N)' : 'Diaryl Schiff base / imine (Ar–CH=N–Ar)';
-    const acidShift = medium === 'acid' ? 24 : 0;
-    const shift = Math.round(edgStrength * 36 + ewgStrength * 20 + acidShift);
-    bands.push({ lambdaMaxNm: 248 + Math.round(shift * 0.25), epsilonMax: 13500, fwhmNm: 34, transition: 'pi-pi*', label: 'Imine K-band' });
-    bands.push({
-      lambdaMaxNm: 315 + shift + solvPiShift,
-      epsilonMax: 14500,
-      fwhmNm: 48,
-      transition: isPushPull || acidShift > 0 ? 'ct' : 'pi-pi*',
-      label: acidShift > 0 ? 'Protonated iminium band' : 'Conjugated C=N π→π*',
-    });
-    if (acidShift > 0) notes.push('Acidic medium protonates C=N, red-shifting the main absorption band.');
-  } else if (arylImine > 0) {
-    chromophoreClass = 'Aryl imine (Ar–CH=N–R)';
-    const acidShift = medium === 'acid' ? 18 : 0;
-    const shift = Math.round(edgStrength * 30 + acidShift);
-    bands.push({ lambdaMaxNm: 248 + shift + solvPiShift, epsilonMax: 15000, fwhmNm: 34, transition: 'pi-pi*', label: 'Aryl imine π→π*' });
-    bands.push({ lambdaMaxNm: 286 + Math.round(shift * 0.8), epsilonMax: 2800, fwhmNm: 36, transition: 'pi-pi*', label: 'B-band' });
-  } else if (coumarinLike > 0) {
-    chromophoreClass = 'Coumarin / quinolone heterocycle';
-    const shift = Math.round(edgStrength * 45);
-    bands.push({ lambdaMaxNm: 276, epsilonMax: 11000, fwhmNm: 30, transition: 'pi-pi*', label: 'Benzopyrone π→π*' });
-    bands.push({ lambdaMaxNm: 318 + shift + solvPiShift, epsilonMax: 10500, fwhmNm: 44, transition: isPushPull ? 'ct' : 'pi-pi*', label: 'Coumarin S1' });
-  } else if (fusedBicyclic > 0) {
-    chromophoreClass = pyridineN > 0 ? 'Quinoline / bicyclic N-heterocycle' : 'Naphthalene / fused bicyclic aromatic';
-    const shift = Math.round(edgStrength * 28 + ewgStrength * 24);
-    bands.push({ lambdaMaxNm: 224 + Math.round(shift * 0.3), epsilonMax: 42000, fwhmNm: 22, transition: 'pi-pi*', label: 'Bicyclic Bb band' });
-    bands.push({ lambdaMaxNm: 282 + Math.round(shift * 0.6) + solvPiShift, epsilonMax: 6800, fwhmNm: 36, transition: 'pi-pi*', label: 'Bicyclic La band' });
-    bands.push({ lambdaMaxNm: 314 + shift + solvPiShift, epsilonMax: 3200, fwhmNm: 38, transition: 'pi-pi*', label: 'Bicyclic Lb band' });
-  } else if (fused56 > 0) {
-    chromophoreClass = 'Indole / benzazole (5,6-fused heterocycle)';
-    const shift = Math.round(edgStrength * 18 + ewgStrength * 22);
-    bands.push({ lambdaMaxNm: 222 + Math.round(shift * 0.3), epsilonMax: 28000, fwhmNm: 24, transition: 'pi-pi*', label: 'Indole/benzazole S2' });
-    bands.push({ lambdaMaxNm: 280 + shift + solvPiShift, epsilonMax: 6500, fwhmNm: 34, transition: 'pi-pi*', label: 'Indole/benzazole S1' });
-  } else if (arylNitro > 0) {
-    chromophoreClass = isPushPull
-      ? medium === 'base' && arylPhenol > 0
-        ? 'Nitrophenolate (base-shifted push–pull)'
-        : 'Push–pull nitroarene (nitroaniline / nitrophenol)'
-      : 'Nitroarene';
-    const basePhenolShift = medium === 'base' && arylPhenol > 0 ? 55 : 0;
-    const ctShift = Math.round(edgStrength * 62 + basePhenolShift);
-    bands.push({ lambdaMaxNm: 228, epsilonMax: 8500, fwhmNm: 28, transition: 'pi-pi*', label: 'Aryl E2' });
-    bands.push({
-      lambdaMaxNm: 266 + ctShift + solvPiShift,
-      epsilonMax: Math.round(8800 + (isPushPull ? 5500 : 0) + (basePhenolShift > 0 ? 4500 : 0)),
-      fwhmNm: isPushPull ? 54 : 40,
-      transition: isPushPull ? 'ct' : 'pi-pi*',
-      label: isPushPull ? 'Nitro push–pull CT' : 'Nitroarene π→π*',
-    });
-    if (basePhenolShift > 0) notes.push('Basic medium deprotonates nitrophenol, strongly red-shifting to ~395–405 nm (bright yellow).');
-  } else if (biaryl > 0) {
-    chromophoreClass = 'Biaryl / biphenyl system';
-    const shift = Math.round(edgStrength * 26 + ewgStrength * 24);
-    bands.push({ lambdaMaxNm: 254 + shift + solvPiShift, epsilonMax: 16500, fwhmNm: 38, transition: isPushPull ? 'ct' : 'pi-pi*', label: 'Biaryl conjugation band' });
-    if (isPushPull) {
-      bands.push({ lambdaMaxNm: 312 + Math.round(shift * 0.5) + solvPiShift, epsilonMax: 9000, fwhmNm: 46, transition: 'ct', label: 'Biaryl CT band' });
-    }
-  } else if (arylKetoneAld > 0) {
-    // Scott's empirical rules for aryl carbonyls
-    chromophoreClass = isPushPull ? 'Donor-substituted aryl carbonyl' : 'Aryl aldehyde / ketone';
-    const shift = Math.round(edgStrength * 44 + arylHalo * 6);
-    bands.push({
-      lambdaMaxNm: 246 + shift + solvPiShift,
-      epsilonMax: Math.round(13000 + edgStrength * 4500),
-      fwhmNm: 32,
-      transition: isPushPull ? 'ct' : 'pi-pi*',
-      label: 'Aryl C=O K-band',
-    });
-    bands.push({ lambdaMaxNm: 282 + Math.round(shift * 0.65), epsilonMax: 1600, fwhmNm: 34, transition: 'pi-pi*', label: 'B-band' });
-    bands.push({ lambdaMaxNm: 325 + solvNShift, epsilonMax: 65, fwhmNm: 40, transition: 'n-pi*', label: 'Carbonyl n→π*' });
-  } else if (arylEsterAcid > 0 || arylAmide > 0 || arylCyano > 0) {
-    chromophoreClass =
-      arylAmide > 0 ? 'Benzamide / aryl amide' : arylCyano > 0 ? 'Benzonitrile' : 'Benzoate / benzoic acid';
-    const shift = Math.round(edgStrength * 34 + arylHalo * 5);
-    bands.push({ lambdaMaxNm: 228 + shift + solvPiShift, epsilonMax: 12000, fwhmNm: 28, transition: 'pi-pi*', label: 'Aryl K-band' });
-    bands.push({ lambdaMaxNm: 274 + Math.round(shift * 0.6), epsilonMax: 1200, fwhmNm: 30, transition: 'pi-pi*', label: 'Aryl B-band' });
-  } else if (arylVinyl > 0 || arylAlkyne > 0) {
-    chromophoreClass = arylAlkyne > 0 ? 'Aryl alkyne' : 'Styrene / aryl alkene';
-    const shift = Math.round(edgStrength * 26);
-    bands.push({ lambdaMaxNm: 248 + shift + solvPiShift, epsilonMax: 14500, fwhmNm: 32, transition: 'pi-pi*', label: 'Conjugated aryl π→π*' });
-    bands.push({ lambdaMaxNm: 286 + Math.round(shift * 0.5), epsilonMax: 1100, fwhmNm: 30, transition: 'pi-pi*', label: 'B-band' });
-  } else if (hasArom && pyridineN > 0) {
-    chromophoreClass = 'Pyridine / 6-membered N-heteroarene';
-    const shift = Math.round(edgStrength * 28 + (medium === 'acid' ? 6 : 0));
-    bands.push({ lambdaMaxNm: 256 + shift + solvPiShift, epsilonMax: 3600 + Math.round(edgStrength * 4500), fwhmNm: 28, transition: 'pi-pi*', label: 'Heteroarene π→π*' });
-  } else if (hasArom && hetero5 > 0) {
-    chromophoreClass = '5-membered heteroaromatic (thiophene/furan/pyrrole/azole)';
-    const shift = Math.round(edgStrength * 20);
-    bands.push({ lambdaMaxNm: 232 + shift + solvPiShift, epsilonMax: 6500, fwhmNm: 28, transition: 'pi-pi*', label: 'Heteroarene π→π*' });
-  } else if (hasArom) {
-    // Substituted benzene (aniline / phenol / ether / simple arene)
-    if (arylAmine > 0 && medium !== 'acid') {
-      chromophoreClass = 'Aniline / arylamine';
-      bands.push({ lambdaMaxNm: 236 + solvPiShift, epsilonMax: 8800, fwhmNm: 26, transition: 'pi-pi*', label: 'Aniline E2' });
-      bands.push({ lambdaMaxNm: 286 + solvPiShift, epsilonMax: 1850, fwhmNm: 30, transition: 'pi-pi*', label: 'Aniline B-band' });
-    } else if (arylAmine > 0 && medium === 'acid') {
-      chromophoreClass = 'Anilinium (protonated in acid)';
-      bands.push({ lambdaMaxNm: 206, epsilonMax: 7200, fwhmNm: 22, transition: 'pi-pi*', label: 'Anilinium E2' });
-      bands.push({ lambdaMaxNm: 254, epsilonMax: 240, fwhmNm: 24, transition: 'pi-pi*', label: 'Anilinium B-band' });
-      notes.push('Protonation of aniline lone pair removes conjugation (blue-shifts from ~286 nm to ~254 nm).');
-    } else if (arylPhenol > 0 || arylEther > 0) {
-      const phenolate = medium === 'base' && arylPhenol > 0;
-      chromophoreClass = phenolate ? 'Phenolate anion (base-shifted)' : arylPhenol > 0 ? 'Phenol' : 'Anisole / aryl ether';
-      bands.push({ lambdaMaxNm: (phenolate ? 235 : 218) + solvPiShift, epsilonMax: phenolate ? 9400 : 6500, fwhmNm: 24, transition: 'pi-pi*', label: 'Phenol E2' });
-      bands.push({ lambdaMaxNm: (phenolate ? 288 : 272) + solvPiShift, epsilonMax: phenolate ? 2600 : 1650, fwhmNm: 28, transition: 'pi-pi*', label: 'Phenol B-band' });
-      if (phenolate) notes.push('Basic medium forms phenolate anion, red-shifting B-band from ~272 nm to ~288 nm.');
-    } else if (arylAmideN > 0) {
-      chromophoreClass = 'Acetanilide / N-aryl amide';
-      bands.push({ lambdaMaxNm: 242 + solvPiShift, epsilonMax: 13500, fwhmNm: 28, transition: 'pi-pi*', label: 'Acetanilide π→π*' });
-      bands.push({ lambdaMaxNm: 280, epsilonMax: 750, fwhmNm: 26, transition: 'pi-pi*', label: 'B-band' });
-    } else {
-      chromophoreClass = 'Simple benzene / alkylarene';
-      const haloShift = Math.min(12, arylHalo * 4);
-      bands.push({ lambdaMaxNm: 208 + haloShift, epsilonMax: 7400, fwhmNm: 22, transition: 'pi-pi*', label: 'Benzene E2' });
-      bands.push({ lambdaMaxNm: 256 + haloShift, epsilonMax: 260, fwhmNm: 24, transition: 'pi-pi*', label: 'Benzene B-band' });
-    }
-  } else if (enamineOrEnaminone > 0) {
-    chromophoreClass = 'Enaminone (N–C=C–C=O)';
-    bands.push({ lambdaMaxNm: 292 + solvPiShift, epsilonMax: 18000, fwhmNm: 42, transition: 'ct', label: 'Enaminone push–pull' });
-  } else if (conjEnone > 0) {
-    chromophoreClass = 'Conjugated enone / enal';
-    const extraDb = Math.max(0, conjDiene - 1) * 30;
-    bands.push({ lambdaMaxNm: 224 + extraDb + solvPiShift, epsilonMax: 12000 + extraDb * 120, fwhmNm: 32, transition: 'pi-pi*', label: 'Enone π→π*' });
-    bands.push({ lambdaMaxNm: 315 + Math.round(extraDb * 0.5) + solvNShift, epsilonMax: 70, fwhmNm: 42, transition: 'n-pi*', label: 'Enone n→π*' });
-  } else if (conjTriene > 0) {
-    chromophoreClass = 'Conjugated triene / polyene';
-    bands.push({ lambdaMaxNm: 268 + solvPiShift, epsilonMax: 32000, fwhmNm: 36, transition: 'pi-pi*', label: 'Triene π→π*' });
-  } else if (conjDiene > 0) {
-    chromophoreClass = 'Conjugated diene';
-    bands.push({ lambdaMaxNm: 226 + solvPiShift, epsilonMax: 18500, fwhmNm: 28, transition: 'pi-pi*', label: 'Diene π→π*' });
-  } else if (thiocarbonyl > 0) {
-    chromophoreClass = 'Thiocarbonyl (C=S)';
-    bands.push({ lambdaMaxNm: 245, epsilonMax: 11000, fwhmNm: 30, transition: 'pi-pi*', label: 'C=S π→π*' });
-    bands.push({ lambdaMaxNm: 335 + solvNShift, epsilonMax: 120, fwhmNm: 44, transition: 'n-pi*', label: 'C=S n→π*' });
-  } else if (aliphAzo > 0) {
-    chromophoreClass = 'Aliphatic azo';
-    bands.push({ lambdaMaxNm: 350 + solvNShift, epsilonMax: 25, fwhmNm: 45, transition: 'n-pi*', label: 'Azo n→π*' });
-  } else if (aliphImine > 0) {
-    chromophoreClass = 'Aliphatic imine';
-    bands.push({ lambdaMaxNm: 235, epsilonMax: 160, fwhmNm: 30, transition: 'n-pi*', label: 'C=N n→π*' });
-  } else if (aliphAldKet > 0) {
-    chromophoreClass = 'Aliphatic aldehyde / ketone (weak n→π*)';
-    bands.push({ lambdaMaxNm: 278 + solvNShift, epsilonMax: 22, fwhmNm: 38, transition: 'n-pi*', label: 'Carbonyl n→π*' });
-    notes.push('Very weak UV absorption (ε ≈ 20 M⁻¹cm⁻¹) — mostly UV-transparent unless high concentration.');
-  } else if (aliphNitro > 0) {
-    chromophoreClass = 'Nitroalkane (weak)';
-    bands.push({ lambdaMaxNm: 275, epsilonMax: 25, fwhmNm: 38, transition: 'n-pi*', label: 'Nitro n→π*' });
-  } else if (aliphAcidEster > 0) {
-    chromophoreClass = 'Aliphatic acid / ester / amide (far-UV only)';
-    bands.push({ lambdaMaxNm: 208, epsilonMax: 65, fwhmNm: 22, transition: 'n-pi*', label: 'Carboxyl n→π*' });
-    notes.push('No useful UV chromophore above 225 nm.');
-  } else {
-    notes.push('No conjugated UV-Vis chromophore above 210 nm (UV-silent).');
+  } finally {
+    counter.dispose();
   }
+
+  const { bands, notes, chromophoreClass } = analysis;
 
   // Clamp wavelengths sensibly
   const cleanBands = bands.map((b) => ({
@@ -527,8 +245,15 @@ export function predictMoleculeUvProfile(
     epsilonMax: Math.max(0, Math.round(b.epsilonMax)),
   }));
 
-  // Pick the most diagnostically prominent band (prefer longest-wavelength band with ε >= 400, else strongest)
-  const significant = cleanBands.filter((b) => b.epsilonMax >= 400);
+  // Pick the most diagnostically prominent band: the longest-wavelength band that actually carries
+  // intensity, else the strongest. A band must clear ε 400 AND a quarter of the strongest band to
+  // count, because a weak shoulder is not the band you would monitor — without the relative test,
+  // benzaldehyde's ε 1600 shoulder at 280 nm outranks its ε 13000 K-band at 250 nm, and
+  // azobenzene's forbidden n→π* at 443 nm (ε 500) outranks the π→π* at 320 nm (ε 21000).
+  const strongestEpsilon = cleanBands.reduce((m, b) => Math.max(m, b.epsilonMax), 0);
+  const significant = cleanBands.filter(
+    (b) => b.epsilonMax >= 400 && b.epsilonMax >= strongestEpsilon * 0.25
+  );
   const primary = significant.length
     ? [...significant].sort((a, b) => b.lambdaMaxNm - a.lambdaMaxNm)[0]
     : cleanBands.length

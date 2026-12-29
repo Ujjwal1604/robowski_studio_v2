@@ -515,11 +515,13 @@ describe('RDKit Chromophore & Beer-Lambert Plate UV-Vis Predictor', () => {
     expect(cappedImine.concMm).toBeLessThanOrEqual(25.01);
     expect(cappedImine.concMm).toBeLessThan(imine!.concMm);
 
-    // Excess aniline is not consumed, so it still absorbs in the 100% conversion mixture
+    // Excess aniline is not consumed, so it still absorbs in the 100% conversion mixture.
+    // Read it on aniline's own B-band at 280 nm, where 50 mM of leftover at ε 1430 is worth
+    // about 70 AU over the stoichiometric case.
     const excessAniline = uvFor(mkRow({ A: 50, B: 100 }));
-    const anilineBandIdx = UV_PRED_WAVELENGTHS.indexOf(290);
+    const anilineBandIdx = UV_PRED_WAVELENGTHS.indexOf(280);
     expect(excessAniline.productMixAbs[anilineBandIdx]).toBeGreaterThan(
-      plain.productMixAbs[anilineBandIdx] + 50
+      plain.productMixAbs[anilineBandIdx] + 40
     );
 
     // Results that carry no `inventory` have no stoichiometry to go on and keep the old whole-well limit

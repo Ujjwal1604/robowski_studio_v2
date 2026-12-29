@@ -40,6 +40,67 @@ export function countSubstruct(rdkit: any, smiles: string, smarts: string): numb
   }
 }
 
+/** Number of distinct matches of a SMARTS pattern against one molecule (0 on any failure). */
+export type SmartsCounter = (smarts: string) => number;
+
+export interface SubstructCounter {
+  count: SmartsCounter;
+  dispose: () => void;
+}
+
+/**
+ * Holds one parsed molecule so many SMARTS can be run against it.
+ *
+ * `countSubstruct` re-parses the SMILES on every call, which is fine for a handful of patterns and
+ * wasteful for the hundred-odd the chromophore model asks about one molecule. Results are memoized
+ * per pattern as well, since the rule tables ask the same question from several branches.
+ */
+export function createSubstructCounter(rdkit: any, smiles: string): SubstructCounter | null {
+  if (!rdkit || typeof rdkit.get_mol !== 'function') return null;
+  let mol: any = null;
+  try {
+    mol = rdkit.get_mol(smiles);
+    if (!mol || !mol.is_valid()) {
+      try {
+        mol?.delete?.();
+      } catch {}
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  const memo = new Map<string, number>();
+  let disposed = false;
+
+  return {
+    count: (smarts: string): number => {
+      if (disposed) return 0;
+      const hit = memo.get(smarts);
+      if (hit !== undefined) return hit;
+      let n = 0;
+      const q = getQmol(rdkit, smarts);
+      if (q) {
+        try {
+          const arr = JSON.parse(mol.get_substruct_matches(q) || '[]');
+          n = Array.isArray(arr) ? arr.length : 0;
+        } catch {
+          n = 0;
+        }
+      }
+      memo.set(smarts, n);
+      return n;
+    },
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      try {
+        mol?.delete?.();
+      } catch {}
+    },
+  };
+}
+
 /** Element counts from a Hill-style formula such as C13H11N or C27H22N6O. */
 export function parseFormula(formula: string): Record<string, number> {
   const out: Record<string, number> = {};

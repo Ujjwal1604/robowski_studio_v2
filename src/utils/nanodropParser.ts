@@ -370,11 +370,21 @@ function finalizeDataset(
     .map(([name]) => name);
 
   const seenPerName = new Map<string, number>();
+  // Ids are built per source file, not from the position in the list, so that appending a second
+  // file leaves the first file's ids untouched. They are what the viewer remembers as the blank,
+  // the shown curves and the reference slots; an id that moves when another file is added silently
+  // clears all of that.
+  const seenPerSource = new Map<string, number>();
+  const usedIds = new Set<string>();
   let removedCount = 0;
 
-  const spectra: ParsedSpectrum[] = rawSamples.map((s, idx) => {
+  const spectra: ParsedSpectrum[] = rawSamples.map((s) => {
     const seen = (seenPerName.get(s.name) || 0) + 1;
     seenPerName.set(s.name, seen);
+    const source = s.sourceFile || fileName;
+    const sourceKey = `${source}\u0000${s.name}`;
+    const occurrence = (seenPerSource.get(sourceKey) || 0) + 1;
+    seenPerSource.set(sourceKey, occurrence);
     const isDuplicate = (counts.get(s.name) || 0) > 1;
     const isMarkedRemove = s.name.toLowerCase().includes('remove');
     if (isMarkedRemove) removedCount += 1;
@@ -389,8 +399,13 @@ function finalizeDataset(
       return interpolateOnGrid(ownWls, ownVals, wl);
     });
 
+    // The same file added twice would otherwise produce the same ids twice.
+    let id = `sp|${source}|${s.name}|${occurrence}`;
+    while (usedIds.has(id)) id += '~';
+    usedIds.add(id);
+
     return {
-      id: `sp_${idx}_${displayName}`,
+      id,
       name: displayName,
       originalName: s.name,
       isMarkedRemove,

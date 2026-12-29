@@ -316,14 +316,43 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
       setProbeWl1(p1);
       setProbeWl2(p2);
     } else {
-      // On merge, show newly added spectra alongside existing visible ones
+      // Appending. Everything already chosen stays chosen: the point of adding a file is to put
+      // more curves beside the ones being looked at, not to start the analysis again. Only a
+      // choice the merge actually dropped is cleared.
+      const nextIds = new Set(next.spectra.map((s) => s.id));
       const existingIds = new Set(dataset?.spectra.map((s) => s.id) || []);
       const newlyAdded = next.spectra.filter((s) => !existingIds.has(s.id) && !s.isMarkedRemove);
-      setVisibleIds((prev) => Array.from(new Set([...prev, ...newlyAdded.slice(0, 8).map((s) => s.id)])));
+      setVisibleIds((prev) =>
+        Array.from(
+          new Set([
+            ...prev.filter((id) => nextIds.has(id)),
+            ...newlyAdded.slice(0, 8).map((s) => s.id),
+          ])
+        )
+      );
+      // Files measured over different ranges merge onto the overlap, which can leave the
+      // displayed window hanging outside the grid.
+      setMinNm((v) => Math.min(Math.max(v, wlMin), wlMax));
+      setMaxNm((v) => Math.max(Math.min(v, wlMax), wlMin));
+      setBlankId((prev) => {
+        if (prev && nextIds.has(prev)) return prev;
+        const autoBlank = next.spectra.find(
+          (sp) => !sp.isMarkedRemove && /\b(blank|blnk|solvent|background)\b/i.test(sp.originalName)
+        );
+        return autoBlank ? autoBlank.id : '';
+      });
+      setTargetSampleId((prev) =>
+        prev && nextIds.has(prev) ? prev : newlyAdded[newlyAdded.length - 1]?.id || ''
+      );
+      setRefSlots((prev) =>
+        prev.map((slot) =>
+          slot.spectrumId && !nextIds.has(slot.spectrumId) ? { ...slot, spectrumId: '' } : slot
+        )
+      );
     }
     onToast?.(
       mode === 'merge'
-        ? `Merged ${parsed.spectra.length} spectra (${next.spectra.length} total)`
+        ? `Added ${parsed.spectra.length} spectra from ${parsed.fileName} \u2014 ${next.spectra.length} now loaded`
         : `Loaded ${next.spectra.length} UV-Vis spectra from ${parsed.fileName}`
     );
   };
@@ -332,8 +361,11 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
     if (!files || files.length === 0) return;
     const list = Array.from(files);
     try {
-      let combined: ParsedNanoDropDataset | null = mode === 'merge' ? dataset : null;
-      let totalLoaded = 0;
+      // Several files picked at once are joined into one incoming dataset first. Whether that
+      // lands beside what is already loaded or takes its place is then a single decision, made
+      // in applyLoadedDataset, which is the only place that knows how to carry the blank, the
+      // shown curves and the reference slots across the join.
+      let incoming: ParsedNanoDropDataset | null = null;
       for (const file of list) {
         if (file.size > 25 * 1024 * 1024) {
           setParseError(`${file.name} is larger than 25 MB. Please upload a standard NanoDrop XML or CSV/TSV file.`);
@@ -341,16 +373,10 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
         }
         const text = await file.text();
         const parsed = parseNanoDropFile(file.name, text);
-        totalLoaded += parsed.spectra.length;
-        combined = combined ? mergeNanoDropDatasets(combined, parsed) : parsed;
+        incoming = incoming ? mergeNanoDropDatasets(incoming, parsed) : parsed;
       }
-      if (!combined) return;
-      if (list.length > 1 || mode === 'merge') {
-        applyLoadedDataset(combined, mode === 'merge' ? 'replace' : 'replace');
-        onToast?.(`Loaded ${totalLoaded} spectra from ${list.length} file${list.length === 1 ? '' : 's'}`);
-      } else {
-        applyLoadedDataset(combined, 'replace');
-      }
+      if (!incoming) return;
+      applyLoadedDataset(incoming, mode === 'merge' && dataset ? 'merge' : 'replace');
     } catch (err: any) {
       setParseError(err?.message || 'Could not read NanoDrop file.');
     }
@@ -1503,11 +1529,11 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
                         : `● All ${qcSummary.ok} QC clean`}
                     </span>
                     <span aria-hidden="true">·</span>
-                    <span>Drop another file to merge references or plates</span>
+                    <span>Drop more files here to add them to this set</span>
                   </>
                 ) : (
                   <span>
-                    Parses SpreadsheetML XML, CSV, and Thermo TSV exports locally in your browser. Select multiple files to merge standards with reaction plates.
+                    Parses SpreadsheetML XML, CSV, and Thermo TSV exports locally in your browser. Pick several files at once, or keep adding them one at a time.
                   </span>
                 )}
               </div>
@@ -1536,25 +1562,30 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
                   e.target.value = '';
                 }}
               />
-              <button
-                type="button"
-                className="btn sm pri"
-                onClick={() => fileInputRef.current?.click()}
-              >
-                {dataset ? 'Open New File' : 'Choose UV-Vis File'}
-              </button>
               {dataset && (
                 <button
                   type="button"
-                  className="btn sm"
+                  className="btn sm pri"
                   onClick={() => mergeInputRef.current?.click()}
                   style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                  title="Append another XML or CSV file onto the same wavelength grid (e.g., pure standards + reaction plate)"
+                  title="Add more XML or CSV files to the ones already loaded, on the same wavelength grid. Nothing already loaded is lost, and the blank, the shown curves and the reference slots stay as they are."
                 >
                   <Plus size={13} />
-                  <span>Merge File</span>
+                  <span>Add Files</span>
                 </button>
               )}
+              <button
+                type="button"
+                className={dataset ? 'btn sm' : 'btn sm pri'}
+                onClick={() => fileInputRef.current?.click()}
+                title={
+                  dataset
+                    ? 'Clear everything loaded and start again from the files you pick'
+                    : undefined
+                }
+              >
+                {dataset ? 'Start Over' : 'Choose UV-Vis File'}
+              </button>
               {!dataset && (
                 <button
                   type="button"

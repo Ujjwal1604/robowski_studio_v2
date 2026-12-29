@@ -48,6 +48,60 @@ describe('nanodropParser UV-Vis analysis engine', () => {
     expect(valueAtWavelength(merged.wavelengths, merged.spectra[1].values, 240)).toBeCloseTo(0.6, 5);
   });
 
+  it('keeps the first file\'s spectrum ids unchanged when a second file is appended', () => {
+    // Two runs off the same instrument, so the sample names repeat. The viewer remembers the
+    // blank, the shown curves and the reference slots by id; if appending renumbers the ids
+    // already on screen, every one of those choices is silently lost.
+    const run1 = ['wavelength,Blank,Sample_1', '220,0.01,0.40', '260,0.01,0.90', '300,0.01,0.20'].join('\n');
+    const run2 = ['wavelength,Blank,Sample_1', '220,0.02,0.55', '260,0.02,0.80', '300,0.02,0.15'].join('\n');
+
+    const a = parseNanoDropFile('run1.csv', run1);
+    const b = parseNanoDropFile('run2.csv', run2);
+    const idsBefore = a.spectra.map((sp) => sp.id);
+
+    const merged = mergeNanoDropDatasets(a, b);
+
+    expect(merged.spectra).toHaveLength(4);
+    expect(merged.spectra.slice(0, 2).map((sp) => sp.id)).toEqual(idsBefore);
+    expect(new Set(merged.spectra.map((sp) => sp.id)).size).toBe(4);
+    // Repeated names are still numbered for the eye, which is a display matter only.
+    expect(merged.spectra.map((sp) => sp.name)).toEqual([
+      'Blank (#1)',
+      'Sample_1 (#1)',
+      'Blank (#2)',
+      'Sample_1 (#2)',
+    ]);
+    // The data each id points at is still that file's data.
+    expect(valueAtWavelength(merged.wavelengths, merged.spectra[1].values, 260)).toBeCloseTo(0.9, 5);
+    expect(valueAtWavelength(merged.wavelengths, merged.spectra[3].values, 260)).toBeCloseTo(0.8, 5);
+  });
+
+  it('holds ids steady across a third appended file', () => {
+    const mk = (name: string, v: number) =>
+      parseNanoDropFile(name, ['wavelength,Sample_1', `220,${v}`, `260,${v}`, `300,${v}`].join('\n'));
+
+    const a = mk('run1.csv', 0.1);
+    const firstIds = a.spectra.map((sp) => sp.id);
+    const twoFiles = mergeNanoDropDatasets(a, mk('run2.csv', 0.2));
+    const threeFiles = mergeNanoDropDatasets(twoFiles, mk('run3.csv', 0.3));
+
+    expect(threeFiles.spectra).toHaveLength(3);
+    expect(threeFiles.spectra.slice(0, 1).map((sp) => sp.id)).toEqual(firstIds);
+    expect(threeFiles.spectra[1].id).toBe(twoFiles.spectra[1].id);
+    expect(new Set(threeFiles.spectra.map((sp) => sp.id)).size).toBe(3);
+  });
+
+  it('does not collide ids when the same file is appended twice', () => {
+    const csv = ['wavelength,Sample_1', '220,0.1', '260,0.5', '300,0.2'].join('\n');
+    const a = parseNanoDropFile('run1.csv', csv);
+    const again = parseNanoDropFile('run1.csv', csv);
+
+    const merged = mergeNanoDropDatasets(a, again);
+
+    expect(merged.spectra).toHaveLength(2);
+    expect(new Set(merged.spectra.map((sp) => sp.id)).size).toBe(2);
+  });
+
   it('preserves quadratic curves under Savitzky-Golay 5-pt and 9-pt smoothing', () => {
     const vals = Array.from({ length: 21 }, (_, i) => 0.01 * (i - 10) * (i - 10) + 0.5);
     const s5 = savitzkyGolaySmooth(vals, 5);

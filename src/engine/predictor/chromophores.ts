@@ -63,11 +63,19 @@ export interface ChromophoreResult {
  */
 const ENONE_SOLVENT_CORRECTION: Array<[RegExp, number]> = [
   [/\b(water|h2o|aqueous|buffer)\b/i, 8],
+  // DMSO and DMF are not in the classical table, which stops at water. They stabilise the excited
+  // state at least as well as ethanol, so the shift is to the red; +5 is an estimate placed between
+  // ethanol and water, not a tabulated value. Leaving them to the polarity fallback had them moving
+  // BLUE, which is the wrong direction for the solvent most of this lab's plates run in.
+  [/\b(dmso|dimethyl\s*sulfoxide|dmf|dmac|nmp|dimethylformamide)\b/i, 5],
   [/\b(etoh|ethanol|meoh|methanol|ipa|isopropanol|2-propanol)\b/i, 0],
   [/\b(mecn|acn|acetonitrile)\b/i, 0],
   [/\b(chcl3|chloroform)\b/i, -1],
+  [/\b(dcm|dichloromethane)\b/i, -2],
+  [/\b(etoac|ethyl\s*acetate)\b/i, -5],
   [/\b(dioxane)\b/i, -5],
   [/\b(thf|tetrahydrofuran|ether|et2o)\b/i, -7],
+  [/\b(toluene|benzene|xylene)\b/i, -7],
   [/\b(hexane|hexanes|heptane|cyclohexane)\b/i, -11],
 ];
 
@@ -76,7 +84,7 @@ function enoneSolventCorrection(solventName: string | undefined, polarity: Solve
   for (const [re, nm] of ENONE_SOLVENT_CORRECTION) {
     if (re.test(name)) return nm;
   }
-  return polarity === 'protic' ? 0 : polarity === 'aprotic-polar' ? -3 : -8;
+  return polarity === 'protic' ? 0 : polarity === 'aprotic-polar' ? 0 : -8;
 }
 
 // ---------------------------------------------------------------------------
@@ -132,12 +140,22 @@ type RingRelation = 'ortho' | 'meta' | 'para';
  * Both substituents go in a branch off the ring atom. Writing one as a prefix instead would silently
  * hang it off the wrong atom: `[OX2]([CX4])c1...` is an anisole oxygen on the ring, while
  * `[OX2][CX4]c1...` is a benzyl ether one atom further out, and it matches nothing you meant.
+ *
+ * The ring atoms that carry no substituent are `[c,n]`, not `c`, so a pyridine, pyrimidine or
+ * pyrazine ring counts too. With an all-carbon template these rules were silently dead on every
+ * N-heterocycle: 4-aminopyridine-3-carboxaldehyde is a textbook push-pull pair and scored zero
+ * increments. The two atoms that bear the substituents stay `c`, since an aromatic N with two ring
+ * bonds has nothing left to substitute.
+ *
+ * Counts are per distinct atom set - RDKit uniquifies matches - so a ring traversed in both
+ * directions counts once, while two different ortho substituents count twice. That is what lets the
+ * caller add an increment per occurrence.
  */
 function ringRelations(count: SmartsCounter, a: string, b: string): Record<RingRelation, number> {
   return {
-    ortho: count(`c1(${a})c(${b})cccc1`),
-    meta: count(`c1(${a})cc(${b})ccc1`),
-    para: count(`c1(${a})ccc(${b})cc1`),
+    ortho: count(`c1(${a})c(${b})[c,n][c,n][c,n][c,n]1`),
+    meta: count(`c1(${a})[c,n]c(${b})[c,n][c,n][c,n]1`),
+    para: count(`c1(${a})[c,n][c,n]c(${b})[c,n][c,n]1`),
   };
 }
 
@@ -249,20 +267,33 @@ function scottAryLCarbonyl(
   count: SmartsCounter,
   medium: ChromophoreMedium
 ): { lambdaNm: number; appliedKeys: string[] } | null {
-  let base: number;
   let acyl: string;
+  let kind: 'ketone' | 'aldehyde' | 'ester';
   if (count(`c${ACYL_KETONE}`) > 0) {
-    base = 246;
     acyl = ACYL_KETONE;
+    kind = 'ketone';
   } else if (count(`c${ACYL_ALDEHYDE}`) > 0) {
-    base = 250;
     acyl = ACYL_ALDEHYDE;
+    kind = 'aldehyde';
   } else if (count(`c${ACYL_ESTER_ACID}`) > 0) {
-    base = 230;
     acyl = ACYL_ESTER_ACID;
+    kind = 'ester';
   } else {
     return null;
   }
+
+  // Scott tabulated benzene. A carbonyl on a five-membered heteroarene sits far to the red of it -
+  // thiophene-2-carboxaldehyde is 290 nm and furfural 277, against benzaldehyde's 250 - and on an
+  // azine slightly to the red. Using the benzene parent everywhere put 5-formyl-2-thiophene at
+  // 248 nm, under the 268 nm DMSO cutoff, so the well reported nothing worth monitoring.
+  const onFiveRing = count(`[c;r5]${acyl}`) > 0 && count('[o,s,n;r5]') > 0;
+  const onAzine = !onFiveRing && count(`[c;r6]${acyl}`) > 0 && count('[nX2;r6]') > 0;
+  const PARENTS = {
+    fiveRing: { ketone: 270, aldehyde: 285, ester: 250 },
+    azine: { ketone: 258, aldehyde: 262, ester: 240 },
+    benzene: { ketone: 246, aldehyde: 250, ester: 230 },
+  };
+  const base = (onFiveRing ? PARENTS.fiveRing : onAzine ? PARENTS.azine : PARENTS.benzene)[kind];
 
   let lambdaNm = base;
   const appliedKeys: string[] = [];
@@ -273,13 +304,20 @@ function scottAryLCarbonyl(
     if (medium === 'acid' && (row.key === 'NH2' || row.key === 'NR2')) continue;
     const smarts = medium === 'base' && row.key === 'O-' ? '[OX2H1]' : row.smarts;
     const rel = ringRelations(count, smarts, acyl);
-    let applied = 0;
-    if (rel.para > 0) applied = row.para;
-    else if (rel.ortho > 0) applied = row.ortho;
-    else if (rel.meta > 0) applied = row.meta;
+    // Every substituent contributes, not just the first one found. Scott's rules are additive, so
+    // 2',4',6'-trihydroxyacetophenone is 246 + 7 + 7 + 25 = 285, not 246 + 25. Taking only the
+    // best-placed one under-shifted every polysubstituted ring.
+    const applied = rel.para * row.para + rel.ortho * row.ortho + rel.meta * row.meta;
     if (applied !== 0) {
       lambdaNm += applied;
-      appliedKeys.push(`${row.key} ${rel.para > 0 ? 'para' : rel.ortho > 0 ? 'ortho' : 'meta'} +${applied}`);
+      const where = [
+        rel.para ? `${rel.para}x para` : '',
+        rel.ortho ? `${rel.ortho}x ortho` : '',
+        rel.meta ? `${rel.meta}x meta` : '',
+      ]
+        .filter(Boolean)
+        .join(' + ');
+      appliedKeys.push(`${row.key} ${where} +${applied}`);
     }
   }
 
@@ -614,6 +652,27 @@ export function analyzeChromophores(
   const arylHalo = count('c[F,Cl,Br,I]');
   const pyridineN = count('[nX2]1[c,n][c,n][c,n][c,n][c,n]1');
   const hetero5 = count('[n,o,s]1[a][a][a][a]1');
+
+  // Which heteroatoms the five-membered ring actually holds, and how many nitrogens the fused
+  // six-ring holds. Both branches below used to hand every member of a family one parent value,
+  // which is where the worst errors in this model were: a benzimidazole is not an indole and a
+  // quinoline is not a naphthalene, but they were priced as if they were.
+  // The other ring members are `[a]`, not `[c,n]`. A mixed ring would otherwise go unrecognised:
+  // walking a furazan (c-n-o-n-c) or a thiazole (n-c-c-s-c) from its nitrogen runs straight into
+  // the oxygen or sulfur, so both were being read as a plain furan or thiophene.
+  const ringN2 = count('[nX2]'); // pyridine-type N (two ring bonds)
+  const fiveRingNH = count('[nX3]1[a][a][a][a]1'); // pyrrole-type N
+  const fiveRingN = count('[nX2]1[a][a][a][a]1'); // imine-type N in a five-ring
+  const fiveRingO = count('[o]1[a][a][a][a]1');
+  const fiveRingS = count('[s]1[a][a][a][a]1');
+  // A carbonyl hung straight off an aromatic ring, which extends the ring's conjugation.
+  const acylOnRing = count('c[CX3](=O)');
+  // Aromatic lactams and thiolactams: pyridones, uracils, quinolones, thiouracils.
+  const aromLactam = count('[OX1]=[c]');
+  const aromThione = count('[SX1]=[c]');
+  // Vicinal di- and tricarbonyls: glyoxals, alloxan, ninhydrin.
+  const vicinalDicarbonyl = count('[CX3](=O)[CX3]=O');
+  const anyAmideEster = count('[CX3](=O)[OX2,NX3]');
   const bithiophene = count('c1ccsc1-c1cccs1');
   const enaminone = count(`${AMINE_SMARTS}-[CX3]=[CX3]-[CX3]=O`);
   const thiocarbonyl = count('[CX3]=[SX1]');
@@ -868,12 +927,35 @@ export function analyzeChromophores(
     }
     used.add('aromatic');
   } else if (fusedBicyclic > 0) {
-    // Naphthalene: 221 (133000), 286 (9300), 312 (290).
-    chromophoreClass = pyridineN > 0 ? 'Quinoline / bicyclic N-heterocycle' : 'Naphthalene / fused bicyclic';
+    // One parent per ring system, because they are not interchangeable:
+    //   naphthalene  221 (133000), 275 (5600), 286 (9300), 312 (280)
+    //   quinoline    226 (35500),  270 (3500), 299 (3900), 313 (2750)
+    //   quinoxaline  238 (38000),  315 (6500)
+    // Quinoline's main band is about a quarter of naphthalene's. Pricing every fused bicyclic at
+    // naphthalene's 133000 made a quinoline read four times too strong and sent the dilution with it.
     const shift = genericCtShift(0.6);
-    bands.push(band(221 + Math.round(shift * 0.3), 100000, 22, 'pi-pi*', 'Bicyclic Bb band'));
-    bands.push(band(286 + Math.round(shift * 0.6) + piShift, 8000, 32, 'pi-pi*', 'Bicyclic La band'));
-    bands.push(band(312 + shift + piShift, 1500, 36, 'pi-pi*', 'Bicyclic Lb band'));
+    const sh = (f: number) => Math.round(shift * f);
+    if (ringN2 >= 2) {
+      chromophoreClass = 'Quinoxaline / diazanaphthalene';
+      bands.push(band(238 + sh(0.3), 38000, 24, 'pi-pi*', 'Diazine Bb band'));
+      bands.push(band(315 + shift + piShift, 6500, 36, 'pi-pi*', 'Diazine Lb band'));
+    } else if (ringN2 === 1) {
+      chromophoreClass = 'Quinoline / bicyclic N-heterocycle';
+      bands.push(band(226 + sh(0.3), 35500, 24, 'pi-pi*', 'Quinoline Bb band'));
+      bands.push(band(270 + sh(0.5) + piShift, 3500, 30, 'pi-pi*', 'Quinoline La band'));
+      bands.push(band(299 + sh(0.8) + piShift, 3900, 32, 'pi-pi*', 'Quinoline Lb band'));
+      bands.push(band(313 + shift + piShift, 2750, 34, 'pi-pi*', 'Quinoline Lb vibronic'));
+    } else {
+      chromophoreClass = 'Naphthalene / fused bicyclic';
+      bands.push(band(221 + sh(0.3), 133000, 22, 'pi-pi*', 'Naphthalene Bb band'));
+      bands.push(band(286 + sh(0.6) + piShift, 9300, 32, 'pi-pi*', 'Naphthalene La band'));
+      bands.push(band(312 + shift + piShift, 280, 36, 'pi-pi*', 'Naphthalene Lb band'));
+    }
+    if (acylOnRing > 0) {
+      // A carbonyl on the ring extends the conjugation and adds a band well to the red.
+      bands.push(band(330 + shift + piShift, 9000, 42, 'pi-pi*', 'Aroyl conjugation band'));
+      used.add('carbonyl');
+    }
     used.add('aromatic');
     if (donorKey) used.add(donorKey);
   } else if (bithiophene > 0) {
@@ -881,12 +963,49 @@ export function analyzeChromophores(
     bands.push(band(302 + piShift, 12600, 40, 'pi-pi*', 'Thiophene-thiophene pi->pi*'));
     used.add('aromatic');
   } else if (fused56 > 0) {
-    // Indole: 220 (35000) and 280 (5600).
-    chromophoreClass = 'Indole / benzazole';
+    // Again, one parent per ring system:
+    //   indole         220 (35000), 280 (5600)
+    //   benzimidazole  244 (6300),  274 (5200)   - and indazole, benzotriazole, imidazopyridazine
+    //   benzofuran     244 (11000), 277 (2900)
+    //   benzothiazole  252 (8000),  285 (2000)   - and benzothiophene
+    //   purine         263 (8000)                - adenine and guanine sit near here
+    // Indole was the only one of these the old single parent described. A benzimidazole priced at
+    // indole's 35000 is about five times too strong.
     const shift = genericCtShift(0.4);
-    bands.push(band(220, 33000, 24, 'pi-pi*', 'Indole S2'));
-    bands.push(band(280 + shift + piShift, 5600, 32, 'pi-pi*', 'Indole S1'));
+    if (pyridineN > 0) {
+      // Nitrogen in the six-ring as well: a purine or an azaindolizine, not a benzazole.
+      chromophoreClass = 'Purine / azafused bicyclic';
+      bands.push(band(263 + shift + piShift, 8000, 30, 'pi-pi*', 'Purine pi->pi*'));
+      bands.push(band(205, 20000, 22, 'pi-pi*', 'Purine far-UV band'));
+    } else if (fiveRingS > 0) {
+      chromophoreClass = 'Benzothiazole / benzothiophene';
+      bands.push(band(252, 8000, 26, 'pi-pi*', 'Benzothiazole S2'));
+      bands.push(band(285 + shift + piShift, 2000, 32, 'pi-pi*', 'Benzothiazole S1'));
+    } else if (fiveRingO > 0) {
+      chromophoreClass = 'Benzofuran';
+      bands.push(band(244, 11000, 24, 'pi-pi*', 'Benzofuran S2'));
+      bands.push(band(277 + shift + piShift, 2900, 30, 'pi-pi*', 'Benzofuran S1'));
+    } else if (fiveRingN > 0) {
+      // Two or more nitrogens in the five-ring: benzimidazole, indazole, benzotriazole.
+      chromophoreClass = 'Benzimidazole / indazole / benzotriazole';
+      bands.push(band(250, 6300, 26, 'pi-pi*', 'Benzazole S2'));
+      bands.push(band(277 + shift + piShift, 5200, 30, 'pi-pi*', 'Benzazole S1'));
+    } else {
+      chromophoreClass = 'Indole';
+      bands.push(band(220, 35000, 24, 'pi-pi*', 'Indole S2'));
+      bands.push(band(280 + shift + piShift, 5600, 32, 'pi-pi*', 'Indole S1'));
+    }
+    if (acylOnRing > 0) {
+      // An acyl group on the ring is conjugated into it. A 3-acylindole, or a tetrahydrocarbazolone,
+      // carries a band past 300 nm that the bare-ring parent knows nothing about - and in DMSO that
+      // is the only band above the solvent cutoff, so losing it loses the whole well.
+      chromophoreClass = `Acyl ${chromophoreClass.toLowerCase()}`;
+      bands.push(band(245 + shift, 12000, 30, 'pi-pi*', 'Acyl heteroarene K-band'));
+      bands.push(band(318 + shift + piShift, 9000, 44, 'pi-pi*', 'Acyl conjugation band'));
+      used.add('carbonyl');
+    }
     used.add('aromatic');
+    if (donorKey) used.add(donorKey);
   } else if (arylNitro > 0) {
     // Nitrobenzene 269; the donor increments are read off the measured 4-substituted parents.
     const shift = nitroDonorShift();
@@ -969,6 +1088,47 @@ export function analyzeChromophores(
       bands.push(band(264, 800, 28, 'pi-pi*', 'B-band'));
     }
     used.add('aromatic');
+  } else if (aromThione > 0) {
+    // An aromatic thione absorbs far to the red of the oxo compound it is drawn like: the C=S
+    // n->pi* and pi->pi* both drop. 2-Thiouracil is 275 (15900) and 2-mercaptobenzothiazole 325.
+    // These used to fall through to whichever ring branch matched and were reported 80-100 nm too
+    // blue - bismuthiol came back as a plain azole at 230 nm.
+    chromophoreClass = aromThione >= 2 ? 'Aromatic dithione' : 'Aromatic thione / thiolactam';
+    bands.push(band(aromThione >= 2 ? 335 : 300, aromThione >= 2 ? 18000 : 15000, 40, 'pi-pi*', 'Thione pi->pi*'));
+    bands.push(band(400 + nShift, 300, 56, 'n-pi*', 'Thione n->pi*'));
+    used.add('aromatic');
+    notes.push('Thiones absorb much further to the red than the corresponding carbonyl.');
+  } else if (aromLactam > 0) {
+    // Aromatic lactams: 2-pyridone 226 (6300) / 293 (5900), uracil 258 (8200), 2-quinolone 270/325.
+    // Written as `O=c1...`, the carbonyl carbon is aromatic, so none of the aliphatic or aryl
+    // carbonyl patterns see it. A uracil was coming back as "Benzene / alkylarene" at 204 nm.
+    const shift = genericCtShift(0.6);
+    const fused = fusedBicyclic > 0 || fused56 > 0;
+    if (fused) {
+      chromophoreClass = 'Quinolone / benzolactam';
+      bands.push(band(270 + Math.round(shift * 0.5), 9000, 30, 'pi-pi*', 'Lactam K-band'));
+      bands.push(band(325 + shift + piShift, 6000, 40, 'pi-pi*', 'Lactam S1'));
+    } else if (aromLactam >= 2) {
+      chromophoreClass = 'Uracil / cyclic diimide';
+      bands.push(band(258 + shift + piShift, 8200, 30, 'pi-pi*', 'Uracil pi->pi*'));
+    } else {
+      chromophoreClass = 'Pyridone / aromatic lactam';
+      bands.push(band(226 + Math.round(shift * 0.4), 6300, 26, 'pi-pi*', 'Pyridone K-band'));
+      bands.push(band(293 + shift + piShift, 5900, 36, 'pi-pi*', 'Pyridone S1'));
+    }
+    used.add('aromatic');
+    used.add('carbonyl');
+    if (donorKey) used.add(donorKey);
+  } else if (hasArom && thiocarbonyl > 0) {
+    // Aryl thioketones and dithioesters are coloured: thiobenzophenone is blue, aryl dithioesters
+    // red to pink. The thiocarbonyl branch sat below the aromatic ones, so these were reported as
+    // plain benzene and came out colourless.
+    chromophoreClass = 'Aryl thiocarbonyl / dithioester';
+    bands.push(band(302 + piShift, 9500, 40, 'pi-pi*', 'Aryl C=S pi->pi*'));
+    bands.push(band(480 + nShift, 90, 70, 'n-pi*', 'C=S n->pi*'));
+    used.add('aromatic');
+    used.add('carbonyl');
+    notes.push('Aryl thiocarbonyls absorb in the visible, which is why they are coloured.');
   } else if (hasArom && pyridineN > 0) {
     // Pyridine: 251 (2000) and a weak n->pi* near 270 that protonation removes.
     chromophoreClass = 'Pyridine / N-heteroarene';
@@ -976,9 +1136,42 @@ export function analyzeChromophores(
     bands.push(band(251 + shift + piShift, Math.round(2000 + (pushPull?.strength ?? 0) * 6000), 28, 'pi-pi*', 'Heteroarene pi->pi*'));
     used.add('aromatic');
   } else if (hasArom && hetero5 > 0) {
-    chromophoreClass = '5-membered heteroaromatic';
-    bands.push(band(232 + genericCtShift(0.5) + piShift, 6500, 28, 'pi-pi*', 'Heteroarene pi->pi*'));
+    // Measured parents, which differ by 30 nm and a factor of four across the family:
+    //   pyrrole   210 (15000)    furan     200 (10000)    thiophene 231 (7100)
+    //   imidazole 206 (5500)     pyrazole  210 (3500)     thiazole  233 (3900)
+    //   oxazole / isoxazole / furazan ~211 (4000)
+    // One number for all of them put pyrrole 20 nm too red at a third of its intensity.
+    const shift = genericCtShift(0.5);
+    if (fiveRingS > 0) {
+      if (fiveRingN > 0) {
+        chromophoreClass = 'Thiazole / isothiazole';
+        bands.push(band(233 + shift + piShift, 3900, 28, 'pi-pi*', 'Thiazole pi->pi*'));
+      } else {
+        chromophoreClass = 'Thiophene';
+        bands.push(band(231 + shift + piShift, 7100, 28, 'pi-pi*', 'Thiophene pi->pi*'));
+      }
+    } else if (fiveRingO > 0) {
+      if (fiveRingN > 0) {
+        chromophoreClass = 'Oxazole / isoxazole / furazan';
+        bands.push(band(211 + shift + piShift, 4000, 26, 'pi-pi*', 'Azole pi->pi*'));
+      } else {
+        chromophoreClass = 'Furan';
+        bands.push(band(200 + shift + piShift, 10000, 24, 'pi-pi*', 'Furan pi->pi*'));
+      }
+    } else if (fiveRingN > 0) {
+      // Two or more ring nitrogens: imidazole, pyrazole, triazole, tetrazole.
+      chromophoreClass = 'Imidazole / pyrazole / triazole';
+      bands.push(band(208 + shift + piShift, 4500, 26, 'pi-pi*', 'Azole pi->pi*'));
+    } else {
+      chromophoreClass = 'Pyrrole';
+      bands.push(band(210 + shift + piShift, 15000, 26, 'pi-pi*', 'Pyrrole pi->pi*'));
+    }
+    if (acylOnRing > 0) {
+      bands.push(band(285 + shift + piShift, 11000, 36, 'pi-pi*', 'Acyl heteroarene band'));
+      used.add('carbonyl');
+    }
     used.add('aromatic');
+    if (donorKey) used.add(donorKey);
   } else if (hasArom) {
     // Monosubstituted benzene parents, measured: PhH 204/254, PhMe 207/261, PhOH 211/270,
     // PhO- 235/287, PhNH2 230/280, PhNH3+ 203/254, PhOMe 217/269.
@@ -1051,6 +1244,15 @@ export function analyzeChromophores(
     bands.push(band(250, 8000, 30, 'pi-pi*', 'Diazo pi->pi*'));
     bands.push(band(410 + nShift, 15, 56, 'n-pi*', 'Diazo n->pi*'));
     notes.push('The weak band past 400 nm is why diazo compounds are yellow.');
+  } else if (vicinalDicarbonyl > 0) {
+    // Vicinal di- and tricarbonyls: biacetyl is yellow from an n->pi* near 417 nm, glyoxal likewise.
+    // Alloxan has no sp3 carbon at all, so every aliphatic carbonyl pattern (each of which demanded
+    // a [CX4] neighbour) missed it and a tricarbonyl was reported as UV-silent.
+    chromophoreClass = vicinalDicarbonyl >= 2 ? 'Vicinal polycarbonyl' : 'Vicinal dicarbonyl';
+    bands.push(band(255 + piShift, 5000, 30, 'pi-pi*', 'Dicarbonyl pi->pi*'));
+    bands.push(band(420 + nShift, 20, 60, 'n-pi*', 'Dicarbonyl n->pi*'));
+    used.add('carbonyl');
+    notes.push('The weak band past 400 nm is why vicinal dicarbonyls look yellow.');
   } else if (aliphImine > 0) {
     chromophoreClass = 'Aliphatic imine';
     bands.push(band(235, 160, 30, 'n-pi*', 'C=N n->pi*'));
@@ -1067,7 +1269,9 @@ export function analyzeChromophores(
   } else if (nOxide > 0) {
     chromophoreClass = 'Amine N-oxide';
     bands.push(band(240, 3500, 28, 'n-pi*', 'N-oxide n->pi*'));
-  } else if (aliphAcidEster > 0) {
+  } else if (aliphAcidEster > 0 || anyAmideEster > 0) {
+    // anyAmideEster drops the [CX4] neighbour the narrower pattern insisted on, so imides and ureas
+    // whose carbonyls touch only nitrogen are no longer mistaken for transparent.
     chromophoreClass = 'Aliphatic acid / ester / amide';
     bands.push(band(208, 65, 22, 'n-pi*', 'Carboxyl n->pi*'));
     notes.push('No useful chromophore above 225 nm.');
@@ -1085,6 +1289,13 @@ export function analyzeChromophores(
   if (!used.has('carbonyl') && isolatedCarbonyl > 0 && bands.length > 0) {
     bands.push(band(280 + nShift, 25, 38, 'n-pi*', 'Isolated carbonyl n->pi*'));
     notes.push('A carbonyl outside the main conjugated system adds its own weak n->pi* band.');
+  }
+
+  if (vicinalDicarbonyl > 0 && chromophoreClass.indexOf('icarbonyl') < 0 && bands.length > 0) {
+    // Phenylglyoxal is an aryl ketone by the dominant chromophore and still yellow, because the
+    // second carbonyl next door carries its own n->pi* into the visible.
+    bands.push(band(420 + nShift, 20, 60, 'n-pi*', 'Vicinal dicarbonyl n->pi*'));
+    notes.push('An adjacent second carbonyl adds a weak visible band, so this looks yellow.');
   }
 
   if (!used.has('NO2') && arylNitro > 0 && bands.length > 0) {

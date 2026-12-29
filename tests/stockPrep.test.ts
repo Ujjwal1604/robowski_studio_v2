@@ -9,6 +9,7 @@ import {
   dissolveForMass,
   minimumWeighableMassMg,
   soluteVolumeUl,
+  solventPasses,
   suggestMassFor,
   totalVolumeForMassUl,
   uncorrectedDilutionError,
@@ -481,7 +482,7 @@ describe('what the balance reading is allowed to move', () => {
 
   it('warns about the second pass rather than refusing it', () => {
     const r = dissolveForMass(6.9, pta, settings({ hold: 'concentration' }));
-    expect(r.warnings.join(' ')).toContain('two');
+    expect(r.warnings.join(' ')).toContain('2 equal passes of 504');
     expect(r.solventVolumeUl).toBeGreaterThan(0); // still made, not blocked
   });
 
@@ -511,8 +512,50 @@ describe('what the balance reading is allowed to move', () => {
     const sg = suggestMassFor(SUB, settings({ targetVolumeUl: 1500 }));
     expect(sg.feasible).toBe(true);
     expect(sg.suggestedMg).toBeCloseTo(15, 6);
-    expect(sg.reason).toContain('two');
+    expect(sg.reason).toContain('2 equal passes of 750');
     // More than the vial holds is still a refusal: that one is physics, not passes.
     expect(suggestMassFor(SUB, settings({ targetVolumeUl: 2500 })).feasible).toBe(false);
+  });
+});
+
+describe('how a volume over one tipful actually reaches the vial', () => {
+  // Mirrors _split_volume_passes in python_backend/robot_pc_agent.py. The robot does the
+  // splitting, so the exported file carries the whole volume in one cell.
+  it('sends anything up to a tipful in one pass', () => {
+    expect(solventPasses(992)).toEqual([992]);
+    expect(solventPasses(1000)).toEqual([1000]);
+  });
+
+  it('splits into equal passes, not a full tip and a remainder', () => {
+    // 1000 then 13.6 would need a second, smaller tip and a tip change.
+    expect(solventPasses(1013.6)).toEqual([506.8, 506.8]);
+    expect(solventPasses(1200)).toEqual([600, 600]);
+  });
+
+  it('delivers the whole volume, however it is split', () => {
+    for (const v of [992, 1013.6, 1200, 1999, 2000, 2500]) {
+      const total = solventPasses(v).reduce((a, b) => a + b, 0);
+      expect(Math.abs(total - v)).toBeLessThan(0.02);
+    }
+  });
+
+  it('keeps every pass within one tip', () => {
+    for (const v of [1001, 1500, 2000, 2500, 3300]) {
+      for (const p of solventPasses(v)) expect(p).toBeLessThanOrEqual(1000);
+    }
+  });
+
+  it('skips a volume the robot would not see', () => {
+    expect(solventPasses(0.4)).toEqual([]);
+    expect(solventPasses(NaN)).toEqual([]);
+  });
+
+  it('tells you the split rather than just refusing', () => {
+    const s = suggestMassFor(
+      { id: 'a', name: 'p-toluic acid', molarMass: 136.15 },
+      { ...defaultStockPrepSettings(), targetVolumeUl: 1200, targetConcentrationMm: 50 }
+    );
+    expect(s.feasible).toBe(true);
+    expect(s.reason).toContain('2 equal passes of 600');
   });
 });

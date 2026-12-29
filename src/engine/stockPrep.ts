@@ -10,7 +10,8 @@
 // you a full vial of 47.5 mM, not a short vial of 50 mM.
 //
 // Two honest limits are built in and reported rather than hidden:
-//   1. The robot cannot dispense more than 1000 uL in one pass, so the volume per vial is capped.
+//   1. A tip holds 1000 uL. More than that per vial is fine - the robot's agent splits the
+//      transfer into equal passes by itself - but it is reported, because it costs time.
 //   2. A vial is not a volumetric flask. The solid occupies volume, so the solvent added is
 //      reduced by (mass / solid density). Without that correction every stock comes out
 //      systematically dilute by C*M/(1e4*rho) percent.
@@ -19,6 +20,37 @@ import { CONTAINER_GEOMETRY, PLATE_CAPACITY, VIAL_PLATE_IDS, round } from './con
 
 /** Largest single transfer the robot will accept (python_backend/robot_safety.py). */
 export const MAX_SINGLE_PASS_UL = 1000;
+
+/**
+ * How the robot will actually deliver a volume, mirroring `_split_volume_passes` in
+ * python_backend/robot_pc_agent.py.
+ *
+ * Anything over one tipful is split by the robot itself, so the exported file carries the whole
+ * volume in one cell and needs no splitting here. The split is into EQUAL passes rather than
+ * "fill a tip, then the remainder": 1013.6 uL goes as 506.8 twice, not 1000 then 13.6, which
+ * would need a second, smaller tip and a tip change.
+ */
+export function solventPasses(ul: number, maxPassUl: number = MAX_SINGLE_PASS_UL): number[] {
+  const v = Number(ul);
+  if (!Number.isFinite(v) || v < 0.5) return [];
+  if (v <= maxPassUl) return [round(v, 2)];
+  const n = Math.ceil(v / maxPassUl - 1e-9);
+  const each = round(v / n, 2);
+  const out: number[] = [];
+  let rem = round(v, 2);
+  for (let i = 0; i < n; i++) {
+    const chunk = i === n - 1 ? round(rem, 2) : each;
+    out.push(chunk);
+    rem = rem - chunk;
+  }
+  return out;
+}
+
+/** The sentence shown when a vial needs more than one pass. */
+function passNote(ul: number): string {
+  const passes = solventPasses(ul);
+  return `${Math.round(ul)} uL is more than the ${MAX_SINGLE_PASS_UL} uL a tip holds. The robot splits it into ${passes.length} equal passes of ${passes[0]} uL with the same tip, so there is nothing to do; it only takes longer.`;
+}
 
 /** Default density assumed for an organic solid when none is known (g/mL). */
 export const DEFAULT_SOLID_DENSITY = 1.3;
@@ -341,8 +373,8 @@ export function suggestMassFor(
     weighingErrorPctAtSuggested: round(errPct, 3),
   };
   if (V > MAX_SINGLE_PASS_UL) {
-    // A warning, not a refusal: the robot simply takes two passes over the vial.
-    out.reason = `${Math.round(V)} uL is more than the ${MAX_SINGLE_PASS_UL} uL the robot does in one pass, so each vial takes two.`;
+    // A warning, not a refusal: the robot's own agent splits the transfer.
+    out.reason = passNote(V);
   } else if (V < MIN_STOCK_VOLUME_UL) {
     out.reason = `Only ${Math.round(V)} uL per vial; the vial's dead volume is ${CONTAINER_GEOMETRY.vial.deadVolumeUl} uL, so little can be drawn back out.`;
   } else if (suggestedMg < minimumMg) {
@@ -410,9 +442,7 @@ export function dissolveForMass(
 
   const solvent = Math.round(rawSolvent);
   if (solvent > MAX_SINGLE_PASS_UL) {
-    warnings.push(
-      `${solvent} uL is more than the ${MAX_SINGLE_PASS_UL} uL the robot does in one pass, so this vial takes two.`
-    );
+    warnings.push(passNote(solvent));
   }
 
   const total = solvent + vSolid;

@@ -1,15 +1,16 @@
 import React, { useState } from 'react';
-import { Activity, Sparkles } from 'lucide-react';
+import { Activity, ListChecks, Sparkles } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { NanoDropPanel } from '../robot/NanoDropPanel';
 import { PlateUvPredictorPanel } from '../robot/PlateUvPredictorPanel';
+import { SampleListDilutionPanel } from '../robot/SampleListDilutionPanel';
 import type { ParsedNanoDropDataset } from '../../utils/nanodropParser';
 
 const noopCommand = async () => undefined;
 
 export const UvVisView: React.FC = () => {
   const { toast } = useApp();
-  const [uvMode, setUvMode] = useState<'viewer' | 'predict'>('viewer');
+  const [uvMode, setUvMode] = useState<'viewer' | 'predict' | 'samples'>('viewer');
   const [measuredDataset, setMeasuredDataset] = useState<ParsedNanoDropDataset | null>(null);
 
   return (
@@ -33,7 +34,9 @@ export const UvVisView: React.FC = () => {
           <div style={{ fontSize: 12.5, color: 'var(--mut)', marginTop: 2 }}>
             {uvMode === 'viewer'
               ? 'Inspect measured NanoDrop spectra, plan 0.50–1.00 AU dilutions, and deconvolve mixtures.'
-              : 'Predict 54-well plate UV-Vis spectra, product wavelength shifts, and pre-run dilution factors.'}
+              : uvMode === 'predict'
+                ? 'Predict 54-well plate UV-Vis spectra, product wavelength shifts, and pre-run dilution factors.'
+                : 'Paste a list of compounds with concentrations and get a dilution for each one.'}
           </div>
         </div>
 
@@ -54,6 +57,14 @@ export const UvVisView: React.FC = () => {
             <Sparkles size={14} />
             Plate UV Prediction
           </button>
+          <button
+            type="button"
+            className={uvMode === 'samples' ? 'on' : ''}
+            onClick={() => setUvMode('samples')}
+          >
+            <ListChecks size={14} />
+            Sample List Dilution
+          </button>
         </div>
       </div>
 
@@ -72,6 +83,13 @@ export const UvVisView: React.FC = () => {
 
       <div style={{ display: uvMode === 'predict' ? 'block' : 'none' }}>
         <PlateUvPredictorPanel
+          measuredDataset={measuredDataset}
+          onMeasuredDatasetChange={setMeasuredDataset}
+        />
+      </div>
+
+      <div style={{ display: uvMode === 'samples' ? 'block' : 'none' }}>
+        <SampleListDilutionPanel
           measuredDataset={measuredDataset}
           onMeasuredDatasetChange={setMeasuredDataset}
         />

@@ -271,6 +271,30 @@
       transition: border-color .18s var(--ease), box-shadow .18s var(--ease), background .18s var(--ease)
     }
 
+    /*
+     * A small number box in a dense control bar.
+     *
+     * The native spinner arrows were eating roughly a third of the width, which left "0.35" too
+     * cramped to read at a glance. They are hidden here and the box is sized for four characters;
+     * the arrow keys still step the value, which is how these actually get adjusted.
+     */
+    input.numField {
+      width: 72px;
+      height: 30px;
+      padding: 0 9px;
+      border-radius: 7px;
+      font-size: 13px;
+      text-align: center;
+      -moz-appearance: textfield;
+      appearance: textfield;
+    }
+
+    input.numField::-webkit-outer-spin-button,
+    input.numField::-webkit-inner-spin-button {
+      -webkit-appearance: none;
+      margin: 0;
+    }
+
     input:hover,
     select:hover {
       border-color: var(--offbd)

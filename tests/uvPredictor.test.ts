@@ -237,15 +237,22 @@ describe('RDKit Chromophore & Beer-Lambert Plate UV-Vis Predictor', () => {
     expect(cal).not.toBeNull();
     expect(cal!.anchorWlNm).toBe(anchorWl);
 
-    // Applying calibrated epsilonScale makes predicted neat absorbance match 10 * 0.75 = 7.5 AU -> ~10x dilution
+    // Applying the calibrated epsilonScale makes predicted neat absorbance match 10 * 0.75 = 7.5 AU.
+    // The window is stated here rather than left to the default, so this stays a test of the
+    // calibration and not of whatever target range the app happens to ship with.
     const recalibrated = predictWellUv(rdkit, state, row, 0, rxnPred, {
       pathlengthCm: 0.1,
       conversionFraction: 0.5,
       dilutionBasis: 'diagnostic',
       epsilonScale: cal!.scale,
+      targetMinAu: 0.3,
+      targetMaxAu: 0.7,
     });
     expect(recalibrated.sizingRefAu).toBeCloseTo(7.5, 0);
-    expect(recalibrated.recommendedDilution).toBe(10);
+    // 7.5 AU into a 0.3-0.7 window is a 15x dilution, landing at 0.50 AU.
+    expect(recalibrated.recommendedDilution).toBe(15);
+    expect(recalibrated.projectedAbsAfterDilution).toBeGreaterThanOrEqual(0.3);
+    expect(recalibrated.projectedAbsAfterDilution).toBeLessThanOrEqual(0.7);
   });
 
   it('quantitatively matches experimental spectra against predicted mixtures (scale-invariant conversion fit, reactant match, divergent peak, and plate auto-match)', () => {

@@ -416,8 +416,11 @@ export function predictWellUv(
   options?: PredictWellUvOptions
 ): WellUvPrediction {
   const pathlengthCm = Math.max(0.001, Number(options?.pathlengthCm) || 1.0);
-  const targetMinAu = options?.targetMinAu ?? 0.5;
-  const targetMaxAu = options?.targetMaxAu ?? 1.0;
+  // 0.3-0.7 AU brackets 0.434, where a transmittance-noise-limited reading is most accurate, and
+  // keeps roughly 3x of room under the 1.5 AU point past which readings are not worth trusting.
+  // The margin is there because these molar absorptivities are class averages, not measurements.
+  const targetMinAu = options?.targetMinAu ?? 0.3;
+  const targetMaxAu = options?.targetMaxAu ?? 0.7;
   const targetMidAu = 0.5 * (targetMinAu + targetMaxAu);
   const convFrac = Math.max(0, Math.min(1, options?.conversionFraction ?? 0.5));
   const dilutionBasis: DilutionSizingBasis = options?.dilutionBasis ?? 'diagnostic';
@@ -870,8 +873,9 @@ export function predictPlateUv(
     }
   }
 
-  const targetMinAu = options?.targetMinAu ?? 0.5;
-  const targetMaxAu = options?.targetMaxAu ?? 1.0;
+  // Same window as predictWellUv above, for the same reason.
+  const targetMinAu = options?.targetMinAu ?? 0.3;
+  const targetMaxAu = options?.targetMaxAu ?? 0.7;
   const peaks = active.map((w) => w.sizingRefAu).filter((v) => v > 0);
   let uniformDilutionFactor = 1;
   if (peaks.length > 0) {

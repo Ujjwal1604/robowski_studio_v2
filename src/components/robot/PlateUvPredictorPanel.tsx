@@ -39,10 +39,28 @@ import {
   type WellSpectralMatchResult,
   type WellUvPrediction,
 } from '../../engine/predictor';
+import { PathlengthPicker } from './PathlengthPicker';
+import type { RunResult, RunState } from '../../types';
 
 interface PlateUvPredictorPanelProps {
   measuredDataset: ParsedNanoDropDataset | null;
   onMeasuredDatasetChange?: (dataset: ParsedNanoDropDataset | null) => void;
+  /**
+   * A stand-in plate to predict instead of the run the user is building, used by the sample-list
+   * tab. Everything downstream - the heatmap, the well cards, the spectra, the dilution column,
+   * the CSV and the measured-spectrum calibration - is the same code either way.
+   */
+  stateOverride?: RunState | null;
+  runOverride?: RunResult | null;
+  /** Drawn above the controls, so a caller can put its own input box there. */
+  header?: React.ReactNode;
+  /** What to show when there is nothing to predict yet. */
+  emptyState?: React.ReactNode;
+  /**
+   * Skips the reaction forecast. A sample list is one compound per well with nothing to react, so
+   * running the predictor over it would only burn time.
+   */
+  skipReactionPrediction?: boolean;
 }
 
 type HeatmapMetric = 'diagnostic' | 'lambda' | 'dilution' | 'peakAbs' | 'match';
@@ -124,8 +142,24 @@ function formatAu(v: number): string {
 export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
   measuredDataset,
   onMeasuredDatasetChange,
+  stateOverride,
+  runOverride,
+  header,
+  emptyState,
+  skipReactionPrediction,
 }) => {
-  const { state, run, triMeta, toast, setView } = useApp();
+  const {
+    state: appState,
+    run: appRun,
+    triMeta: appTriMeta,
+    toast,
+    setView,
+  } = useApp();
+  // A caller supplying its own plate replaces both, so nothing below has to know the difference.
+  const usingOverride = Boolean(stateOverride && runOverride);
+  const state = usingOverride ? (stateOverride as RunState) : appState;
+  const run = usingOverride ? (runOverride as RunResult) : appRun;
+  const triMeta = usingOverride ? [] : appTriMeta;
   const expFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [rdkit, setRdkit] = useState<any>(null);
@@ -134,8 +168,12 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
 
   // Instrument & Beer-Lambert parameters
   const [pathlengthCm, setPathlengthCm] = useState<number>(1.0);
-  const [targetMinAu, setTargetMinAu] = useState<number>(0.5);
-  const [targetMaxAu, setTargetMaxAu] = useState<number>(1.0);
+  // 0.3-0.7 AU brackets 0.434, the absorbance at which a transmittance-noise-limited reading is
+  // most accurate, while leaving about 3x of room under the 1.5 AU point where readings stop being
+  // trustworthy. That margin matters because molar absorptivities here are class averages, not
+  // measured values: see the epsilon scale below, which is how one measured well fixes them.
+  const [targetMinAu, setTargetMinAu] = useState<number>(0.3);
+  const [targetMaxAu, setTargetMaxAu] = useState<number>(0.7);
   const [conversionPct, setConversionPct] = useState<number>(50);
   const [dilutionBasis, setDilutionBasis] = useState<DilutionSizingBasis>('diagnostic');
   const [epsilonScale, setEpsilonScale] = useState<number>(1.0);
@@ -367,11 +405,12 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
 
   // Auto-run reaction prediction once when plate chemistry changes and reagents have SMILES
   useEffect(() => {
+    if (skipReactionPrediction) return;
     if (!plateChemSignature || reagentsWithSmilesCount === 0) return;
     if (lastAutoSigRef.current === plateChemSignature) return;
     lastAutoSigRef.current = plateChemSignature;
     runPlateReactionPrediction(false);
-  }, [plateChemSignature, reagentsWithSmilesCount, runPlateReactionPrediction]);
+  }, [skipReactionPrediction, plateChemSignature, reagentsWithSmilesCount, runPlateReactionPrediction]);
 
   // Build measuredRefs map from user bindings + loaded measuredDataset
   const measuredRefs = useMemo<Record<string, MeasuredReferenceSpec>>(() => {
@@ -964,18 +1003,23 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
   // Empty state if no run exists
   if (!run || !run.rows.length || !plateUv) {
     return (
-      <div className="card" style={{ padding: '32px 24px', textAlign: 'center' }}>
-        <FlaskConical size={28} style={{ color: 'var(--mut)', margin: '0 auto 10px' }} />
-        <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--fg)', marginBottom: 6 }}>
-          No plate recipe loaded yet
-        </div>
-        <div style={{ fontSize: 13, color: 'var(--mut)', maxWidth: 480, margin: '0 auto 16px' }}>
-          Configure your reagents with SMILES strings and concentrations in Setup to forecast UV-Vis
-          spectra, product wavelength shifts, and dilution factors across all 54 wells.
-        </div>
-        <button type="button" className="btn pri" onClick={() => setView('setup')}>
-          Go to Setup
-        </button>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+        {header}
+        {emptyState ?? (
+          <div className="card" style={{ padding: '32px 24px', textAlign: 'center' }}>
+            <FlaskConical size={28} style={{ color: 'var(--mut)', margin: '0 auto 10px' }} />
+            <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--fg)', marginBottom: 6 }}>
+              No plate recipe loaded yet
+            </div>
+            <div style={{ fontSize: 13, color: 'var(--mut)', maxWidth: 480, margin: '0 auto 16px' }}>
+              Configure your reagents with SMILES strings and concentrations in Setup to forecast
+              UV-Vis spectra, product wavelength shifts, and dilution factors across all 54 wells.
+            </div>
+            <button type="button" className="btn pri" onClick={() => setView('setup')}>
+              Go to Setup
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -1067,6 +1111,7 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      {header}
       {/* Top Instrument Control Bar */}
       <div
         className="card"
@@ -1105,44 +1150,8 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
             </label>
           )}
 
-          {/* Pathlength toggle (including NanoDrop 2000c auto-ranging pedestal gaps) */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--fg2)' }}>Path</span>
-            <div className="seg sm">
-              <button
-                type="button"
-                className={pathlengthCm === 1.0 ? 'on' : ''}
-                onClick={() => setPathlengthCm(1.0)}
-                title="10 mm (1.0 cm) standard cuvette or 10 mm-normalized NanoDrop reading"
-              >
-                10 mm Cuvette
-              </button>
-              <button
-                type="button"
-                className={pathlengthCm === 0.1 ? 'on' : ''}
-                onClick={() => setPathlengthCm(0.1)}
-                title="1.0 mm (0.1 cm) longest NanoDrop pedestal drop gap"
-              >
-                1 mm Pedestal
-              </button>
-              <button
-                type="button"
-                className={pathlengthCm === 0.01 ? 'on' : ''}
-                onClick={() => setPathlengthCm(0.01)}
-                title="0.1 mm (0.01 cm) NanoDrop mid-range pedestal gap"
-              >
-                0.1 mm Pedestal
-              </button>
-              <button
-                type="button"
-                className={pathlengthCm === 0.005 ? 'on' : ''}
-                onClick={() => setPathlengthCm(0.005)}
-                title="0.05 mm (0.005 cm) NanoDrop 2000/2000c minimum auto-range gap for concentrated samples"
-              >
-                0.05 mm ND Auto
-              </button>
-            </div>
-          </div>
+          {/* Pathlength (NanoDrop 2000c auto-ranging pedestal gaps, plus anything else) */}
+          <PathlengthPicker value={pathlengthCm} onChange={setPathlengthCm} />
 
           {/* Dilution Sizing Basis */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -1177,26 +1186,21 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
 
           {/* Target AU Range */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--fg2)' }}>
-            <span style={{ fontWeight: 600 }}>Target AU</span>
+            <span
+              style={{ fontWeight: 600 }}
+              title="Where each diluted well should land. 0.3-0.7 brackets 0.434 AU, the most accurate point on the scale, and keeps roughly 3x of room under 1.5 AU, where readings stop being trustworthy."
+            >
+              Target AU
+            </span>
             <input
               type="number"
               step="0.05"
               min="0.1"
               max="2.0"
               value={targetMinAu}
-              onChange={(e) => setTargetMinAu(Math.max(0.05, Number(e.target.value) || 0.5))}
-              className="font-mono tabular-nums"
-              style={{
-                width: 54,
-                height: 28,
-                padding: '0 6px',
-                borderRadius: 6,
-                border: '1px solid var(--line)',
-                background: 'var(--panel)',
-                color: 'var(--fg)',
-                fontSize: 12,
-                textAlign: 'right',
-              }}
+              onChange={(e) => setTargetMinAu(Math.max(0.05, Number(e.target.value) || 0.3))}
+              className="font-mono tabular-nums numField"
+              aria-label="Lowest absorbance to aim for"
             />
             <span>–</span>
             <input
@@ -1205,20 +1209,24 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
               min="0.2"
               max="3.0"
               value={targetMaxAu}
-              onChange={(e) => setTargetMaxAu(Math.max(0.2, Number(e.target.value) || 1.0))}
-              className="font-mono tabular-nums"
-              style={{
-                width: 54,
-                height: 28,
-                padding: '0 6px',
-                borderRadius: 6,
-                border: '1px solid var(--line)',
-                background: 'var(--panel)',
-                color: 'var(--fg)',
-                fontSize: 12,
-                textAlign: 'right',
-              }}
+              onChange={(e) => setTargetMaxAu(Math.max(0.2, Number(e.target.value) || 0.7))}
+              className="font-mono tabular-nums numField"
+              aria-label="Highest absorbance to aim for"
             />
+            {(targetMinAu !== 0.3 || targetMaxAu !== 0.7) && (
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => {
+                  setTargetMinAu(0.3);
+                  setTargetMaxAu(0.7);
+                }}
+                style={{ height: 26, padding: '0 7px', fontSize: 11 }}
+                title="Back to 0.3-0.7 AU"
+              >
+                Reset
+              </button>
+            )}
           </div>
 
           {/* Global empirical ε scale factor */}
@@ -1240,18 +1248,9 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                 setEpsilonScale(v);
                 setCalibrationNote(null);
               }}
-              className="font-mono tabular-nums"
-              style={{
-                width: 58,
-                height: 28,
-                padding: '0 6px',
-                borderRadius: 6,
-                border: epsilonScale !== 1 ? '1px solid var(--acc)' : '1px solid var(--line)',
-                background: 'var(--panel)',
-                color: 'var(--fg)',
-                fontSize: 12,
-                textAlign: 'right',
-              }}
+              className="font-mono tabular-nums numField"
+              aria-label="Molar absorptivity scale factor"
+              style={epsilonScale !== 1 ? { borderColor: 'var(--acc)' } : undefined}
             />
             {epsilonScale !== 1 && (
               <button

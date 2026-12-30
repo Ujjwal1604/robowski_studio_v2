@@ -523,6 +523,7 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
         wellLabel: w.wellLabel,
         containerId: w.containerId,
         neatAu: w.sizingRefAu,
+        neatAuMin: w.sizingMinAu,
       })),
       { targetMinAu, targetMaxAu }
     );
@@ -1471,10 +1472,25 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                       key={w.containerId}
                       className="font-mono tabular-nums"
                       style={{ fontSize: 11.5, display: 'flex', justifyContent: 'space-between', gap: 10 }}
-                      title={`${w.wellLabel}: ${w.neatAu.toFixed(2)} AU undiluted`}
+                      title={
+                        `${w.wellLabel}: ${w.neatAu.toFixed(2)} AU undiluted` +
+                        (w.projectedMinAu < w.projectedAu - 0.005
+                          ? `, falling to ${w.projectedMinAu.toFixed(2)} AU diluted once the reaction has run`
+                          : '')
+                      }
                     >
-                      <span style={{ color: 'var(--fg2)' }}>{w.wellLabel}</span>
-                      <span style={{ color: 'var(--fg)' }}>{w.projectedAu.toFixed(2)} AU</span>
+                      <span style={{ color: 'var(--fg2)' }}>
+                        {w.wellLabel}
+                        {/* Marks a well that goes quiet before the reaction is done. */}
+                        {!w.readableAtBothEnds && <span style={{ color: 'var(--warn, #d08b2c)' }}> ▾</span>}
+                      </span>
+                      {/* A well that changes as it reacts is shown as a span, not a single number:
+                          the low end is the one that decides whether it is still readable. */}
+                      <span style={{ color: 'var(--fg)' }}>
+                        {w.projectedMinAu < w.projectedAu - 0.005
+                          ? `${w.projectedMinAu.toFixed(2)}–${w.projectedAu.toFixed(2)} AU`
+                          : `${w.projectedAu.toFixed(2)} AU`}
+                      </span>
                     </div>
                   ))}
                 </div>
@@ -1482,9 +1498,32 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
             ))}
           </div>
 
+          {/* The marker means nothing on its own, so it is spelled out once, in words, and only
+              when at least one well carries it. */}
+          {dilutionPlan.steps.some((s) => s.wells.some((w) => !w.readableAtBothEnds)) && (
+            <div style={{ marginTop: 9, fontSize: 11.5, color: 'var(--mut)' }}>
+              <span style={{ color: 'var(--warn, #d08b2c)' }}>▾</span>{' '}
+              {(() => {
+                const faders = dilutionPlan.steps
+                  .flatMap((s) => s.wells)
+                  .filter((w) => !w.readableAtBothEnds);
+                const names = faders.slice(0, 8).map((w) => w.wellLabel).join(', ');
+                return (
+                  <>
+                    <strong className="font-mono">{names}</strong>
+                    {faders.length > 8 ? ` and ${faders.length - 8} more` : ''} change by more than
+                    the {(targetMaxAu / targetMinAu).toFixed(1)}× your window allows as the reaction
+                    runs. This dilution reads them at full signal and keeps them off the detector
+                    ceiling, but they drop below {targetMinAu.toFixed(2)} AU at low signal. Read
+                    those at a second, weaker dilution if you need the low end.
+                  </>
+                );
+              })()}
+            </div>
+          )}
+
           {dilutionPlan.unplanned.length > 0 && (
             <div style={{ marginTop: 9, fontSize: 11.5, color: 'var(--mut)' }}>
-              {/* Grouped, because a whole plate off scale for one reason is one sentence, not 54. */}
               {(['too-strong', 'too-faint'] as const).map((reason) => {
                 const group = dilutionPlan.unplanned.filter((u) => u.reason === reason);
                 if (!group.length) return null;

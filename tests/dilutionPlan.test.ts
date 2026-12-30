@@ -102,6 +102,88 @@ describe('Wells no dilution can rescue', () => {
   });
 });
 
+describe('Wells whose signal changes as the reaction runs', () => {
+  // Sizing on the strongest the well can get keeps the detector off its ceiling and says nothing
+  // about whether a signal survives. These pin the other end.
+  const swinging = (strong: number, weak: number) => [
+    { wellLabel: 'A1', containerId: 0, neatAu: strong, neatAuMin: weak },
+  ];
+
+  it('picks a factor that reads at both ends, not just the strong one', () => {
+    // 20 AU fading to 10 AU. Sizing on 20 alone would allow 50x, which reads 0.20 at the weak end.
+    const plan = planDilutionSeries(swinging(20, 10), { targetMinAu: 0.3, targetMaxAu: 0.8 });
+    expect(plan.unplanned).toHaveLength(0);
+    const w = plan.steps[0].wells[0];
+    expect(w.projectedAu).toBeLessThanOrEqual(0.8 + 1e-9);
+    expect(w.projectedMinAu).toBeGreaterThanOrEqual(0.3 - 1e-9);
+  });
+
+  it('still plans a swing wider than the window, and flags it rather than refusing', () => {
+    // 0.8/0.3 is 2.67x of room; a 10x swing cannot fit however it is diluted. Refusing would drop
+    // most of a working plate, since any reaction building a strong new band swings further.
+    const plan = planDilutionSeries(swinging(100, 10), { targetMinAu: 0.3, targetMaxAu: 0.8 });
+    expect(plan.unplanned).toHaveLength(0);
+    expect(plan.steps).toHaveLength(1);
+    const w = plan.steps[0].wells[0];
+    expect(w.readableAtBothEnds).toBe(false);
+    // The hard requirement still holds: never over the ceiling.
+    expect(w.projectedAu).toBeLessThanOrEqual(0.8 + 1e-9);
+    expect(w.projectedMinAu).toBeLessThan(0.3);
+  });
+
+  it('marks a well readable at both ends when it does fit', () => {
+    const plan = planDilutionSeries(swinging(20, 10), { targetMinAu: 0.3, targetMaxAu: 0.8 });
+    expect(plan.steps[0].wells[0].readableAtBothEnds).toBe(true);
+  });
+
+  it('widening the window turns a flagged well into a clean one', () => {
+    const narrow = planDilutionSeries(swinging(30, 10), { targetMinAu: 0.4, targetMaxAu: 0.6 });
+    const wide = planDilutionSeries(swinging(30, 10), { targetMinAu: 0.1, targetMaxAu: 1.0 });
+    expect(narrow.steps[0].wells[0].readableAtBothEnds).toBe(false);
+    expect(wide.steps[0].wells[0].readableAtBothEnds).toBe(true);
+  });
+
+  it('never sacrifices the ceiling to chase an unreachable weak end', () => {
+    // The weak end is hopeless at 1000x down; the factor must still respect the ceiling and not
+    // drift weaker in a doomed attempt to lift it.
+    const plan = planDilutionSeries(swinging(500, 0.5), { targetMinAu: 0.3, targetMaxAu: 0.8 });
+    const w = plan.steps[0].wells[0];
+    expect(w.readableAtBothEnds).toBe(false);
+    expect(w.projectedAu).toBeLessThanOrEqual(0.8 + 1e-9);
+    expect(w.projectedAu).toBeGreaterThanOrEqual(0.3 - 1e-9);
+  });
+
+  it('leaves a well that does not change exactly as it was', () => {
+    const withMin = planDilutionSeries(swinging(20, 20), { targetMinAu: 0.3, targetMaxAu: 0.8 });
+    const without = planDilutionSeries([{ wellLabel: 'A1', containerId: 0, neatAu: 20 }], {
+      targetMinAu: 0.3, targetMaxAu: 0.8,
+    });
+    expect(withMin.steps[0].factor).toBe(without.steps[0].factor);
+    expect(without.steps[0].wells[0].projectedMinAu).toBe(without.steps[0].wells[0].projectedAu);
+    expect(without.steps[0].wells[0].readableAtBothEnds).toBe(true);
+  });
+
+  it('ignores a weak end above the strong end rather than inverting the window', () => {
+    const plan = planDilutionSeries(swinging(10, 999), { targetMinAu: 0.3, targetMaxAu: 0.8 });
+    expect(plan.unplanned).toHaveLength(0);
+    expect(plan.steps[0].wells[0].projectedMinAu).toBeLessThanOrEqual(
+      plan.steps[0].wells[0].projectedAu + 1e-9
+    );
+  });
+
+  it('still groups wells that share a workable factor', () => {
+    const plan = planDilutionSeries(
+      [
+        { wellLabel: 'A1', containerId: 0, neatAu: 20, neatAuMin: 12 },
+        { wellLabel: 'A2', containerId: 1, neatAu: 18, neatAuMin: 11 },
+      ],
+      { targetMinAu: 0.3, targetMaxAu: 0.8 }
+    );
+    expect(plan.steps).toHaveLength(1);
+    expect(plan.steps[0].wells).toHaveLength(2);
+  });
+});
+
 describe('How a factor is written', () => {
   it('calls 1x neat, because that is what you do', () => {
     expect(formatPlanFactor(1)).toBe('1× (neat)');

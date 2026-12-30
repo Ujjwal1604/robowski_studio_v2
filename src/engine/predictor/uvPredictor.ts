@@ -341,6 +341,14 @@ export interface WellUvPrediction {
   peakAbsProductAu: number;
   /** Pre-run dilution factor recommended to land target absorbance in [targetMinAu, targetMaxAu] */
   sizingRefAu: number;
+  /**
+   * The WEAKEST this well can read at its sizing wavelength anywhere between 0% and 100%
+   * conversion. sizingRefAu is the strongest, which is what keeps the detector off its ceiling;
+   * on its own it says nothing about whether a signal survives. A reaction that consumes a strong
+   * absorber and makes a weak one is sized on the starting material and then reads near zero once
+   * it actually works. Carrying both ends lets a dilution be chosen for the whole range.
+   */
+  sizingMinAu: number;
   sizingWlNm: number | null;
   recommendedDilution: number;
   projectedAbsAfterDilution: number;
@@ -479,6 +487,7 @@ export function predictWellUv(
       peakAbsReactantAu: 0,
       peakAbsProductAu: 0,
       sizingRefAu: 0,
+      sizingMinAu: 0,
       sizingWlNm: null,
       recommendedDilution: 1,
       projectedAbsAfterDilution: 0,
@@ -791,6 +800,20 @@ export function predictWellUv(
     }
   }
 
+  // The dimmest this well's BEST band ever gets, taken across the conversion sweep.
+  //
+  // Deliberately not the absorbance at one fixed wavelength. Any reaction that builds a new band
+  // starts that band at zero, so a fixed-wavelength minimum is zero for every successful well and
+  // warns about nothing. What actually matters is whether the well still has a strong band
+  // SOMEWHERE readable: at 0% conversion you read the starting material, at 100% the product, and
+  // either is fine on its own. The well only goes dark when the whole spectrum collapses - a
+  // reaction that consumes a strong absorber and leaves a weak one. That is the case worth a
+  // warning, and comparing the two endpoint peaks is what finds it.
+  const sizingMinAu = Math.max(
+    0,
+    Math.min(sizingRefAu, Math.min(peakAbsReactantAu, peakAbsProductAu))
+  );
+
   const rawDil = sizingRefAu > targetMaxAu ? sizingRefAu / targetMidAu : 1;
   const recommendedDilution = snapBenchDilution(rawDil, targetMinAu, targetMaxAu, sizingRefAu);
   const projectedAbsAfterDilution = sizingRefAu / recommendedDilution;
@@ -818,6 +841,7 @@ export function predictWellUv(
     peakAbsReactantAu,
     peakAbsProductAu,
     sizingRefAu,
+    sizingMinAu,
     sizingWlNm,
     recommendedDilution,
     projectedAbsAfterDilution,

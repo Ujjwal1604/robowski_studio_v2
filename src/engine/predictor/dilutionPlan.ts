@@ -19,16 +19,32 @@ export const NICE_DILUTION_LADDER = [
 export interface DilutionCandidateWell {
   wellLabel: string;
   containerId: number;
-  /** Undiluted absorbance at the wavelength the dilution is sized on. */
+  /** Undiluted absorbance at the wavelength the dilution is sized on: the STRONGEST it can read. */
   neatAu: number;
+  /**
+   * The WEAKEST it can read, undiluted, once the reaction has run. Omit it and the well is treated
+   * as unchanging, which is right for a plain sample list and wrong for a plate: a reaction that
+   * destroys a strong absorber and builds a weak one is sized on the starting material and then
+   * reads near nothing. Supplying this makes the chosen factor keep BOTH ends on scale.
+   */
+  neatAuMin?: number;
 }
 
 export interface PlannedWell {
   wellLabel: string;
   containerId: number;
   neatAu: number;
-  /** What this well should read once diluted by its step's factor. */
+  /** What this well should read once diluted by its step's factor, at its strongest. */
   projectedAu: number;
+  /** What it should read at its weakest, if the reaction weakens it. Equals projectedAu if not. */
+  projectedMinAu: number;
+  /**
+   * False when this well's signal swings further than the window is wide, so the factor keeps it
+   * off the detector ceiling but cannot also hold its weak end above the floor. The plan is still
+   * the right one to pipette; the well simply goes quiet at low signal, and should be read at a
+   * second, weaker dilution if that end has to be quantified.
+   */
+  readableAtBothEnds: boolean;
 }
 
 export interface DilutionPlanStep {
@@ -87,7 +103,13 @@ export function planDilutionSeries(
 
   const unplanned: UnplannedWell[] = [];
   /** Each well with the run of ladder indices that would satisfy it. */
-  const runs: Array<{ well: DilutionCandidateWell; first: number; last: number }> = [];
+  const runs: Array<{
+    well: DilutionCandidateWell;
+    first: number;
+    last: number;
+    auMin: number;
+    fitsBothEnds: boolean;
+  }> = [];
 
   for (const w of wells) {
     const au = Number(w.neatAu);
@@ -98,28 +120,57 @@ export function planDilutionSeries(
       });
       continue;
     }
-    let first = -1;
-    let last = -1;
+    // The weakest this well can get. Absent, it never weakens, and both ends are the same number.
+    const auMin = Number.isFinite(w.neatAuMin as number)
+      ? Math.max(0, Math.min(au, Number(w.neatAuMin)))
+      : au;
+
+    // Two nested sets of factors. The wide one only keeps the strong end off the ceiling, which is
+    // the hard requirement: a saturated reading is wrong and you cannot tell from the number.
+    // The narrow one also holds the weak end above the floor.
+    let ceilFirst = -1;
+    let ceilLast = -1;
+    let bothFirst = -1;
+    let bothLast = -1;
     for (let i = 0; i < ladder.length; i++) {
-      const proj = au / ladder[i];
-      if (proj >= targetMinAu && proj <= targetMaxAu) {
-        if (first < 0) first = i;
-        last = i;
+      if (au / ladder[i] > targetMaxAu) continue;
+      if (ceilFirst < 0) ceilFirst = i;
+      ceilLast = i;
+      if (auMin / ladder[i] >= targetMinAu) {
+        if (bothFirst < 0) bothFirst = i;
+        bothLast = i;
       }
     }
-    if (first < 0) {
-      // Diluting only ever lowers absorbance, so which side it failed on says which problem it is.
-      const tooFaint = au < targetMinAu;
+
+    if (ceilFirst < 0) {
+      // Not even the ceiling can be met: the well is past the end of the ladder.
       unplanned.push({
-        wellLabel: w.wellLabel, containerId: w.containerId, neatAu: au,
-        reason: tooFaint ? 'too-faint' : 'too-strong',
-        note: tooFaint
-          ? `Reads ${au.toFixed(2)} AU undiluted, below the ${targetMinAu.toFixed(2)} AU floor. Use a longer path or a stronger sample.`
-          : `Needs more than ${ladder[ladder.length - 1]}x. Dilute in two steps.`,
+        wellLabel: w.wellLabel, containerId: w.containerId, neatAu: au, reason: 'too-strong',
+        note: `Needs more than ${ladder[ladder.length - 1]}x. Dilute in two steps.`,
       });
       continue;
     }
-    runs.push({ well: w, first, last });
+    if (au < targetMinAu) {
+      // Already too faint undiluted, so diluting can only make it worse.
+      unplanned.push({
+        wellLabel: w.wellLabel, containerId: w.containerId, neatAu: au, reason: 'too-faint',
+        note: `Reads ${au.toFixed(2)} AU undiluted, below the ${targetMinAu.toFixed(2)} AU floor. Use a longer path or a stronger sample.`,
+      });
+      continue;
+    }
+
+    // A well whose signal swings further than the window is wide is still planned, not refused.
+    // Refusing would drop most of a working plate on the floor: a reaction that builds a strong
+    // new band genuinely spans 0 to its full height, and the dilution that reads the product is
+    // the useful one. What was missing is being told, so the warning rides along with the well.
+    const fitsBothEnds = bothFirst >= 0;
+    runs.push({
+      well: w,
+      first: fitsBothEnds ? bothFirst : ceilFirst,
+      last: fitsBothEnds ? bothLast : ceilLast,
+      auMin,
+      fitsBothEnds,
+    });
   }
 
   // Stab the runs: sort by where each ends, then take that end. Any run still open at that point
@@ -154,9 +205,20 @@ export function planDilutionSeries(
     let best = index;
     let bestCost = Infinity;
     for (let i = lo; i <= hi; i++) {
-      // Worst single well decides, measured as a ratio so 2x high and 2x low weigh the same.
+      // Worst single reading decides, measured as a ratio so 2x high and 2x low weigh the same.
+      // Both ends of each well count: centring only the strong end would leave a well that fades
+      // as it reacts sitting just above the floor at its weakest, which is the whole problem.
       const cost = Math.max(
-        ...members.map((m) => Math.abs(Math.log(m.well.neatAu / ladder[i] / targetMidAu)))
+        ...members.flatMap((m) =>
+          m.fitsBothEnds
+            ? [
+                Math.abs(Math.log(m.well.neatAu / ladder[i] / targetMidAu)),
+                Math.abs(Math.log(Math.max(m.auMin, 1e-9) / ladder[i] / targetMidAu)),
+              ]
+            // A well that cannot fit both ends is centred on its strong end alone. Chasing a weak
+            // end that is out of reach anyway would only push the strong end toward the ceiling.
+            : [Math.abs(Math.log(m.well.neatAu / ladder[i] / targetMidAu))]
+        )
       );
       if (cost < bestCost - 1e-12) {
         bestCost = cost;
@@ -175,6 +237,8 @@ export function planDilutionSeries(
           containerId: m.well.containerId,
           neatAu: m.well.neatAu,
           projectedAu: m.well.neatAu / ladder[index],
+          projectedMinAu: m.auMin / ladder[index],
+          readableAtBothEnds: m.fitsBothEnds,
         }))
         .sort((a, b) => a.containerId - b.containerId),
     }))

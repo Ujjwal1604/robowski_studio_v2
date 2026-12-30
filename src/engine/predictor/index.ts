@@ -17,5 +17,6 @@ export * from './bondHighlight';
 export * from './backendClient';
 export * from './uvPredictor';
 export * from './epsilonLibrary';
+export * from './dilutionPlan';
 
 

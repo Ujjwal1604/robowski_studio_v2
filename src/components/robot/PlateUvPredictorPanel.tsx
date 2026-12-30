@@ -25,7 +25,11 @@ import {
   extractWellForPrediction,
   getSuggestedWellDisplay,
   isLikelyBlankSpectrumName,
+  listMeasuredEpsilon,
+  loadMeasuredEpsilonFromStorage,
   matchMeasuredDatasetToPlate,
+  planDilutionSeries,
+  formatPlanFactor,
   predictPlateUv,
   predictWellReactions,
   preprocessMeasuredForMatch,
@@ -40,6 +44,7 @@ import {
   type WellUvPrediction,
 } from '../../engine/predictor';
 import { PathlengthPicker } from './PathlengthPicker';
+import { MeasuredEpsilonModal, type EpsilonCandidate } from './MeasuredEpsilonModal';
 import type { RunResult, RunState } from '../../types';
 
 interface PlateUvPredictorPanelProps {
@@ -175,9 +180,22 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
   const [targetMinAu, setTargetMinAu] = useState<number>(0.3);
   const [targetMaxAu, setTargetMaxAu] = useState<number>(0.7);
   const [conversionPct, setConversionPct] = useState<number>(50);
-  const [dilutionBasis, setDilutionBasis] = useState<DilutionSizingBasis>('diagnostic');
+  /**
+   * Worst case, not the monitoring wavelength. You run the plate because you do not know the
+   * conversion, so sizing on an assumed one is only right if you already had the answer - and the
+   * two mistakes do not cost the same. Too dilute loses precision and you can re-read a stronger
+   * aliquot; too concentrated saturates the detector and the number still looks reasonable.
+   * The engine default stays 'diagnostic'; this is the bench preference, not a physics change.
+   */
+  const [dilutionBasis, setDilutionBasis] = useState<DilutionSizingBasis>('worst-case');
   const [epsilonScale, setEpsilonScale] = useState<number>(1.0);
   const [calibrationNote, setCalibrationNote] = useState<string | null>(null);
+  const [epsModalOpen, setEpsModalOpen] = useState(false);
+  /**
+   * Bumped whenever the measured-ε library changes, purely so the plate forecast recomputes. The
+   * library lives outside React, so nothing else would tell the memo below that it moved.
+   */
+  const [measuredEpsRev, setMeasuredEpsRev] = useState(0);
   const [measuredOverlayDilution, setMeasuredOverlayDilution] = useState<number>(10);
   const [heatmapMetric, setHeatmapMetric] = useState<HeatmapMetric>('diagnostic');
 
@@ -227,6 +245,14 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
       alive = false;
     };
   }, []);
+
+  // Measured molar absorptivities are stored in this browser, not in the run, so they are read
+  // once RDKit can canonicalise the structures they are keyed by.
+  useEffect(() => {
+    if (!rdkit) return;
+    const loaded = loadMeasuredEpsilonFromStorage(rdkit);
+    if (loaded.length) setMeasuredEpsRev((r) => r + 1);
+  }, [rdkit]);
 
   // Clamp plateIndex if run shrinks
   const totalPlates = Math.max(1, run?.plates || 1);
@@ -459,7 +485,55 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
     dilutionBasis,
     epsilonScale,
     measuredRefs,
+    measuredEpsRev,
   ]);
+
+  /**
+   * Distinct reagents across the plate, offered in the measured-ε editor so a structure rarely has
+   * to be typed. Products are left out: an ε you measured belongs to a compound you have in hand.
+   */
+  const epsilonCandidates = useMemo<EpsilonCandidate[]>(() => {
+    const seen = new Map<string, EpsilonCandidate>();
+    for (const w of plateUv?.wells ?? []) {
+      for (const sp of w.species) {
+        if (sp.role !== 'reagent' || !sp.smiles || seen.has(sp.smiles)) continue;
+        seen.set(sp.smiles, {
+          name: sp.name || sp.code,
+          smiles: sp.smiles,
+          predictedLambdaNm: sp.profile?.primaryLambdaNm ?? null,
+          predictedEpsilon: sp.profile?.primaryEpsilon ?? 0,
+        });
+      }
+    }
+    return [...seen.values()];
+  }, [plateUv]);
+
+  /**
+   * The fewest dilutions that put every well inside the target window, and what each well should
+   * then read. One factor per well is ideal and unworkable; one factor for the plate is workable
+   * and wrong. This is the smallest set that is actually correct.
+   */
+  const dilutionPlan = useMemo(() => {
+    // A well with no predicted absorbance is not a dilution problem - there is nothing to dilute,
+    // and the UV-silent count already reports it. Feeding it in here would list every empty well
+    // on the plate as unplanned.
+    const active = (plateUv?.wells ?? []).filter((w) => !w.excluded && w.sizingRefAu > 0);
+    return planDilutionSeries(
+      active.map((w) => ({
+        wellLabel: w.wellLabel,
+        containerId: w.containerId,
+        neatAu: w.sizingRefAu,
+      })),
+      { targetMinAu, targetMaxAu }
+    );
+  }, [plateUv, targetMinAu, targetMaxAu]);
+
+  /** Shown on the button so the library is visible without opening it. */
+  const measuredEpsCount = useMemo(
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    () => listMeasuredEpsilon().length,
+    [measuredEpsRev]
+  );
 
   // Selected well object (clamp to available wells on plate)
   const selectedWell = useMemo<WellUvPrediction | null>(() => {
@@ -1265,6 +1339,15 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                 Reset
               </button>
             )}
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => setEpsModalOpen(true)}
+              title="Enter a measured ε for one compound. Used instead of its class average, and not touched by the scale above."
+              style={{ height: 26, padding: '0 8px', fontSize: 11 }}
+            >
+              Measured ε{measuredEpsCount > 0 ? ` (${measuredEpsCount})` : ''}
+            </button>
           </div>
         </div>
 
@@ -1351,6 +1434,73 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
       )}
 
       {/* Unboxed Precision KPI Strip */}
+      {(dilutionPlan.steps.length > 0 || dilutionPlan.unplanned.length > 0) && (
+        <div className="card" style={{ padding: '11px 14px' }}>
+          <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap', marginBottom: 9 }}>
+            <span style={{ fontSize: 13, fontWeight: 700 }}>Dilution plan</span>
+            <span style={{ fontSize: 11.5, color: 'var(--mut)' }}>
+              {dilutionPlan.steps.length} dilution{dilutionPlan.steps.length === 1 ? '' : 's'} cover
+              {dilutionPlan.steps.length === 1 ? 's' : ''} all {dilutionPlan.wellsPlanned} well
+              {dilutionPlan.wellsPlanned === 1 ? '' : 's'}, every one landing in{' '}
+              {targetMinAu.toFixed(2)}–{targetMaxAu.toFixed(2)} AU
+            </span>
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+            {dilutionPlan.steps.map((step) => (
+              <div
+                key={step.factor}
+                style={{
+                  border: '1px solid var(--line)',
+                  borderRadius: 9,
+                  padding: '8px 10px',
+                  background: 'var(--bg2)',
+                  minWidth: 150,
+                  flex: '1 1 150px',
+                }}
+              >
+                <div
+                  className="font-mono tabular-nums"
+                  style={{ fontSize: 15, fontWeight: 700, color: 'var(--accfg)', marginBottom: 5 }}
+                >
+                  {formatPlanFactor(step.factor)}
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  {step.wells.map((w) => (
+                    <div
+                      key={w.containerId}
+                      className="font-mono tabular-nums"
+                      style={{ fontSize: 11.5, display: 'flex', justifyContent: 'space-between', gap: 10 }}
+                      title={`${w.wellLabel}: ${w.neatAu.toFixed(2)} AU undiluted`}
+                    >
+                      <span style={{ color: 'var(--fg2)' }}>{w.wellLabel}</span>
+                      <span style={{ color: 'var(--fg)' }}>{w.projectedAu.toFixed(2)} AU</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {dilutionPlan.unplanned.length > 0 && (
+            <div style={{ marginTop: 9, fontSize: 11.5, color: 'var(--mut)' }}>
+              {/* Grouped, because a whole plate off scale for one reason is one sentence, not 54. */}
+              {(['too-strong', 'too-faint'] as const).map((reason) => {
+                const group = dilutionPlan.unplanned.filter((u) => u.reason === reason);
+                if (!group.length) return null;
+                const shown = group.slice(0, 8).map((u) => u.wellLabel).join(', ');
+                return (
+                  <div key={reason} style={{ marginTop: 2 }}>
+                    <strong className="font-mono">{shown}</strong>
+                    {group.length > 8 ? ` and ${group.length - 8} more` : ''} — {group[0].note}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       <div
         style={{
           display: 'grid',
@@ -1385,13 +1535,19 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
 
         <div>
           <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--mut)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-            Uniform Plate Dilution
+            Dilutions Needed
           </div>
           <div className="font-mono tabular-nums" style={{ fontSize: 18, fontWeight: 700, color: 'var(--accfg)', marginTop: 2 }}>
-            {formatDilutionFactor(plateUv.uniformDilutionFactor)}
+            {dilutionPlan.steps.length === 0
+              ? '—'
+              : dilutionPlan.steps.map((s) => formatPlanFactor(s.factor).replace(' (neat)', '')).join(' · ')}
           </div>
           <div style={{ fontSize: 11, color: 'var(--mut)', marginTop: 1 }}>
-            {plateUv.wellsNeedingDilution} well{plateUv.wellsNeedingDilution === 1 ? '' : 's'} &gt; {targetMaxAu.toFixed(2)} AU ·{' '}
+            {/* This used to read "N wells > max AU", which was never what the number meant: it is
+                how many wells need diluting at all, measured on their undiluted absorbance. */}
+            {dilutionPlan.steps.length} for {dilutionPlan.wellsPlanned} well
+            {dilutionPlan.wellsPlanned === 1 ? '' : 's'}
+            {dilutionPlan.unplanned.length > 0 ? ` · ${dilutionPlan.unplanned.length} off scale` : ''} ·{' '}
             {dilutionBasis === 'diagnostic'
               ? `monitoring λ @ ${conversionPct}%`
               : dilutionBasis === 'peak-at-conv'
@@ -3120,9 +3276,26 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
           >
             Empirical RDKit chromophore rules estimate λ_max within ~10–20 nm and ε within ~30–50%
             for pre-run assay planning and dilution sizing. For quantitative fits, calibrate reagents
-            with measured spectra or use NNLS Deconvolution in Measured Spectra &amp; Analysis.
+            with measured spectra, enter a measured ε per compound, or use NNLS Deconvolution in
+            Measured Spectra &amp; Analysis.
           </div>
         </div>
+      )}
+
+      {/*
+        Mounted only while open, so its form starts from the plate as it stands now. Kept mounted,
+        the draft's solvent and the saved list would be whatever they were on the panel's first
+        render - for the sample-list tab, before any plate existed at all.
+      */}
+      {epsModalOpen && (
+        <MeasuredEpsilonModal
+          isOpen
+          onClose={() => setEpsModalOpen(false)}
+          onChanged={() => setMeasuredEpsRev((r) => r + 1)}
+          candidates={epsilonCandidates}
+          rdkit={rdkit}
+          defaultSolvent={plateUv?.wells?.[0]?.solvent?.solvent || ''}
+        />
       )}
     </div>
   );

@@ -4,6 +4,11 @@ import { RunResult, RunRow, RunState } from '../../types';
 import { createSubstructCounter } from './molQueries';
 import { analyzeChromophores, type ChromophoreResult, type UvBand } from './chromophores';
 import { extractWellForPrediction } from './plateBridge';
+import {
+  applyMeasuredEpsilon,
+  findMeasuredEpsilon,
+  getEpsilonLibraryRevision,
+} from './epsilonLibrary';
 import { MediumMode, WellPredictionResult } from './types';
 
 export type { UvBand };
@@ -210,8 +215,9 @@ export function predictMoleculeUvProfile(
   }
 
   // The solvent name matters, not just its polarity: the Woodward-Fieser solvent correction is
-  // tabulated per solvent.
-  const cacheKey = `${clean}|${solventInfo.solvent}|${solventInfo.polarity}|${medium}`;
+  // tabulated per solvent. The library revision is in the key because a measured epsilon entered
+  // now has to reach profiles this cache already holds.
+  const cacheKey = `${clean}|${solventInfo.solvent}|${solventInfo.polarity}|${medium}|e${getEpsilonLibraryRevision()}`;
   let map = profileCache.get(rdkit);
   if (!map) {
     map = new Map();
@@ -239,11 +245,19 @@ export function predictMoleculeUvProfile(
   const { bands, notes, chromophoreClass } = analysis;
 
   // Clamp wavelengths sensibly
-  const cleanBands = bands.map((b) => ({
+  const predictedBands = bands.map((b) => ({
     ...b,
     lambdaMaxNm: Math.max(195, Math.min(680, Math.round(b.lambdaMaxNm))),
     epsilonMax: Math.max(0, Math.round(b.epsilonMax)),
   }));
+
+  // A measured epsilon for this exact structure outranks the class average, so it is applied
+  // before anything downstream - the primary band, the colour hint, the synthesized spectrum and
+  // the dilution sizing - gets to look at the numbers.
+  const measured = findMeasuredEpsilon(clean, rdkit);
+  const override = applyMeasuredEpsilon(predictedBands, measured, { solvent: solventInfo.solvent });
+  const cleanBands = override.bands;
+  if (override.applied) notes.push(...override.notes);
 
   // Pick the most diagnostically prominent band: the longest-wavelength band that actually carries
   // intensity, else the strongest. A band must clear ε 400 AND a quarter of the strongest band to
@@ -269,7 +283,8 @@ export function predictMoleculeUvProfile(
     primaryEpsilon: primary ? primary.epsilonMax : 0,
     visibleColorHint: primary ? visibleColorFromLambda(primary.lambdaMaxNm, primary.epsilonMax) : null,
     notes,
-    isEmpirical: true,
+    // A measured epsilon is the one thing here that is not an empirical estimate.
+    isEmpirical: !override.applied,
   };
 
   map.set(cacheKey, profile);
@@ -511,7 +526,10 @@ export function predictWellUv(
     } else {
       profile = predictMoleculeUvProfile(rdkit, sub.smiles, { solvent: solvent.solvent, medium });
       const rawEps = synthesizeEpsilonSpectrum(profile.bands);
-      eps = epsilonScale === 1 ? rawEps : rawEps.map((v) => v * epsilonScale);
+      // The epsilon scale exists to correct a class average. A profile carrying a measured epsilon
+      // has nothing to correct, so scaling it too would be a second, unasked-for correction.
+      const scale = profile.isEmpirical ? epsilonScale : 1;
+      eps = scale === 1 ? rawEps : rawEps.map((v) => v * scale);
     }
 
     species.push({
@@ -604,7 +622,9 @@ export function predictWellUv(
       }
       const profile = predictMoleculeUvProfile(rdkit, sp.smiles, { solvent: solvent.solvent, medium });
       const rawEps = synthesizeEpsilonSpectrum(profile.bands);
-      const eps = epsilonScale === 1 ? rawEps : rawEps.map((v) => v * epsilonScale);
+      // Same reasoning as the reagents above: a measured epsilon is not scaled.
+      const pScale = profile.isEmpirical ? epsilonScale : 1;
+      const eps = pScale === 1 ? rawEps : rawEps.map((v) => v * pScale);
       species.push({
         id: `prod_${pIdx}_${sp.key}`,
         code: `P${pIdx + 1}`,

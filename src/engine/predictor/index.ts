@@ -16,5 +16,6 @@ export * from './lcmsTargets';
 export * from './bondHighlight';
 export * from './backendClient';
 export * from './uvPredictor';
+export * from './epsilonLibrary';
 
 

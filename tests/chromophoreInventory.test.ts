@@ -186,3 +186,131 @@ describe('Bench inventory regression fixture', () => {
     }
   });
 });
+
+/**
+ * The model's principal band for every compound above, frozen.
+ *
+ * This is NOT measured data and claims no accuracy: it is a snapshot of what the model says today.
+ * It exists because the measured harness in epsilonAccuracy.test.ts provably cannot guard these
+ * numbers - that fixture reports each compound's longest-wavelength maximum, while the band pinned
+ * here is the strongest one, and for quinoline those are 311 nm and 226 nm respectively. Breaking
+ * the 226 nm constant leaves the measured harness green. It does not leave this green.
+ *
+ * That is the exact shape of the regression that moved a real plate: one class constant changed,
+ * every dilution moved, nothing failed. Any deliberate change to a chromophore constant will fail
+ * here; update the number in the same commit and the diff then records what moved and by how much.
+ *
+ * Solvent is DMSO because that is the plate solvent. Wavelengths are exact; epsilon is allowed 2%
+ * of drift so that an unrelated rounding change does not spam the diff.
+ */
+const EPSILON_SNAPSHOT: Array<[name: string, lambdaNm: number, epsilon: number]> = [
+  ["Morpholine", 0, 0],
+  ["1H-1,2,3-Triazole", 206, 4500],
+  ["Cyanuric chloride", 249, 2000],
+  ["3,5-Diamino-1,2,4-triazole", 206, 4500],
+  ["1H-Benzotriazol-1-ylmethyl isocyanide", 250, 6300],
+  ["(2-aminopyrimidin-5-yl)boronic acid", 249, 2000],
+  ["2,3-Pyrazinedicarboxylic Acid", 238, 13000],
+  ["4-Methyl-5-imidazolecarboxaldehyde", 283, 13000],
+  ["5-Aminobenzimidazole", 250, 6300],
+  ["2,4-dihydroxypyridine", 226, 6300],
+  ["Furfuryl isocyanate", 198, 10000],
+  ["1-(tert-Butoxycarbonyl)-2-pyrroleboronic Acid", 208, 15000],
+  ["1,2,3,9-Tetrahydro-4H-carbazol-4-one", 220, 35000],
+  ["2-Hydrazinoquinoline", 226, 35500],
+  ["Glycoluril", 208, 65],
+  ["2-Cyclopenten-1-one", 207, 11000],
+  ["Alloxan Monohydrate", 253, 5000],
+  ["2,2-Dimethyl-1,3-dioxane-4,6-dione", 208, 65],
+  ["Thiosemicarbazide", 245, 11000],
+  ["3-Cyclohexene-1-carboxaldehyde", 283, 22],
+  ["2,5-Hexanedione", 283, 22],
+  ["dithioerythritol", 0, 0],
+  ["Ethyl cyanoacetate", 208, 65],
+  ["4-Nitrobenzenesulfonyl chloride", 228, 8500],
+  ["2,4,6-Trihydroxyacetophenone monohydrate", 283, 15530],
+  ["3,4-Diaminofurazan", 209, 4000],
+  ["Bismuthiol", 335, 18000],
+  ["6-Bromoimidazo[1,2-b]pyridazine", 205, 20000],
+  ["4,5-Diamino-2,6-mercaptopyrimidine", 335, 18000],
+  ["6-Chloro-2,4-dimethoxypyrimidine", 249, 2000],
+  ["3-(3,5-Dimethylisoxazol-4-yl)propanoic acid", 209, 4000],
+  ["3-(1H-Pyrazol-1-yl)propanoic acid", 206, 4500],
+  ["3-(Pyrazin-2-yl)propanoic acid", 249, 2000],
+  ["6,7-Difluoroquinoxaline", 238, 38000],
+  ["3-Chloro-7-fluoro-1H-indazole", 250, 6300],
+  ["Pyrrole", 208, 15000],
+  ["3-Furylboronic Acid", 198, 10000],
+  ["3-(2-Thiazolyl)propionic acid", 231, 3900],
+  ["3-aminocumarine", 276, 11000],
+  ["3-(1-Methyl-1H-indol-3-yl)propanoic acid", 220, 35000],
+  ["3-Pyrroline", 0, 0],
+  ["Cyclobutanone", 283, 22],
+  ["5-Formyl-2-thiopheneboronic Acid", 283, 13000],
+  ["1,3-Dimethylurea", 208, 65],
+  ["2-Bromoethanol", 0, 0],
+  ["2-Amino-2-methyl-1,3-propanediol", 0, 0],
+  ["3-(Thiophen-3-yl)propanoic acid", 229, 7100],
+  ["2,3,4,5-Tetrahydro-1H-3-benzazepine", 228, 8600],
+  ["N-Cyclohexylaniline", 228, 8600],
+  ["4-Aminobutan-1-ol", 0, 0],
+  ["1-Phenylcyclohexanol", 207, 7400],
+  ["2,4-Dibromo-1-naphthol", 221, 133000],
+  ["1-Benzosuberone", 247, 13392],
+  ["Tetrachlorohydroquinone", 209, 6200],
+  ["2-Bromo-1-indanol", 207, 7400],
+  ["Cyclohexyl Phenyl Ketone", 244, 13000],
+  ["4-amino-1-benzylpiperidine", 228, 8600],
+  ["S-(Thiobenzoyl)thioglycolic acid", 300, 9500],
+  ["3-Phenylpropiolaldehyde", 246, 14500],
+  ["N-Butylaniline", 228, 8600],
+  ["Methyl Cinnamate", 284, 21000],
+  ["4-Aminopyridine-3-carboxaldehyde", 273, 16456],
+  ["ethyl benzoylacetate", 244, 13000],
+  ["N-(Pyridin-4-ylmethyl)guanidine", 249, 2000],
+  ["2-Amino-3,5-dibromobenzoic acid", 245, 15400],
+  ["N-(4-Nitrophenyl)formamide", 299, 13800],
+  ["p-Toluenesulfonylmethyl Isocyanide", 221, 9000],
+  ["3-(2,4-Dioxopyrimidin-1-yl)propanoic acid", 256, 8200],
+  ["4-Chloro-6,7-dimethoxyquinoline", 226, 35500],
+  ["Phenylglyoxal", 244, 13000],
+  ["Anthranilic acid", 241, 15400],
+  ["A 1,2,3,9-tetrahydro-4H-carbazol-4-one", 220, 35000],
+  ["B 2-hydrazinoquinoline", 226, 35500],
+  ["D 3-aminocoumarin", 276, 11000],
+  ["E 5-formyl-2-thiopheneboronic acid", 283, 13000],
+  ["F ethyl benzoylacetate", 244, 13000],
+];
+
+/**
+ * The six reagents of the real Suzuki plate, which are pinned alongside the shelf because they are
+ * the ones whose dilutions actually moved. They are declared again here because the copy above
+ * lives inside a test body.
+ */
+const PLATE_REAGENTS: Array<[string, string]> = [
+  ['A 1,2,3,9-tetrahydro-4H-carbazol-4-one', 'O=C1CCCc2[nH]c3ccccc3c21'],
+  ['B 2-hydrazinoquinoline', 'NNc1ccc2ccccc2n1'],
+  ['D 3-aminocoumarin', 'Nc1cc2ccccc2oc1=O'],
+  ['E 5-formyl-2-thiopheneboronic acid', 'O=Cc1ccc(B(O)O)s1'],
+  ['F ethyl benzoylacetate', 'CCOC(=O)CC(=O)c1ccccc1'],
+];
+
+describe('The model does not change its mind quietly', () => {
+  it.each(EPSILON_SNAPSHOT)('%s stays at %i nm, eps %i', (name, lambdaNm, epsilon) => {
+    const smiles =
+      INVENTORY.find(([n]) => n === name)?.[1] ?? PLATE_REAGENTS.find(([n]) => n === name)?.[1];
+    expect(smiles, name + ' is pinned but no longer in the inventory').toBeDefined();
+    const p = predictMoleculeUvProfile(rdkit, smiles as string, { solvent: 'DMSO', medium: 'neutral' });
+    const strongest = p.bands.length
+      ? [...p.bands].sort((a, b) => b.epsilonMax - a.epsilonMax)[0]
+      : null;
+    if (!epsilon) {
+      expect(strongest?.epsilonMax ?? 0).toBe(0);
+      return;
+    }
+    expect(strongest).toBeTruthy();
+    expect(strongest!.lambdaMaxNm).toBe(lambdaNm);
+    expect(strongest!.epsilonMax).toBeGreaterThan(epsilon * 0.98);
+    expect(strongest!.epsilonMax).toBeLessThan(epsilon * 1.02);
+  });
+});

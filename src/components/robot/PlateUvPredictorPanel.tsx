@@ -30,6 +30,8 @@ import {
   matchMeasuredDatasetToPlate,
   planDilutionSeries,
   formatPlanFactor,
+  DEFAULT_TARGET_MIN_AU,
+  DEFAULT_TARGET_MAX_AU,
   predictPlateUv,
   predictWellReactions,
   preprocessMeasuredForMatch,
@@ -45,6 +47,7 @@ import {
 } from '../../engine/predictor';
 import { PathlengthPicker } from './PathlengthPicker';
 import { MeasuredEpsilonModal, type EpsilonCandidate } from './MeasuredEpsilonModal';
+import { UvTermHelp, UvGlossaryCard } from './UvGlossary';
 import type { RunResult, RunState } from '../../types';
 
 interface PlateUvPredictorPanelProps {
@@ -66,12 +69,22 @@ interface PlateUvPredictorPanelProps {
    * running the predictor over it would only burn time.
    */
   skipReactionPrediction?: boolean;
+  /**
+   * Says the caller supplies the plate and nothing else may stand in for it. Without this the
+   * panel falls back to the run the user is building, so the sample-list tab showed that run's
+   * 54 wells - and its "add SMILES in Setup" prompt - to someone who had not pasted anything yet.
+   * That answered a different question from the one the tab asks.
+   */
+  callerOwnsPlate?: boolean;
 }
 
 type HeatmapMetric = 'diagnostic' | 'lambda' | 'dilution' | 'peakAbs' | 'match';
 
 const ROW_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
 const COLS = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+/** Stands in for "the caller owns the plate and has not given me one yet". */
+const EMPTY_RUN = { rows: [], plates: 0 } as unknown as RunResult;
 
 function downloadCsvFile(filename: string, content: string): void {
   const blob = new Blob([content], { type: 'text/csv;charset=utf-8' });
@@ -152,6 +165,7 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
   header,
   emptyState,
   skipReactionPrediction,
+  callerOwnsPlate,
 }) => {
   const {
     state: appState,
@@ -163,7 +177,14 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
   // A caller supplying its own plate replaces both, so nothing below has to know the difference.
   const usingOverride = Boolean(stateOverride && runOverride);
   const state = usingOverride ? (stateOverride as RunState) : appState;
-  const run = usingOverride ? (runOverride as RunResult) : appRun;
+  // A caller that owns the plate and has not supplied one yet has nothing to show, which is not
+  // the same as the app's run being available to show instead. An empty run takes the panel down
+  // to its empty state rather than quietly answering about a different plate.
+  const run = usingOverride
+    ? (runOverride as RunResult)
+    : callerOwnsPlate
+      ? (EMPTY_RUN as RunResult)
+      : appRun;
   const triMeta = usingOverride ? [] : appTriMeta;
   const expFileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -177,8 +198,9 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
   // most accurate, while leaving about 3x of room under the 1.5 AU point where readings stop being
   // trustworthy. That margin matters because molar absorptivities here are class averages, not
   // measured values: see the epsilon scale below, which is how one measured well fixes them.
-  const [targetMinAu, setTargetMinAu] = useState<number>(0.3);
-  const [targetMaxAu, setTargetMaxAu] = useState<number>(0.7);
+  // Shared with the spectrum viewer, which used to disagree with this panel. See uvTargets.ts.
+  const [targetMinAu, setTargetMinAu] = useState<number>(DEFAULT_TARGET_MIN_AU);
+  const [targetMaxAu, setTargetMaxAu] = useState<number>(DEFAULT_TARGET_MAX_AU);
   const [conversionPct, setConversionPct] = useState<number>(50);
   /**
    * Worst case, not the monitoring wavelength. You run the plate because you do not know the
@@ -656,6 +678,8 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
     let measuredSpecName: string | null = null;
     let measuredValues: Array<number | null> | null = null;
     let measuredPreprocessedValues: number[] | null = null;
+    /** 1 means the measured curve is drawn at its real absorbance; anything else means it is not. */
+    let measuredScaleFactor = 1;
     if (measuredDataset && overlayEnabled) {
       const resolvedId =
         manualWellSpecs[selectedWell.containerId] ||
@@ -685,6 +709,10 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
             if (mixture[i] > maxPred) maxPred = mixture[i];
           }
           const factor = maxMeas > 0.01 && maxPred > 0.01 ? maxPred / maxMeas : 1;
+          // Kept so the legend can own up to it. The curve drawn here is no longer the absorbance
+          // that was measured, but the axis still reads AU, so without the number on screen you
+          // cannot tell what the experiment actually gave you.
+          measuredScaleFactor = factor;
           measuredValues = rawInterp.map((v) => (v == null ? null : v * factor));
         } else {
           measuredValues = rawInterp;
@@ -737,6 +765,7 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
       productOnly,
       measuredValues,
       measuredPreprocessedValues,
+      measuredScaleFactor,
       measuredSpecId,
       measuredSpecName,
       maxY,
@@ -991,6 +1020,9 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
             'Exp Peak λ (nm)',
             'Δλ_max (nm)',
             'Best-Fit Conv (%)',
+            // Without this the exported conversion outlives the warning the screen gave it.
+            'Conv Resolvable',
+            'Conv Sweep Spread (pts)',
           ]
         : []),
     ];
@@ -1028,6 +1060,8 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                 m?.measuredPeakWlNm ?? '',
                 m?.deltaLambdaNm ?? '',
                 m ? m.bestFitConversionPct : '',
+                m ? (m.conversionResolvable ? 'yes' : 'no') : '',
+                m ? m.conversionSpreadPct.toFixed(1) : '',
               ]
             : []),
         ]
@@ -1187,6 +1221,21 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       {header}
+      {/* Closed by default: one line for someone who knows the terms, the whole vocabulary for
+          someone who does not. No control is removed or simplified to make room for it. */}
+      <UvGlossaryCard
+        terms={[
+          'absorbance',
+          'targetWindow',
+          'pathlength',
+          'sizingBasis',
+          'conversion',
+          'lambdaMax',
+          'epsilon',
+          'epsilonScale',
+          'solventCutoff',
+        ]}
+      />
       {/* Top Instrument Control Bar */}
       <div
         className="card"
@@ -1231,6 +1280,7 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
           {/* Dilution Sizing Basis */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--fg2)' }}>Size Dilution By</span>
+            <UvTermHelp term="sizingBasis" />
             <div className="seg sm">
               <button
                 type="button"
@@ -1267,13 +1317,14 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
             >
               Target AU
             </span>
+            <UvTermHelp term="targetWindow" />
             <input
               type="number"
               step="0.05"
               min="0.1"
               max="2.0"
               value={targetMinAu}
-              onChange={(e) => setTargetMinAu(Math.max(0.05, Number(e.target.value) || 0.3))}
+              onChange={(e) => setTargetMinAu(Math.max(0.05, Number(e.target.value) || DEFAULT_TARGET_MIN_AU))}
               className="font-mono tabular-nums numField"
               aria-label="Lowest absorbance to aim for"
             />
@@ -1284,17 +1335,17 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
               min="0.2"
               max="3.0"
               value={targetMaxAu}
-              onChange={(e) => setTargetMaxAu(Math.max(0.2, Number(e.target.value) || 0.7))}
+              onChange={(e) => setTargetMaxAu(Math.max(0.2, Number(e.target.value) || DEFAULT_TARGET_MAX_AU))}
               className="font-mono tabular-nums numField"
               aria-label="Highest absorbance to aim for"
             />
-            {(targetMinAu !== 0.3 || targetMaxAu !== 0.7) && (
+            {(targetMinAu !== DEFAULT_TARGET_MIN_AU || targetMaxAu !== DEFAULT_TARGET_MAX_AU) && (
               <button
                 type="button"
                 className="btn sm"
                 onClick={() => {
-                  setTargetMinAu(0.3);
-                  setTargetMaxAu(0.7);
+                  setTargetMinAu(DEFAULT_TARGET_MIN_AU);
+                  setTargetMaxAu(DEFAULT_TARGET_MAX_AU);
                 }}
                 style={{ height: 26, padding: '0 7px', fontSize: 11 }}
                 title="Back to 0.3-0.7 AU"
@@ -1312,6 +1363,7 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
             >
               ε Scale
             </span>
+            <UvTermHelp term="epsilonScale" />
             <input
               type="number"
               step="0.05"
@@ -2042,6 +2094,7 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                 >
                   <SlidersHorizontal size={13} style={{ color: 'var(--mut)', flexShrink: 0 }} />
                   <span style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>Conversion</span>
+                  <UvTermHelp term="conversion" />
                   <input
                     type="range"
                     min={0}
@@ -2058,6 +2111,20 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                     {conversionPct}%
                   </span>
                 </label>
+
+                {/* Under worst-case sizing this slider moves the curve but not a single dilution
+                    factor, because worst case already spans 0-100%. The slider sits beside the
+                    dilution numbers looking like it drives them, so it says plainly that it does
+                    not rather than leaving that to be discovered. */}
+                {dilutionBasis === 'worst-case' && (
+                  <span
+                    style={{ fontSize: 11, color: 'var(--mut)', flex: '1 1 100%' }}
+                    title="Worst case takes the strongest the well can ever be, across every conversion. Switch to Full Peak or Monitoring λ to have this slider change the dilution."
+                  >
+                    Changes the curve only — with Worst Case sizing the dilutions stay the same at
+                    every conversion.
+                  </span>
+                )}
 
                 <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, fontSize: 11.5 }}>
                   <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer', color: 'var(--fg2)' }}>
@@ -2230,6 +2297,7 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                               />
                               Match height
                             </label>
+                            <UvTermHelp term="matchHeight" />
                             <span
                               style={{
                                 display: 'inline-flex',
@@ -2782,9 +2850,24 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                     </span>
                   )}
                   {chartSeries.measuredSpecName && (
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <span
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                      title={
+                        Math.abs(chartSeries.measuredScaleFactor - 1) > 0.01
+                          ? `Drawn at ${chartSeries.measuredScaleFactor.toFixed(2)}x its measured height so its shape can be compared with the prediction. Heights on the axis are not this curve's real absorbance — turn off "Match height" to see that.`
+                          : 'Drawn at its real measured absorbance.'
+                      }
+                    >
                       <i style={{ width: 14, height: 2, background: '#dc2626', display: 'inline-block' }} />
                       Measured: {chartSeries.measuredSpecName}
+                      {/* "Match height" is on by default and silently multiplies this curve, while
+                          the axis still reads AU. Naming the factor is what makes the chart
+                          honest about which curve you can read a number off. */}
+                      {Math.abs(chartSeries.measuredScaleFactor - 1) > 0.01 && (
+                        <em style={{ color: 'var(--warn, #d08b2c)', fontStyle: 'normal', fontWeight: 600 }}>
+                          (×{chartSeries.measuredScaleFactor.toFixed(2)} to match height — not real AU)
+                        </em>
+                      )}
                     </span>
                   )}
                 </div>
@@ -2796,7 +2879,12 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                       {formatAu(hoverMixAu)} · ΔA:{' '}
                       {hoverMixAu - hoverReactantAu >= 0 ? '+' : ''}
                       {formatAu(hoverMixAu - hoverReactantAu)}
-                      {hoverMeasuredAu != null ? ` · Meas: ${formatAu(hoverMeasuredAu)}` : ''}
+                      {/* Undo the display scaling before quoting a number: the chart may stretch
+                          the measured curve to compare shapes, but a readout saying "Meas" has to
+                          be what the instrument actually gave. */}
+                      {hoverMeasuredAu != null
+                        ? ` · Meas: ${formatAu(hoverMeasuredAu / (chartSeries?.measuredScaleFactor || 1))}`
+                        : ''}
                     </>
                   ) : (
                     <span style={{ color: 'var(--mut)' }}>
@@ -2910,7 +2998,10 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                           />
                           Residual plot
                         </label>
+                        {/* Offering to snap the slider to a conversion the data cannot resolve is
+                            an invitation to record a number the measurement never supported. */}
                         {selectedWell.hasReactionPrediction &&
+                          activeMatch.conversionResolvable &&
                           Math.abs(activeMatch.bestFitConversionPct - conversionPct) >= 4 && (
                             <button
                               type="button"
@@ -2937,7 +3028,13 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                         gap: 8,
                       }}
                     >
-                      <div style={{ padding: '6px 8px', borderRadius: 5, background: 'var(--panel)', border: '1px solid var(--line2)' }}>
+                      {/* These four tiles were the densest jargon in the app and carried no
+                          explanation at all. The numbers and their proper names are untouched;
+                          the tooltip says what each one tells you. */}
+                      <div
+                        style={{ padding: '6px 8px', borderRadius: 5, background: 'var(--panel)', border: '1px solid var(--line2)' }}
+                        title="How closely the measured curve's shape follows the predicted one, ignoring how tall either is. 100% is the same shape. Above about 95% the two agree; below about 80% something different is in the well. The small line underneath is the same comparison against pure starting material and pure product, so you can see which one it resembles more."
+                      >
                         <div style={{ fontSize: 10, fontWeight: 600, color: 'var(--mut)', textTransform: 'uppercase' }}>
                           Shape Match (Cosine)
                         </div>
@@ -2949,7 +3046,10 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                         </div>
                       </div>
 
-                      <div style={{ padding: '6px 8px', borderRadius: 5, background: 'var(--panel)', border: '1px solid var(--line2)' }}>
+                      <div
+                        style={{ padding: '6px 8px', borderRadius: 5, background: 'var(--panel)', border: '1px solid var(--line2)' }}
+                        title="How much of the measured curve the prediction accounts for (R², where 1.00 is all of it), and the typical gap between the two as a percentage of the peak (nRMSE, where smaller is better). Shape Match ignores height; these two do not, so a good shape with a poor R² usually means the app guessed the strength wrong, not the chemistry."
+                      >
                         <div style={{ fontSize: 10, fontWeight: 600, color: 'var(--mut)', textTransform: 'uppercase' }}>
                           Fit R² · nRMSE
                         </div>
@@ -2961,7 +3061,10 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                         </div>
                       </div>
 
-                      <div style={{ padding: '6px 8px', borderRadius: 5, background: 'var(--panel)', border: '1px solid var(--line2)' }}>
+                      <div
+                        style={{ padding: '6px 8px', borderRadius: 5, background: 'var(--panel)', border: '1px solid var(--line2)' }}
+                        title="How far the tallest peak you measured sits from where the app expected it, in nanometres. Within about 10 nm is normal, since the app works from class averages rather than measured values. A much larger offset means the colour is coming from something other than the product you drew."
+                      >
                         <div style={{ fontSize: 10, fontWeight: 600, color: 'var(--mut)', textTransform: 'uppercase' }}>
                           Peak Offset (Δλ_max)
                         </div>
@@ -2975,16 +3078,43 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                         </div>
                       </div>
 
-                      <div style={{ padding: '6px 8px', borderRadius: 5, background: 'var(--panel)', border: '1px solid var(--line2)' }}>
+                      <div
+                        style={{ padding: '6px 8px', borderRadius: 5, background: 'var(--panel)', border: '1px solid var(--line2)' }}
+                        title={
+                          activeMatch.conversionResolvable
+                            ? "The conversion whose predicted curve looks most like what you measured - the app's read on how far this well has gone. Trust it only as far as Shape Match allows: if that is low, the curve it matched was not a good likeness of anything."
+                            : selectedWell.hasReactionPrediction
+                              ? `Starting material and product are predicted to absorb almost identically here: across the whole 0-100% sweep the shape match moves by only ${activeMatch.conversionSpreadPct.toFixed(1)} points. Every conversion fits about as well, so this number is the search grid talking, not your chemistry. Use HPLC, NMR or a different wavelength to tell how far this well went.`
+                              : 'No product is predicted to form in this well, so there is no conversion to measure. Draw the reaction in Setup if you expect one.'
+                        }
+                      >
                         <div style={{ fontSize: 10, fontWeight: 600, color: 'var(--mut)', textTransform: 'uppercase' }}>
                           Best-Fit Conversion
                         </div>
-                        <div className="font-mono tabular-nums" style={{ fontSize: 15, fontWeight: 700, color: 'var(--accfg)', marginTop: 1 }}>
-                          ~{activeMatch.bestFitConversionPct}%
-                        </div>
-                        <div style={{ fontSize: 10, color: 'var(--mut)' }}>
-                          Best cosine: {activeMatch.bestFitCosinePct.toFixed(1)}% (R² {activeMatch.bestFitRSquared.toFixed(2)})
-                        </div>
+                        {/* A flat sweep used to print a confident accent-coloured "~100%" beside a
+                            verdict saying the opposite. When conversion cannot be resolved, the
+                            number is not an answer, so it does not get to look like one. */}
+                        {activeMatch.conversionResolvable ? (
+                          <>
+                            <div className="font-mono tabular-nums" style={{ fontSize: 15, fontWeight: 700, color: 'var(--accfg)', marginTop: 1 }}>
+                              ~{activeMatch.bestFitConversionPct}%
+                            </div>
+                            <div style={{ fontSize: 10, color: 'var(--mut)' }}>
+                              Best cosine: {activeMatch.bestFitCosinePct.toFixed(1)}% (R² {activeMatch.bestFitRSquared.toFixed(2)})
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--mut)', marginTop: 1 }}>
+                              {selectedWell.hasReactionPrediction ? "Can't tell" : 'No reaction'}
+                            </div>
+                            <div style={{ fontSize: 10, color: 'var(--mut)' }}>
+                              {selectedWell.hasReactionPrediction
+                                ? `Reactants and product absorb alike here (${activeMatch.conversionSpreadPct.toFixed(1)} pt spread)`
+                                : 'Nothing predicted to form in this well'}
+                            </div>
+                          </>
+                        )}
                       </div>
                     </div>
 
@@ -3209,16 +3339,22 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                         <td className="font-mono tabular-nums" style={{ textAlign: 'right' }}>
                           {sp.concMm.toFixed(1)}
                         </td>
-                        <td style={{ fontSize: 11.5, color: 'var(--fg2)', maxWidth: 220 }}>
-                          {sp.profile.visibleColorHint ? (
-                            <span style={{ fontWeight: 600, color: 'var(--fg)' }}>
-                              {sp.profile.visibleColorHint}
-                            </span>
-                          ) : sp.profile.notes[0] ? (
-                            <span>{sp.profile.notes[0]}</span>
-                          ) : (
-                            <span style={{ color: 'var(--mut)' }}>Colorless (UV only)</span>
-                          )}
+                        {/* The global table rule is `td { white-space: nowrap }`, so a note this
+                            long could never wrap: maxWidth alone did not clip it and the sentence
+                            ran straight under the next column, printing one species' note on top
+                            of another's. Wrapping inside a sized div is what actually holds it. */}
+                        <td style={{ fontSize: 11.5, color: 'var(--fg2)', whiteSpace: 'normal' }}>
+                          <div style={{ maxWidth: 240, whiteSpace: 'normal', overflowWrap: 'anywhere', lineHeight: 1.35 }}>
+                            {sp.profile.visibleColorHint ? (
+                              <span style={{ fontWeight: 600, color: 'var(--fg)' }}>
+                                {sp.profile.visibleColorHint}
+                              </span>
+                            ) : sp.profile.notes[0] ? (
+                              <span>{sp.profile.notes[0]}</span>
+                            ) : (
+                              <span style={{ color: 'var(--mut)' }}>Colorless (UV only)</span>
+                            )}
+                          </div>
                         </td>
                         {measuredChoices.length > 0 && (
                           <td>

@@ -18,5 +18,6 @@ export * from './backendClient';
 export * from './uvPredictor';
 export * from './epsilonLibrary';
 export * from './dilutionPlan';
+export * from './uvTargets';
 
 

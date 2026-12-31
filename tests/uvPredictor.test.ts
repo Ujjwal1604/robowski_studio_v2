@@ -335,6 +335,38 @@ describe('RDKit Chromophore & Beer-Lambert Plate UV-Vis Predictor', () => {
     expect(plateMatch.productMatchCount).toBe(1);
     expect(plateMatch.meanBestCosinePct).toBeGreaterThan(99);
     expect(plateMatch.byContainerId[0].bestFitConversionPct).toBeGreaterThanOrEqual(70);
+
+    // 5. A real 75% spectrum resolves conversion; the sweep has to actually move to claim that.
+    expect(match75!.conversionResolvable).toBe(true);
+    expect(match75!.conversionSpreadPct).toBeGreaterThanOrEqual(2);
+  });
+
+  it('refuses to name a conversion when reactants and product absorb alike', () => {
+    // A well whose predicted curve barely changes as the reaction runs: the only thing separating
+    // 0% from 100% is a touch of noise. The objective mixes cosine with R², so it will still crown
+    // some conversion - the point is that the result must not present that winner as an answer.
+    const flatWell = {
+      wellIndex: 0,
+      wellLabel: 'A1',
+      hasReactionPrediction: true,
+      diagnosticCue: 'none',
+      solvent: { solvent: 'DMSO', cutoffNm: 268 },
+      reactantAbs: UV_PRED_WAVELENGTHS.map((wl) => Math.exp(-0.5 * Math.pow((wl - 320) / 30, 2))),
+      productMixAbs: UV_PRED_WAVELENGTHS.map(
+        (wl) => 1.001 * Math.exp(-0.5 * Math.pow((wl - 320.2) / 30 , 2))
+      ),
+    } as unknown as Parameters<typeof compareMeasuredToPredictedWell>[0];
+
+    const measured = UV_PRED_WAVELENGTHS.map((wl) => 0.5 * Math.exp(-0.5 * Math.pow((wl - 320) / 30, 2)));
+    const m = compareMeasuredToPredictedWell(flatWell, UV_PRED_WAVELENGTHS, measured, {
+      conversionFraction: 0.5,
+      spectrumId: 'flat',
+      spectrumName: 'Flat',
+    });
+
+    expect(m).not.toBeNull();
+    expect(m!.conversionSpreadPct).toBeLessThan(2);
+    expect(m!.conversionResolvable).toBe(false);
   });
 
   it('matches real-world NanoDrop sample names (zero-padded, glued, numeric vials, by-order with SKIP wells) and applies blank/baseline preprocessing', () => {

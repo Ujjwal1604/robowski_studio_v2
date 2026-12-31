@@ -31,39 +31,47 @@ export const UvVisView: React.FC = () => {
           <h2 style={{ margin: 0, fontSize: 17, fontWeight: 700, color: 'var(--fg)' }}>
             UV-Vis Spectroscopy
           </h2>
+          {/* Said as what you are trying to do. The old lines quoted a 0.50-1.00 AU window that
+              no longer matched either panel, and leaned on words - deconvolve, NanoDrop, AU -
+              that someone new to UV has no way to act on. */}
           <div style={{ fontSize: 12.5, color: 'var(--mut)', marginTop: 2 }}>
             {uvMode === 'viewer'
-              ? 'Inspect measured NanoDrop spectra, plan 0.50–1.00 AU dilutions, and deconvolve mixtures.'
+              ? 'You already measured something. Load the readings, see them on a chart, work out how much to dilute, and find out what a mixture is made of.'
               : uvMode === 'predict'
-                ? 'Predict 54-well plate UV-Vis spectra, product wavelength shifts, and pre-run dilution factors.'
-                : 'Paste a list of compounds with concentrations and get a dilution for each one.'}
+                ? 'You have a plate planned but have not run it. See what each well should look like, and how much to dilute it, before you touch the bench.'
+                : 'You have a list of compounds. Paste it and get a dilution for each one.'}
           </div>
         </div>
 
+        {/* Named for the situation you are in, not for the machinery behind each one, so the
+            choice can be made without knowing what the machinery is called. */}
         <div className="seg">
           <button
             type="button"
             className={uvMode === 'viewer' ? 'on' : ''}
             onClick={() => setUvMode('viewer')}
+            title="Readings you have already taken: load the file your instrument saved and work with it."
           >
             <Activity size={14} />
-            Measured Spectra &amp; Analysis
+            Measured Spectra
           </button>
           <button
             type="button"
             className={uvMode === 'predict' ? 'on' : ''}
             onClick={() => setUvMode('predict')}
+            title="A plate you have planned but not run: see what each well should look like, and how much to dilute it."
           >
             <Sparkles size={14} />
-            Plate UV Prediction
+            Plate Forecast
           </button>
           <button
             type="button"
             className={uvMode === 'samples' ? 'on' : ''}
             onClick={() => setUvMode('samples')}
+            title="A list of compounds: paste it and get a dilution for each one."
           >
             <ListChecks size={14} />
-            Sample List Dilution
+            Sample List
           </button>
         </div>
       </div>

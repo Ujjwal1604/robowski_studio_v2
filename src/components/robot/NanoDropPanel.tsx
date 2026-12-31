@@ -23,6 +23,12 @@ import {
 } from 'lucide-react';
 import type { RobotHardwareState } from '../../engine/predictor/backendClient';
 import {
+  DEFAULT_TARGET_MAX_AU,
+  DEFAULT_TARGET_MIN_AU,
+  OPTIMAL_ABSORBANCE_AU,
+} from '../../engine/predictor/uvTargets';
+import { UvTermHelp, UvGlossaryCard } from './UvGlossary';
+import {
   buildCleanNanoDropCsv,
   buildSampleUvVisDataset,
   computeDilutionPlan,
@@ -251,9 +257,11 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
   // Bottom analysis workspace switcher
   const [analysisTab, setAnalysisTab] = useState<'probes' | 'dilution' | 'deconv' | 'qc'>('probes');
 
-  // Dilution Planner state (strict 0.50–1.00 AU target range by default)
-  const [dilutionMinAu, setDilutionMinAu] = useState<number>(0.5);
-  const [dilutionMaxAu, setDilutionMaxAu] = useState<number>(1.0);
+  // Dilution Planner state (target window shared with the plate forecast)
+  // Shared with the plate forecast, which used to disagree with this panel about what a good
+  // reading is. See uvTargets.ts.
+  const [dilutionMinAu, setDilutionMinAu] = useState<number>(DEFAULT_TARGET_MIN_AU);
+  const [dilutionMaxAu, setDilutionMaxAu] = useState<number>(DEFAULT_TARGET_MAX_AU);
   const [dilutionFinalUl, setDilutionFinalUl] = useState<number>(300);
   const [dilutionMinPipetteUl, setDilutionMinPipetteUl] = useState<number>(10);
   const [dilutionMeasureBy, setDilutionMeasureBy] = useState<'peak' | 'wl1' | 'wl2'>('peak');
@@ -495,7 +503,7 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
     });
   }, [keptSpectra, sampleFilter, onlyFlagged, processedById]);
 
-  // Automated Dilution Planner (per-sample + single uniform plate factor targeting strict 0.50–1.00 AU)
+  // Automated Dilution Planner (per-sample + single uniform plate factor targeting the shared window)
   const dilutionPlan = useMemo(() => {
     if (!dataset) return null;
     const inputs = keptSpectra.map((sp) => {
@@ -1102,9 +1110,12 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
           >
             {section !== 'viewer' && <span>Pedestal &amp; lid control</span>}
             {section === 'all' && <span aria-hidden="true">·</span>}
+            {/* Was six unexplained terms in one line: NanoDrop, AU, auto-peaks, NNLS,
+                deconvolution, QC. Says what you can do here, not what it is built from. */}
             {section !== 'controls' && (
               <span>
-                Import NanoDrop XML / CSV · Interactive spectra, auto-peaks, 0.5–1.0 AU dilution planner, NNLS deconvolution &amp; QC
+                Load the readings your instrument saved, see them on a chart, work out how much to
+                dilute, and find out what a mixture is made of.
               </span>
             )}
             {section !== 'viewer' && (
@@ -1627,6 +1638,28 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
 
           {dataset && (
             <>
+              {/* Closed by default, so it costs one line until someone wants it. Every control on
+                  this page in plain words - nothing here is removed or simplified away. */}
+              <div style={{ marginBottom: '12px' }}>
+                <UvGlossaryCard
+                  terms={[
+                    'absorbance',
+                    'blank',
+                    'baseline',
+                    'smooth',
+                    'mode',
+                    'limit',
+                    'pathlength',
+                    'probeWavelength',
+                    'lambdaMax',
+                    'epsilon',
+                    'targetWindow',
+                    'deconvolution',
+                    'qc',
+                  ]}
+                />
+              </div>
+
               {/* Scientific Preprocessing & Display Toolbar */}
               <div
                 style={{
@@ -1644,6 +1677,7 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', alignItems: 'center' }}>
                   <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px', color: 'var(--mut)' }}>
                     <span>Blank:</span>
+                    <UvTermHelp term="blank" />
                     <select
                       value={blankId}
                       onChange={(e) => setBlankId(e.target.value)}
@@ -1669,6 +1703,7 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
 
                   <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px', color: 'var(--mut)' }}>
                     <span>Baseline:</span>
+                    <UvTermHelp term="baseline" />
                     <select
                       value={baselineMode}
                       onChange={(e) => setBaselineMode(e.target.value as BaselineMode)}
@@ -1714,6 +1749,7 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
 
                   <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px', color: 'var(--mut)' }}>
                     <span>Smooth:</span>
+                    <UvTermHelp term="smooth" />
                     <select
                       value={smoothWindow}
                       onChange={(e) => setSmoothWindow(Number(e.target.value) as 0 | 5 | 9)}
@@ -1735,6 +1771,7 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
 
                   <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px', color: 'var(--mut)' }}>
                     <span>Mode:</span>
+                    <UvTermHelp term="mode" />
                     <select
                       value={transform}
                       onChange={(e) => setTransform(e.target.value as DisplayTransform)}
@@ -1757,6 +1794,7 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
 
                   <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px', color: 'var(--mut)' }}>
                     <span>Limit:</span>
+                    <UvTermHelp term="limit" />
                     <select
                       value={linearityPreset}
                       onChange={(e) => setLinearityPreset(e.target.value as LinearityPreset)}
@@ -1769,9 +1807,17 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
                         color: 'var(--fg)',
                         fontSize: '12px',
                       }}
-                      title="Saturation / linearity threshold used for QC audit and chart reference line"
+                      title={
+                        'Above this reading the instrument stops being trustworthy. Shown as a ' +
+                        'line on the chart and used by the quality checks. Pick the holder you ' +
+                        'used. The pedestal number is far larger than the others because pedestal ' +
+                        'readings are reported as if the light had crossed a full 10 mm, though ' +
+                        'the drop is a fraction of a millimetre thick.'
+                      }
                     >
-                      <option value="pedestal">Pedestal (300 AU)</option>
+                      {/* "300 AU" reads like a typo beside 1.5 and 2.5, so the units it is quoted
+                          in are spelled out rather than left for the tooltip alone. */}
+                      <option value="pedestal">Pedestal (300 AU, 10 mm-equivalent)</option>
                       <option value="cuvette_nd">ND Cuvette (1.5 AU)</option>
                       <option value="cuvette_std">10mm Cuvette (2.5 AU)</option>
                       <option value="custom">Custom AU…</option>
@@ -2359,7 +2405,7 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
                         />
                       )}
 
-                      {/* Target Absorbance Band (default 0.50–1.00 AU) when Dilution Planner is active */}
+                      {/* Target Absorbance Band (default from uvTargets.ts) when Dilution Planner is active */}
                       {analysisTab === 'dilution' &&
                         transform === 'absorbance' &&
                         dilutionPlan &&
@@ -2853,7 +2899,9 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
                       }}
                     >
                       <Crosshair size={13} />
-                      <span>Wavelength Table &amp; Beer-Lambert</span>
+                      {/* Named for what you get out of it. "Beer-Lambert" is the law behind the
+                          concentration column, not a thing the reader is looking for. */}
+                      <span>Readings &amp; Concentrations</span>
                     </button>
                     <button
                       type="button"
@@ -2904,7 +2952,8 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
                       }}
                     >
                       <Layers size={13} />
-                      <span>Mixture Deconvolution</span>
+                      {/* The most capable thing in the panel had the least approachable name. */}
+                      <span>Unmix a Mixture</span>
                     </button>
                     <button
                       type="button"
@@ -2927,7 +2976,10 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
                       }}
                     >
                       <ShieldCheck size={13} />
-                      <span>QC Audit{qcSummary.flagged.length > 0 ? ` (${qcSummary.flagged.length})` : ''}</span>
+                      <span>
+                        Reading Problems
+                        {qcSummary.flagged.length > 0 ? ` (${qcSummary.flagged.length})` : ''}
+                      </span>
                     </button>
                   </div>
 
@@ -3221,7 +3273,7 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
                   </div>
                 )}
 
-                {/* ANALYSIS SUB-TAB 2: AUTOMATED DILUTION PLANNER (STRICT 0.50–1.00 AU TARGET) */}
+                {/* ANALYSIS SUB-TAB 2: AUTOMATED DILUTION PLANNER (SHARED TARGET WINDOW) */}
                 {analysisTab === 'dilution' && dilutionPlan && (
                   <div>
                     {/* Top Strategy & Uniform Plate Summary Banner */}

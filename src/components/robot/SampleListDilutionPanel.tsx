@@ -366,6 +366,7 @@ export const SampleListDilutionPanel: React.FC<SampleListDilutionPanelProps> = (
       header={header}
       emptyState={emptyState}
       skipReactionPrediction
+      callerOwnsPlate
     />
   );
 };

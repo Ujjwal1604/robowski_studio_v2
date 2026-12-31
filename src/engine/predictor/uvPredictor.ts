@@ -1074,6 +1074,14 @@ export interface WellSpectralMatchResult {
   deltaLambdaNm: number | null;
   /** Conversion % (0..100) that best fits the experimental spectrum shape */
   bestFitConversionPct: number;
+  /**
+   * How far the shape match moves across the whole 0-100% sweep, in percentage points. Near zero
+   * means the predicted curve barely changes as the reaction runs, so this measurement cannot say
+   * how far it went.
+   */
+  conversionSpreadPct: number;
+  /** False when conversionSpreadPct is too small for bestFitConversionPct to mean anything. */
+  conversionResolvable: boolean;
   /** Cosine similarity (0..100%) achieved at bestFitConversionPct */
   bestFitCosinePct: number;
   /** R² (0..1) achieved at bestFitConversionPct */
@@ -1241,10 +1249,18 @@ export function compareMeasuredToPredictedWell(
   let bestFitConv = 0;
   let bestFitScore = -1;
   let bestFitMetrics = reacMetrics;
+  // How much the shape match actually moves as conversion is swept. A flat sweep means every
+  // conversion fits equally well, so the winner is an artefact of the grid rather than a reading
+  // of the chemistry - and the objective below mixes in R², so the winner can even have a WORSE
+  // cosine than 0%. Without this, a dead-flat sweep still reports a confident "~100%".
+  let sweepCosineMin = Infinity;
+  let sweepCosineMax = -Infinity;
   if (well.hasReactionPrediction) {
     for (let step = 0; step <= 50; step++) {
       const c = step / 50;
       const m = computeCurveMetrics(measVec, mixAtConv(c));
+      if (m.cosine < sweepCosineMin) sweepCosineMin = m.cosine;
+      if (m.cosine > sweepCosineMax) sweepCosineMax = m.cosine;
       // Combined shape + variance-explained objective
       const obj = 0.65 * m.cosine + 0.35 * m.rSquared;
       if (obj > bestFitScore) {
@@ -1254,6 +1270,10 @@ export function compareMeasuredToPredictedWell(
       }
     }
   }
+  const conversionSpreadPct =
+    sweepCosineMax > -Infinity ? Math.round((sweepCosineMax - sweepCosineMin) * 1000) / 10 : 0;
+  /** False when every conversion fits about as well, so the best-fit number means nothing. */
+  const conversionResolvable = well.hasReactionPrediction && conversionSpreadPct >= 2;
 
   const cosinePct = Math.round(curMetrics.cosine * 1000) / 10;
   const bestFitCosinePct = Math.round(bestFitMetrics.cosine * 1000) / 10;
@@ -1328,6 +1348,8 @@ export function compareMeasuredToPredictedWell(
     predictedPeakWlNm,
     deltaLambdaNm,
     bestFitConversionPct,
+    conversionSpreadPct,
+    conversionResolvable,
     bestFitCosinePct,
     bestFitRSquared: Math.round(bestFitMetrics.rSquared * 1000) / 1000,
     reactantCosinePct,

@@ -5566,12 +5566,58 @@ class RobotPcAgent:
                         return tip_type
 
                     def _native_dilution_worker() -> None:
+                        def _stage_solvent_sources(st_dict: Dict[str, Any]) -> List[Tuple[str, int, int, float]]:
+                            raw_list = st_dict.get("solvent_sources")
+                            if isinstance(raw_list, list) and len(raw_list) > 0:
+                                return [
+                                    (
+                                        str(entry.get("source_kind", st_dict.get("source_kind", "jar"))),
+                                        int(entry.get("source_plate", st_dict.get("source_plate", 6))),
+                                        int(entry.get("source_pos", st_dict.get("source_pos", 0))),
+                                        float(entry.get("source_fill_ml", st_dict.get("source_fill_ml", 80.0))),
+                                    )
+                                    for entry in raw_list
+                                ]
+                            return [
+                                (
+                                    str(st_dict["source_kind"]),
+                                    int(st_dict["source_plate"]),
+                                    int(st_dict["source_pos"]),
+                                    float(st_dict["source_fill_ml"]),
+                                )
+                            ]
+
                         # Live tracked volumes (µL) for every solvent container and every plate vial
                         source_vols_ul: Dict[Tuple[int, int], float] = {}
                         for st in stages_cfg:
-                            key = (int(st["source_plate"]), int(st["source_pos"]))
-                            if key not in source_vols_ul:
-                                source_vols_ul[key] = float(st["source_fill_ml"]) * 1000.0
+                            for _k, p_i, pos_i, f_ml in _stage_solvent_sources(st):
+                                key = (p_i, pos_i)
+                                if key not in source_vols_ul:
+                                    source_vols_ul[key] = f_ml * 1000.0
+
+                        def _pick_solvent_source(
+                            stage_sources: List[Tuple[str, int, int, float]],
+                            needed_ul: float,
+                        ) -> Tuple[str, int, int]:
+                            best_entry = stage_sources[-1]
+                            best_rem = -1.0
+                            for s_k, p_i, pos_i, _f_ml in stage_sources:
+                                rem_ul = source_vols_ul.get((p_i, pos_i), 0.0)
+                                dead_ul = 2000.0 if s_k == "bottle" else 7427.0
+                                if rem_ul >= needed_ul + dead_ul - 1e-6:
+                                    return (s_k, p_i, pos_i)
+                                if rem_ul > best_rem:
+                                    best_rem = rem_ul
+                                    best_entry = (s_k, p_i, pos_i, _f_ml)
+                            return (best_entry[0], best_entry[1], best_entry[2])
+
+                        def _deduct_solvent_passes(
+                            stage_sources: List[Tuple[str, int, int, float]],
+                            vol_ul: float,
+                        ) -> None:
+                            for pass_v in self._split_volume_passes(vol_ul, 1000.0):
+                                _k, p_i, pos_i = _pick_solvent_source(stage_sources, pass_v)
+                                source_vols_ul[(p_i, pos_i)] = max(0.0, source_vols_ul.get((p_i, pos_i), 0.0) - pass_v)
 
                         vial_vols_ul: Dict[Tuple[int, int], float] = {}
                         init_src_plate = int(stages_cfg[0]["src_plate"])
@@ -5587,15 +5633,13 @@ class RobotPcAgent:
                         try:
                             for s_i, st in enumerate(stages_cfg):
                                 st_prog = nd_state["stages"][s_i]
+                                stage_sources = _stage_solvent_sources(st)
                                 sp = int(st["src_plate"])
                                 dp = int(st["dst_plate"])
                                 spid = str(st["src_preset_id"])
                                 dpid = str(st["dst_preset_id"])
                                 solv = str(st["solvent"])
                                 sample_solv = str(st["sample_solvent"])
-                                src_kind = str(st["source_kind"])
-                                s_plate_idx = int(st["source_plate"])
-                                s_pos_idx = int(st["source_pos"])
                                 aliq = float(st["aliquot_ul"])
                                 solv_v = float(st["solvent_ul"])
                                 pre_v = float(st["pre_dilute_source_ul"])
@@ -5627,9 +5671,10 @@ class RobotPcAgent:
                                     st_prog["phase"] = "done"
                                     nd_state["completedOps"] += len(phases) * len(wells)
                                     for w in wells:
-                                        source_vols_ul[(s_plate_idx, s_pos_idx)] = max(
-                                            0.0, source_vols_ul[(s_plate_idx, s_pos_idx)] - (pre_v + solv_v)
-                                        )
+                                        if pre_v >= 0.5:
+                                            _deduct_solvent_passes(stage_sources, pre_v)
+                                        if solv_v >= 0.5:
+                                            _deduct_solvent_passes(stage_sources, solv_v)
                                         vial_vols_ul[(sp, w)] = max(0.0, vial_vols_ul.get((sp, w), 0.0) + pre_v - aliq)
                                         vial_vols_ul[(dp, w)] = aliq + solv_v
                                     continue
@@ -5642,8 +5687,8 @@ class RobotPcAgent:
                                     f"({st_prog['stageFactor']:g}×, cum {st_prog['cumulativeFactor']:g}×, {solv})"
                                 )
 
-                                src_jar_c = brb.plate_list[s_plate_idx].containers[s_pos_idx]
                                 active_solvent_tip_loaded = False
+                                last_used_source_key: Optional[Tuple[int, int]] = None
 
                                 for p_idx, phase_name in enumerate(phases):
                                     # Check resume skip inside resumed stage
@@ -5654,10 +5699,10 @@ class RobotPcAgent:
                                             nd_state["completedOps"] += len(wells)
                                             for w in wells:
                                                 if phase_name == "pre_dilute":
-                                                    source_vols_ul[(s_plate_idx, s_pos_idx)] = max(0.0, source_vols_ul[(s_plate_idx, s_pos_idx)] - pre_v)
+                                                    _deduct_solvent_passes(stage_sources, pre_v)
                                                     vial_vols_ul[(sp, w)] = vial_vols_ul.get((sp, w), 0.0) + pre_v
                                                 elif phase_name == "solvent":
-                                                    source_vols_ul[(s_plate_idx, s_pos_idx)] = max(0.0, source_vols_ul[(s_plate_idx, s_pos_idx)] - solv_v)
+                                                    _deduct_solvent_passes(stage_sources, solv_v)
                                                     vial_vols_ul[(dp, w)] = vial_vols_ul.get((dp, w), 0.0) + solv_v
                                                 elif phase_name == "transfer":
                                                     vial_vols_ul[(sp, w)] = max(0.0, vial_vols_ul.get((sp, w), 0.0) - aliq)
@@ -5669,10 +5714,10 @@ class RobotPcAgent:
                                             for w_prev in wells[:start_offset]:
                                                 nd_state["wellStatuses"][w_prev] = "done" if p_idx == len(phases) - 1 else phase_name
                                                 if phase_name == "pre_dilute":
-                                                    source_vols_ul[(s_plate_idx, s_pos_idx)] = max(0.0, source_vols_ul[(s_plate_idx, s_pos_idx)] - pre_v)
+                                                    _deduct_solvent_passes(stage_sources, pre_v)
                                                     vial_vols_ul[(sp, w_prev)] = vial_vols_ul.get((sp, w_prev), 0.0) + pre_v
                                                 elif phase_name == "solvent":
-                                                    source_vols_ul[(s_plate_idx, s_pos_idx)] = max(0.0, source_vols_ul[(s_plate_idx, s_pos_idx)] - solv_v)
+                                                    _deduct_solvent_passes(stage_sources, solv_v)
                                                     vial_vols_ul[(dp, w_prev)] = vial_vols_ul.get((dp, w_prev), 0.0) + solv_v
                                                 elif phase_name == "transfer":
                                                     vial_vols_ul[(sp, w_prev)] = max(0.0, vial_vols_ul.get((sp, w_prev), 0.0) - aliq)
@@ -5689,10 +5734,13 @@ class RobotPcAgent:
                                         if not passes:
                                             continue
                                         _v, _ts, tip_for_solv = resolve_and_validate_tip_and_volume(max(passes), "auto")
+                                        sources_summary = ", ".join(
+                                            f"{s_k} plate{p_i}[{pos_i}]" for s_k, p_i, pos_i, _ in stage_sources
+                                        )
                                         _nd_log(
                                             f"  → {phase_name}: dispensing {vol_target:g} µL {solv} "
                                             f"({'×'.join(str(p) for p in passes)} µL) into plate{dst_plate_for_phase} "
-                                            f"from {src_kind} plate{s_plate_idx}[{s_pos_idx}] (1 shared {tip_for_solv} tip)"
+                                            f"from {sources_summary} (1 shared {tip_for_solv} tip)"
                                         )
                                         if not _wait_if_paused(s_i, phase_name, start_offset):
                                             halted = True
@@ -5722,9 +5770,18 @@ class RobotPcAgent:
                                                     halted = True
                                                     nd_state["resumePoint"] = {"stageIndex": s_i, "phase": phase_name, "wellOffset": w_off}
                                                     break
-                                                cur_jar_ul = source_vols_ul[(s_plate_idx, s_pos_idx)]
+                                                active_kind, active_p, active_pos = _pick_solvent_source(stage_sources, pass_vol)
+                                                active_key = (active_p, active_pos)
+                                                cur_jar_ul = source_vols_ul.get(active_key, 0.0)
+                                                if last_used_source_key is not None and active_key != last_used_source_key:
+                                                    _nd_log(
+                                                        f"  ↳ Switching solvent source to {active_kind} plate{active_p}[{active_pos}] "
+                                                        f"({cur_jar_ul / 1000.0:.1f} mL remaining)"
+                                                    )
+                                                last_used_source_key = active_key
+                                                src_jar_c = brb.plate_list[active_p].containers[active_pos]
                                                 cur_vial_ul = vial_vols_ul.get((dst_plate_for_phase, w), 0.0)
-                                                src_z = self._calc_surface_z(src_kind, cur_jar_ul)
+                                                src_z = self._calc_surface_z(active_kind, cur_jar_ul)
                                                 # Dispense cleanly slightly above liquid surface when adding solvent to empty/filled vials
                                                 dst_z = max(880, self._calc_surface_z("vial", cur_vial_ul + pass_vol) - 20)
                                                 _do_pass(
@@ -5738,7 +5795,7 @@ class RobotPcAgent:
                                                     mix_cycles_cnt=0,
                                                     max_mix_vol_ul=0.0,
                                                 )
-                                                source_vols_ul[(s_plate_idx, s_pos_idx)] = max(0.0, cur_jar_ul - pass_vol)
+                                                source_vols_ul[active_key] = max(0.0, cur_jar_ul - pass_vol)
                                                 vial_vols_ul[(dst_plate_for_phase, w)] = cur_vial_ul + pass_vol
                                             if halted:
                                                 break

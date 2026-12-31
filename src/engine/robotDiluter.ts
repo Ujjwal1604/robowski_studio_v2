@@ -1,5 +1,5 @@
 // Robowski Studio - Post-Reaction Plate Dilution Planner (synced strictly with zeus-pipetter/diluter.py)
-import { CONTAINER_GEOMETRY, JAR_CAPACITY_ML, PLATE_CAPACITY, VIAL_CAPACITY_UL } from './constants';
+import { BOTTLE_MAX_ML, CONTAINER_GEOMETRY, JAR_CAPACITY_ML, PLATE_CAPACITY, VIAL_CAPACITY_UL } from './constants';
 import { formatDuration, surfaceHeightExact, tipSize } from './deckTiming';
 
 export const DILUTER_SOLVENTS = [
@@ -252,6 +252,16 @@ export type DilutionInputMode = 'factor' | 'volume';
 export type DilutionDispenseOrder = 'solvent_first' | 'sample_first';
 export type DilutionContainerKind = 'jar' | 'bottle';
 
+export interface SolventSourceSlot {
+  sourceKind: DilutionContainerKind;
+  /** Deck slot holding the diluting solvent: 6 or 7 for 100 mL jar, 3..5 for 20/40 mL bottle */
+  sourcePlate: 3 | 4 | 5 | 6 | 7;
+  /** Position on sourcePlate: 0..1 for jar, 0..7 for bottle */
+  sourcePos: number;
+  /** Current liquid volume filled in the jar/bottle (mL) */
+  sourceFillMl: number;
+}
+
 export interface NativeDilutionStageConfig {
   id: string;
   label: string;
@@ -274,12 +284,14 @@ export interface NativeDilutionStageConfig {
   /** Liquid class solvent used for the sample aliquot (defaults to previous stage solvent or stage solvent) */
   sampleSolvent?: string;
   sourceKind: DilutionContainerKind;
-  /** Deck slot holding the diluting solvent: 6 or 7 for 100 mL jar, 3..5 for 20 mL bottle */
+  /** Deck slot holding the primary diluting solvent: 6 or 7 for 100 mL jar, 3..5 for 20/40 mL bottle */
   sourcePlate: 3 | 4 | 5 | 6 | 7;
   /** Position on sourcePlate: 0..1 for jar, 0..7 for bottle */
   sourcePos: number;
-  /** Current liquid volume filled in the jar/bottle (mL) */
+  /** Current liquid volume filled in the primary jar/bottle (mL) */
   sourceFillMl: number;
+  /** Optional backup / split solvent containers drawn sequentially once the primary container reaches its dead volume */
+  extraSolventSources?: SolventSourceSlot[];
   dispenseOrder: DilutionDispenseOrder;
   prewet: boolean;
   mixAfter: boolean;
@@ -306,6 +318,7 @@ export interface SolvedStageResult {
   preDiluteTip: '50ul' | '300ul' | '1000ul' | null;
   tipsNeeded: { 50: number; 300: number; 1000: number };
   solventNeededMl: number;
+  solventAllocations: Array<SolventSourceSlot & { allocatedMl: number }>;
   estimatedSeconds: number;
   warnings: string[];
 }
@@ -355,6 +368,119 @@ export function splitVolumeIntoPasses(totalUl: number, maxPassUl = 1000): number
     rem -= chunk;
   }
   return out;
+}
+
+export function containerCapacityMl(kind: DilutionContainerKind): number {
+  return kind === 'jar' ? JAR_CAPACITY_ML : BOTTLE_MAX_ML;
+}
+
+/**
+ * Returns the ordered, deduplicated list of solvent containers for a stage
+ * (primary container first, followed by any backup / split containers).
+ */
+export function getStageSolventSources(stage: NativeDilutionStageConfig): SolventSourceSlot[] {
+  const raw: SolventSourceSlot[] = [
+    {
+      sourceKind: stage.sourceKind,
+      sourcePlate: stage.sourcePlate,
+      sourcePos: stage.sourcePos,
+      sourceFillMl: Math.max(0, Number(stage.sourceFillMl) || 0),
+    },
+    ...(Array.isArray(stage.extraSolventSources) ? stage.extraSolventSources : []).map((s) => ({
+      sourceKind: s.sourceKind,
+      sourcePlate: s.sourcePlate,
+      sourcePos: s.sourcePos,
+      sourceFillMl: Math.max(0, Number(s.sourceFillMl) || 0),
+    })),
+  ];
+  const seen = new Set<string>();
+  const out: SolventSourceSlot[] = [];
+  for (const s of raw) {
+    const key = `${s.sourceKind}:${s.sourcePlate}:${s.sourcePos}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(s);
+  }
+  return out;
+}
+
+export const NATIVE_DILUTER_BOTTLE_DEAD_ML = 2;
+
+export function nativeDiluterDeadVolumeMl(kind: DilutionContainerKind): number {
+  return kind === 'bottle'
+    ? NATIVE_DILUTER_BOTTLE_DEAD_ML
+    : Number((CONTAINER_GEOMETRY.jar.deadVolumeUl / 1000).toFixed(2));
+}
+
+/**
+ * Suggests a multi-container split when a single bottle/jar cannot hold a stage's solvent
+ * (e.g., splitting > 35 mL across multiple 40 mL bottles on plates 3–5).
+ */
+export function suggestSolventSplit(params: {
+  neededMl: number;
+  sourceKind: DilutionContainerKind;
+  availablePlates: Array<{ plateId: number; slotCount: number }>;
+  preferredPlate: 3 | 4 | 5 | 6 | 7;
+  preferredPos: number;
+  /** Max fill target per container (mL). Defaults to 35 mL for 40 mL bottles, 90 mL for 100 mL jars. */
+  maxFillPerContainerMl?: number;
+  /** Deck slots already used by other stages (keyed as "plate:pos") */
+  occupiedSlots?: Set<string>;
+}): SolventSourceSlot[] {
+  const { neededMl, sourceKind, availablePlates, preferredPlate, preferredPos, occupiedSlots } = params;
+  const cap = containerCapacityMl(sourceKind);
+  const deadMl = nativeDiluterDeadVolumeMl(sourceKind);
+  const defaultSafeCap = sourceKind === 'jar' ? 90 : 35;
+  const maxFill = Math.max(
+    deadMl + 1,
+    Math.min(cap, Number(params.maxFillPerContainerMl ?? defaultSafeCap) || defaultSafeCap)
+  );
+  const usablePerContainer = Math.max(1, maxFill - deadMl);
+  const count = Math.max(1, Math.ceil(Math.max(0.1, neededMl) / usablePerContainer));
+
+  // Build candidate slots starting at preferredPlate/preferredPos, avoiding occupied slots from other stages
+  const candidates: Array<{ plate: 3 | 4 | 5 | 6 | 7; pos: number }> = [];
+  const seen = new Set<string>();
+  const pushIfFree = (plate: number, pos: number, forcePrimary = false) => {
+    const k = `${plate}:${pos}`;
+    if (seen.has(k)) return;
+    if (!forcePrimary && occupiedSlots?.has(k)) return;
+    seen.add(k);
+    candidates.push({ plate: plate as 3 | 4 | 5 | 6 | 7, pos });
+  };
+
+  const orderedPlates = [...availablePlates].sort((a, b) =>
+    a.plateId === preferredPlate ? -1 : b.plateId === preferredPlate ? 1 : a.plateId - b.plateId
+  );
+
+  // Always start with the stage's current primary slot
+  pushIfFree(preferredPlate, preferredPos, true);
+  for (const pl of orderedPlates) {
+    const startPos = pl.plateId === preferredPlate ? preferredPos + 1 : 0;
+    for (let pos = startPos; pos < pl.slotCount; pos += 1) {
+      pushIfFree(pl.plateId, pos);
+    }
+    if (pl.plateId === preferredPlate) {
+      for (let pos = 0; pos < preferredPos; pos += 1) {
+        pushIfFree(pl.plateId, pos);
+      }
+    }
+  }
+
+  const chosen = candidates.slice(0, Math.min(count, candidates.length));
+  const usedCount = Math.max(1, chosen.length);
+  const neededPerSlot = neededMl / usedCount;
+  // Round fill up cleanly to nearest 0.5 mL (bottles) or 1 mL (jars), never exceeding container capacity
+  const step = sourceKind === 'jar' ? 1 : 0.5;
+  const rawFill = Math.ceil((neededPerSlot + deadMl) / step) * step;
+  const fillMl = Number(Math.min(cap, Math.max(deadMl + 1, rawFill)).toFixed(1));
+
+  return chosen.map((slot) => ({
+    sourceKind,
+    sourcePlate: slot.plate,
+    sourcePos: slot.pos,
+    sourceFillMl: fillMl,
+  }));
 }
 
 export function computeContainerSurfaceZ(kind: 'vial' | 'bottle' | 'jar', volumeUl: number): number {
@@ -428,18 +554,37 @@ export function suggestAutoSplitFactors(
   return [f1, f2];
 }
 
-export function resolveStageVolumes(stage: NativeDilutionStageConfig): {
+export function resolveStageVolumes(
+  stage: NativeDilutionStageConfig,
+  srcVolBeforeUl?: number
+): {
   aliquotUl: number;
   solventUl: number;
   preDiluteSourceUl: number;
   finalVialUl: number;
 } {
   const preDiluteSourceUl = Math.max(0, Number(stage.preDiluteSourceUl) || 0);
+  const srcBefore = Math.max(0, Number(srcVolBeforeUl) || 0);
+  const sourcePreDiluteFactor =
+    preDiluteSourceUl > 0 && srcBefore > 0 ? (srcBefore + preDiluteSourceUl) / srcBefore : 1;
+
   if (stage.inputMode === 'factor') {
-    const factor = Math.max(1.01, Number(stage.targetFactor) || 10);
+    const targetFactor = Math.max(1.01, Number(stage.targetFactor) || 10);
     const finalV = Math.max(10, Number(stage.finalVolumeUl) || 1000);
+    const remainingTransferFactor = targetFactor / sourcePreDiluteFactor;
+
+    // If in-source dilution alone already satisfies (or exceeds) the stage's target factor, no transfer is needed
+    if (preDiluteSourceUl > 0 && remainingTransferFactor <= 1.001) {
+      return {
+        aliquotUl: 0,
+        solventUl: 0,
+        preDiluteSourceUl: Number(preDiluteSourceUl.toFixed(1)),
+        finalVialUl: 0,
+      };
+    }
+
     // Round aliquot cleanly to 0.5 uL for >= 10 uL or 0.1 uL for < 10 uL
-    const rawAliquot = finalV / factor;
+    const rawAliquot = finalV / Math.max(1.001, remainingTransferFactor);
     const aliquotUl =
       rawAliquot >= 10
         ? Math.max(1, Math.round(rawAliquot * 2) / 2)
@@ -503,9 +648,15 @@ export function calculateNativeDilutionPlan(
 
   stages.forEach((stage, idx) => {
     const stageWarnings: string[] = [];
-    const { aliquotUl, solventUl, preDiluteSourceUl, finalVialUl } = resolveStageVolumes(stage);
+    // Track volume currently in source plate BEFORE resolving remaining transfer volumes
+    const srcVolBefore = plateVolumeUl[stage.srcPlate] || 0;
+    const { aliquotUl, solventUl, preDiluteSourceUl, finalVialUl } = resolveStageVolumes(stage, srcVolBefore);
+    const srcVolAfterPre = srcVolBefore + preDiluteSourceUl;
+    const sourcePreDiluteFactor =
+      preDiluteSourceUl > 0 && srcVolBefore > 0 ? srcVolAfterPre / srcVolBefore : 1;
+    const inSourceOnly = preDiluteSourceUl > 0 && aliquotUl === 0 && solventUl === 0;
 
-    if (stage.srcPlate === stage.dstPlate) {
+    if (!inSourceOnly && stage.srcPlate === stage.dstPlate) {
       stageWarnings.push(`Stage ${idx + 1}: Source plate and destination plate must be different.`);
     }
     if (!plateHasSample[stage.srcPlate]) {
@@ -514,36 +665,38 @@ export function calculateNativeDilutionPlan(
       );
     }
 
-    // Optional pre-dilution on source plate
-    const srcVolBefore = plateVolumeUl[stage.srcPlate] || 0;
-    const srcVolAfterPre = srcVolBefore + preDiluteSourceUl;
-    const sourcePreDiluteFactor =
-      preDiluteSourceUl > 0 && srcVolBefore > 0 ? srcVolAfterPre / srcVolBefore : 1;
-
     if (preDiluteSourceUl > 0 && srcVolAfterPre > VIAL_CAPACITY_UL) {
       stageWarnings.push(
         `Stage ${idx + 1}: Pre-diluting plate${stage.srcPlate} reaches ${srcVolAfterPre.toFixed(0)} µL (exceeds 2000 µL vial max).`
       );
     }
 
-    if (aliquotUl < 1) {
-      stageWarnings.push(`Stage ${idx + 1}: Sample aliquot (${aliquotUl} µL) must be at least 1 µL.`);
-    } else if (aliquotUl < 5) {
-      stageWarnings.push(
-        `Stage ${idx + 1}: Very small aliquot (${aliquotUl} µL) reduces pipetting accuracy. Consider splitting into 2 stages.`
-      );
-    }
+    if (inSourceOnly) {
+      if (stage.inputMode === 'factor' && sourcePreDiluteFactor > stage.targetFactor * 1.02) {
+        stageWarnings.push(
+          `Stage ${idx + 1}: In-source dilution alone is ${sourcePreDiluteFactor.toFixed(2)}× (already exceeds your ${stage.targetFactor}× target). Reduce in-source solvent or increase target factor.`
+        );
+      }
+    } else {
+      if (aliquotUl < 1) {
+        stageWarnings.push(`Stage ${idx + 1}: Sample aliquot (${aliquotUl} µL) must be at least 1 µL.`);
+      } else if (aliquotUl < 5) {
+        stageWarnings.push(
+          `Stage ${idx + 1}: Very small aliquot (${aliquotUl} µL) reduces pipetting accuracy. Consider splitting into 2 stages.`
+        );
+      }
 
-    if (finalVialUl > VIAL_CAPACITY_UL) {
-      stageWarnings.push(
-        `Stage ${idx + 1}: Destination plate${stage.dstPlate} reaches ${finalVialUl.toFixed(0)} µL (exceeds 2000 µL 2 mL vial max).`
-      );
-    }
+      if (finalVialUl > VIAL_CAPACITY_UL) {
+        stageWarnings.push(
+          `Stage ${idx + 1}: Destination plate${stage.dstPlate} reaches ${finalVialUl.toFixed(0)} µL (exceeds 2000 µL 2 mL vial max).`
+        );
+      }
 
-    if (aliquotUl > 0 && srcVolAfterPre - aliquotUl < CONTAINER_GEOMETRY.vial.deadVolumeUl) {
-      stageWarnings.push(
-        `Stage ${idx + 1}: Taking ${aliquotUl} µL from plate${stage.srcPlate} (${srcVolAfterPre.toFixed(0)} µL) leaves less than ${CONTAINER_GEOMETRY.vial.deadVolumeUl} µL dead volume.`
-      );
+      if (aliquotUl > 0 && srcVolAfterPre - aliquotUl < CONTAINER_GEOMETRY.vial.deadVolumeUl) {
+        stageWarnings.push(
+          `Stage ${idx + 1}: Taking ${aliquotUl} µL from plate${stage.srcPlate} (${srcVolAfterPre.toFixed(0)} µL) leaves less than ${CONTAINER_GEOMETRY.vial.deadVolumeUl} µL dead volume.`
+        );
+      }
     }
 
     const transferStageFactor = aliquotUl > 0 ? finalVialUl / aliquotUl : 1;
@@ -554,9 +707,11 @@ export function calculateNativeDilutionPlan(
     // Update tracked plate volumes & factors
     plateVolumeUl[stage.srcPlate] = Math.max(0, srcVolAfterPre - aliquotUl);
     plateFactor[stage.srcPlate] = parentFactor;
-    plateVolumeUl[stage.dstPlate] = finalVialUl;
-    plateFactor[stage.dstPlate] = cumulativeFactor;
-    plateHasSample[stage.dstPlate] = true;
+    if (!inSourceOnly) {
+      plateVolumeUl[stage.dstPlate] = finalVialUl;
+      plateFactor[stage.dstPlate] = cumulativeFactor;
+      plateHasSample[stage.dstPlate] = true;
+    }
 
     const samplePasses = splitVolumeIntoPasses(aliquotUl, 1000);
     const solventPasses = splitVolumeIntoPasses(solventUl, 1000);
@@ -594,26 +749,47 @@ export function calculateNativeDilutionPlan(
     totalSeconds += stageSeconds;
 
     const solventNeededMl = Number((((preDiluteSourceUl + solventUl) * n) / 1000).toFixed(2));
+    const stageSources = getStageSolventSources(stage);
+    const solventAllocations: Array<SolventSourceSlot & { allocatedMl: number }> = [];
+
     if (solventNeededMl > 0) {
-      const cKey = `${stage.sourceKind}:${stage.sourcePlate}:${stage.sourcePos}`;
-      const existing = containerMap.get(cKey);
-      if (existing) {
-        if (existing.solvent !== stage.solvent) {
-          stageWarnings.push(
-            `Stage ${idx + 1}: Container plate${stage.sourcePlate} pos ${stage.sourcePos} is already assigned to ${existing.solvent}, not ${stage.solvent}.`
-          );
+      let remainingToAllocateMl = solventNeededMl;
+      stageSources.forEach((src, srcIdx) => {
+        const cKey = `${src.sourceKind}:${src.sourcePlate}:${src.sourcePos}`;
+        const deadMl = nativeDiluterDeadVolumeMl(src.sourceKind);
+        const fillMl = Math.max(0, Number(src.sourceFillMl) || 0);
+        let existing = containerMap.get(cKey);
+        if (existing) {
+          if (existing.solvent !== stage.solvent) {
+            stageWarnings.push(
+              `Stage ${idx + 1}: Container plate${src.sourcePlate} pos ${src.sourcePos} is already assigned to ${existing.solvent}, not ${stage.solvent}.`
+            );
+          }
+        } else {
+          existing = {
+            sourceKind: src.sourceKind,
+            sourcePlate: src.sourcePlate,
+            sourcePos: src.sourcePos,
+            solvent: stage.solvent,
+            fillMl,
+            neededMl: 0,
+          };
+          containerMap.set(cKey, existing);
         }
-        existing.neededMl = Number((existing.neededMl + solventNeededMl).toFixed(2));
-      } else {
-        containerMap.set(cKey, {
-          sourceKind: stage.sourceKind,
-          sourcePlate: stage.sourcePlate,
-          sourcePos: stage.sourcePos,
-          solvent: stage.solvent,
-          fillMl: Math.max(0, Number(stage.sourceFillMl) || 0),
-          neededMl: solventNeededMl,
-        });
-      }
+
+        const isLast = srcIdx === stageSources.length - 1;
+        let allocMl = 0;
+        if (isLast) {
+          allocMl = Number(Math.max(0, remainingToAllocateMl).toFixed(2));
+        } else {
+          const usableLeftMl = Math.max(0, existing.fillMl - deadMl - existing.neededMl);
+          allocMl = Number(Math.min(remainingToAllocateMl, usableLeftMl).toFixed(2));
+        }
+
+        existing.neededMl = Number((existing.neededMl + allocMl).toFixed(2));
+        remainingToAllocateMl = Math.max(0, Number((remainingToAllocateMl - allocMl).toFixed(2)));
+        solventAllocations.push({ ...src, allocatedMl: allocMl });
+      });
     }
 
     warnings.push(...stageWarnings);
@@ -636,25 +812,34 @@ export function calculateNativeDilutionPlan(
       preDiluteTip: preDiluteTipSize ? (`${preDiluteTipSize}ul` as '50ul' | '300ul' | '1000ul') : null,
       tipsNeeded: stageTips,
       solventNeededMl,
+      solventAllocations,
       estimatedSeconds: stageSeconds,
       warnings: stageWarnings,
     });
   });
 
   const containers: SolventContainerUsage[] = Array.from(containerMap.entries()).map(([key, c]) => {
-    const geom = CONTAINER_GEOMETRY[c.sourceKind];
-    const capacityMl = c.sourceKind === 'jar' ? JAR_CAPACITY_ML : 20;
-    const deadVolumeMl = Number((geom.deadVolumeUl / 1000).toFixed(2));
+    const capacityMl = containerCapacityMl(c.sourceKind);
+    const deadVolumeMl = nativeDiluterDeadVolumeMl(c.sourceKind);
     const requiredFillMl = Number((c.neededMl + deadVolumeMl).toFixed(2));
     const remainingMl = Number((c.fillMl - c.neededMl).toFixed(2));
     const startZ = computeContainerSurfaceZ(c.sourceKind, c.fillMl * 1000);
     const endZ = computeContainerSurfaceZ(c.sourceKind, Math.max(0, remainingMl) * 1000);
 
     let ok = true;
-    if (requiredFillMl > capacityMl) {
+    if (c.fillMl > capacityMl) {
       ok = false;
       warnings.push(
-        `${c.solvent} in ${c.sourceKind} plate${c.sourcePlate} pos ${c.sourcePos} needs ${requiredFillMl.toFixed(1)} mL (exceeds ${capacityMl} mL capacity). Use a larger container or split across two jars.`
+        `${c.solvent} in ${c.sourceKind} plate${c.sourcePlate} pos ${c.sourcePos} fill (${c.fillMl.toFixed(1)} mL) exceeds ${capacityMl} mL container capacity.`
+      );
+    } else if (requiredFillMl > capacityMl) {
+      ok = false;
+      const hint =
+        c.sourceKind === 'bottle'
+          ? 'Split across multiple 40 mL bottles or switch to a 100 mL jar.'
+          : 'Split across two 100 mL jars.';
+      warnings.push(
+        `${c.solvent} in ${c.sourceKind} plate${c.sourcePlate} pos ${c.sourcePos} needs ${requiredFillMl.toFixed(1)} mL (exceeds ${capacityMl} mL capacity). ${hint}`
       );
     } else if (c.fillMl < requiredFillMl) {
       ok = false;
@@ -684,7 +869,11 @@ export function calculateNativeDilutionPlan(
   const finalFactorByPlate: Record<number, number> = {};
   for (const s of solvedStages) {
     const cfg = stages.find((st) => st.id === s.id);
-    if (cfg) {
+    if (!cfg) continue;
+    if (s.preDiluteSourceUl > 0) {
+      finalFactorByPlate[cfg.srcPlate] = Number(plateFactor[cfg.srcPlate].toFixed(2));
+    }
+    if (s.aliquotUl > 0 || s.solventUl > 0) {
       finalFactorByPlate[cfg.dstPlate] = s.cumulativeFactor;
     }
   }

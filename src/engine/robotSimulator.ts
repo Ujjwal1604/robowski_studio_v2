@@ -366,8 +366,8 @@ function capacityForPlate(plateId: number, preset?: RobotPlatePreset | null): nu
     }
     return 1800;
   }
-  if (plateId <= 5) return 38000;
-  return 95000;
+  if (plateId <= 5) return 40000;
+  return 100000;
 }
 
 export class RobotSimulator {
@@ -3165,17 +3165,69 @@ export class RobotSimulator {
         c.label = `Crude #${w}`;
       }
     }
+    const getStageSources = (st: any): Array<{
+      source_kind: 'jar' | 'bottle';
+      source_plate: number;
+      source_pos: number;
+      source_fill_ml: number;
+    }> => {
+      if (Array.isArray(st.solvent_sources) && st.solvent_sources.length > 0) {
+        return st.solvent_sources.map((src: any) => ({
+          source_kind: String(src.source_kind || st.source_kind || 'jar') === 'bottle' ? 'bottle' : 'jar',
+          source_plate: Number(src.source_plate ?? st.source_plate ?? 6),
+          source_pos: Number(src.source_pos ?? st.source_pos ?? 0),
+          source_fill_ml: Number(src.source_fill_ml ?? st.source_fill_ml ?? 80),
+        }));
+      }
+      return [
+        {
+          source_kind: String(st.source_kind || 'jar') === 'bottle' ? 'bottle' : 'jar',
+          source_plate: Number(st.source_plate ?? 6),
+          source_pos: Number(st.source_pos ?? 0),
+          source_fill_ml: Number(st.source_fill_ml ?? 80),
+        },
+      ];
+    };
+
+    const simSourceRemainingUl = new Map<string, number>();
     for (const st of stagesRaw) {
-      const sp = Number(st.source_plate ?? 6);
-      const spos = Number(st.source_pos ?? 0);
-      const fillUl = Number(st.source_fill_ml ?? 80) * 1000;
-      const key = `${sp}:${spos}`;
-      const c = this.containers.get(key);
-      if (c) {
-        c.volumeUl = Math.min(c.capacityUl, fillUl);
-        c.label = `${st.solvent || 'Solvent'} (${st.source_kind || 'jar'})`;
+      for (const src of getStageSources(st)) {
+        const key = `${src.source_plate}:${src.source_pos}`;
+        const fillUl = Math.max(0, src.source_fill_ml) * 1000;
+        if (!simSourceRemainingUl.has(key)) {
+          simSourceRemainingUl.set(key, fillUl);
+        }
+        const c = this.containers.get(key);
+        if (c) {
+          c.volumeUl = Math.min(c.capacityUl, fillUl);
+          c.label = `${st.solvent || 'Solvent'} (${src.source_kind})`;
+        }
       }
     }
+
+    const pickAndConsumeSource = (
+      sources: ReturnType<typeof getStageSources>,
+      volUl: number
+    ): { source_plate: number; source_pos: number } => {
+      let chosen = sources[sources.length - 1];
+      let bestRem = -1;
+      for (const src of sources) {
+        const key = `${src.source_plate}:${src.source_pos}`;
+        const rem = simSourceRemainingUl.get(key) ?? 0;
+        const deadUl = src.source_kind === 'bottle' ? 2000 : 7427;
+        if (rem >= volUl + deadUl - 1e-6) {
+          chosen = src;
+          break;
+        }
+        if (rem > bestRem) {
+          bestRem = rem;
+          chosen = src;
+        }
+      }
+      const chosenKey = `${chosen.source_plate}:${chosen.source_pos}`;
+      simSourceRemainingUl.set(chosenKey, Math.max(0, (simSourceRemainingUl.get(chosenKey) ?? 0) - volUl));
+      return { source_plate: chosen.source_plate, source_pos: chosen.source_pos };
+    };
 
     const plateVol: Record<number, number> = { 0: 0, 1: 0, 2: 0 };
     plateVol[initSrcPlate] = crudeUl;
@@ -3185,6 +3237,7 @@ export class RobotSimulator {
     const ops: Array<any> = [];
 
     stagesRaw.forEach((st, sIdx) => {
+      const stageSources = getStageSources(st);
       const sp = Number(st.src_plate ?? 0);
       const dp = Number(st.dst_plate ?? 1);
       const aliq = Number(st.aliquot_ul ?? 50);
@@ -3237,20 +3290,36 @@ export class RobotSimulator {
         stagesProgress[sIdx].state = 'completed';
         stagesProgress[sIdx].completedWells = wells.length;
         stagesProgress[sIdx].phase = 'done';
+        for (let i = 0; i < wells.length; i += 1) {
+          if (preV >= 0.5) pickAndConsumeSource(stageSources, preV);
+          if (solvV >= 0.5) pickAndConsumeSource(stageSources, solvV);
+        }
         return;
       }
 
       phases.forEach((ph, pIdx) => {
         let startOff = 0;
+        const isSolventPhase = ph === 'pre_dilute' || ph === 'solvent';
+        const phaseVolUl = ph === 'pre_dilute' ? preV : ph === 'solvent' ? solvV : aliq;
         if (resumeFrom && sIdx === resumeStage) {
           const rIdx = phases.indexOf(resumePhase as any);
-          if (rIdx >= 0 && pIdx < rIdx) return;
-          if (rIdx >= 0 && pIdx === rIdx) startOff = resumeOffset;
+          if (rIdx >= 0 && pIdx < rIdx) {
+            if (isSolventPhase) {
+              for (let i = 0; i < wells.length; i += 1) pickAndConsumeSource(stageSources, phaseVolUl);
+            }
+            return;
+          }
+          if (rIdx >= 0 && pIdx === rIdx) {
+            startOff = resumeOffset;
+            if (isSolventPhase) {
+              for (let i = 0; i < startOff; i += 1) pickAndConsumeSource(stageSources, phaseVolUl);
+            }
+          }
         }
         const isLastPhase = pIdx === phases.length - 1;
         for (let wOff = startOff; wOff < wells.length; wOff += 1) {
           const w = wells[wOff];
-          const isSolventPhase = ph === 'pre_dilute' || ph === 'solvent';
+          const chosenSource = isSolventPhase ? pickAndConsumeSource(stageSources, phaseVolUl) : null;
           ops.push({
             stageIndex: sIdx,
             phase: ph,
@@ -3258,13 +3327,13 @@ export class RobotSimulator {
             well: w,
             isFirstInPhase: wOff === startOff,
             isLastPhaseOfStage: isLastPhase,
-            srcPlate: isSolventPhase ? Number(st.source_plate ?? 6) : sp,
-            srcSlot: isSolventPhase ? Number(st.source_pos ?? 0) : w,
+            srcPlate: chosenSource ? chosenSource.source_plate : sp,
+            srcSlot: chosenSource ? chosenSource.source_pos : w,
             srcPresetId: isSolventPhase ? 'default_54' : String(st.src_preset_id || 'default_54'),
             dstPlate: ph === 'pre_dilute' ? sp : dp,
             dstSlot: w,
             dstPresetId: ph === 'pre_dilute' ? String(st.src_preset_id || 'default_54') : String(st.dst_preset_id || 'default_54'),
-            volumeUl: ph === 'pre_dilute' ? preV : ph === 'solvent' ? solvV : aliq,
+            volumeUl: phaseVolUl,
             solvent: isSolventPhase ? String(st.solvent || 'ethanol') : String(st.sample_solvent || st.solvent || 'ethanol'),
             freshTip: isSolventPhase ? false : st.fresh_tip_per_vial !== false,
             prewet: Boolean(st.prewet),

@@ -14,14 +14,18 @@ import {
 } from 'lucide-react';
 import {
   calculateNativeDilutionPlan,
+  containerCapacityMl,
+  getStageSolventSources,
   NATIVE_DILUTER_SOLVENTS,
   resolveStageVolumes,
   suggestAutoSplitFactors,
+  suggestSolventSplit,
   VOLATILE_DILUTION_SOLVENTS,
   type DilutionContainerKind,
   type DilutionDispenseOrder,
   type DilutionInputMode,
   type NativeDilutionStageConfig,
+  type SolventSourceSlot,
 } from '../../engine/robotDiluter';
 import type {
   RobotCommandResult,
@@ -141,6 +145,7 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
     : 'ethanol';
 
   const [crudeVolumeUl, setCrudeVolumeUl] = useState<number>(Math.max(50, Math.round(defaultCrudeVolumeUl || 500)));
+  const [quickPreDiluteUl, setQuickPreDiluteUl] = useState<number>(0);
   const [quickTargetFactor, setQuickTargetFactor] = useState<number>(20);
   const [quickFinalUl, setQuickFinalUl] = useState<number>(1000);
 
@@ -156,7 +161,7 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
       sourceKind: jarDeckPlates.length > 0 ? 'jar' : 'bottle',
       sourcePlate: jarDeckPlates.length > 0 ? defaultJarPlate : defaultBottlePlate,
       sourcePos: 0,
-      sourceFillMl: jarDeckPlates.length > 0 ? 85 : 18,
+      sourceFillMl: jarDeckPlates.length > 0 ? 85 : 35,
     }),
   ]);
 
@@ -179,35 +184,67 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
   // Keep stage solvent container plates aligned when switching between Left (Roboski#1) and Right (Robowski#2) decks
   useEffect(() => {
     if (jobRunning) return;
-    setStages((prev) => {
-      let changed = false;
-      const next = prev.map((st) => {
-        const pool = st.sourceKind === 'jar' ? jarDeckPlates : bottleDeckPlates;
-        const match = pool.find((p) => p.plateId === st.sourcePlate);
-        if (match && st.sourcePos < match.slotCount) return st;
-        if (pool.length > 0) {
-          changed = true;
-          const fallback = pool[0];
-          return {
-            ...st,
+    const normalizeSlot = (slot: SolventSourceSlot): { slot: SolventSourceSlot; changed: boolean } => {
+      const pool = slot.sourceKind === 'jar' ? jarDeckPlates : bottleDeckPlates;
+      const match = pool.find((p) => p.plateId === slot.sourcePlate);
+      if (match && slot.sourcePos < match.slotCount) return { slot, changed: false };
+      if (pool.length > 0) {
+        const fallback = pool[0];
+        return {
+          changed: true,
+          slot: {
+            ...slot,
             sourcePlate: fallback.plateId as 3 | 4 | 5 | 6 | 7,
-            sourcePos: Math.min(st.sourcePos, Math.max(0, fallback.slotCount - 1)),
-          };
-        }
-        const altPool = st.sourceKind === 'jar' ? bottleDeckPlates : jarDeckPlates;
-        if (altPool.length > 0) {
-          changed = true;
-          const fallback = altPool[0];
-          const altKind: DilutionContainerKind = st.sourceKind === 'jar' ? 'bottle' : 'jar';
-          return {
-            ...st,
+            sourcePos: Math.min(slot.sourcePos, Math.max(0, fallback.slotCount - 1)),
+          },
+        };
+      }
+      const altPool = slot.sourceKind === 'jar' ? bottleDeckPlates : jarDeckPlates;
+      if (altPool.length > 0) {
+        const fallback = altPool[0];
+        const altKind: DilutionContainerKind = slot.sourceKind === 'jar' ? 'bottle' : 'jar';
+        const cap = containerCapacityMl(altKind);
+        return {
+          changed: true,
+          slot: {
             sourceKind: altKind,
             sourcePlate: fallback.plateId as 3 | 4 | 5 | 6 | 7,
             sourcePos: 0,
-            sourceFillMl: altKind === 'jar' ? Math.max(50, Math.min(100, st.sourceFillMl || 85)) : Math.min(20, st.sourceFillMl || 18),
-          };
-        }
-        return st;
+            sourceFillMl:
+              altKind === 'jar'
+                ? Math.max(50, Math.min(cap, slot.sourceFillMl || 85))
+                : Math.min(cap, slot.sourceFillMl > cap || !slot.sourceFillMl ? 35 : slot.sourceFillMl),
+          },
+        };
+      }
+      return { slot, changed: false };
+    };
+
+    setStages((prev) => {
+      let changed = false;
+      const next = prev.map((st) => {
+        const primary = normalizeSlot({
+          sourceKind: st.sourceKind,
+          sourcePlate: st.sourcePlate,
+          sourcePos: st.sourcePos,
+          sourceFillMl: st.sourceFillMl,
+        });
+        let extrasChanged = false;
+        const nextExtras = st.extraSolventSources?.map((ex) => {
+          const norm = normalizeSlot(ex);
+          if (norm.changed) extrasChanged = true;
+          return norm.slot;
+        });
+        if (!primary.changed && !extrasChanged) return st;
+        changed = true;
+        return {
+          ...st,
+          sourceKind: primary.slot.sourceKind,
+          sourcePlate: primary.slot.sourcePlate,
+          sourcePos: primary.slot.sourcePos,
+          sourceFillMl: primary.slot.sourceFillMl,
+          ...(nextExtras ? { extraSolventSources: nextExtras } : {}),
+        };
       });
       return changed ? next : prev;
     });
@@ -253,28 +290,53 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
             next.sourcePlate = defaultBottlePlate;
             next.sourcePos = 0;
           }
-          next.sourceFillMl = Math.min(20, next.sourceFillMl || 18);
+          const cap = containerCapacityMl('bottle');
+          next.sourceFillMl =
+            st.sourceKind !== 'bottle' && (next.sourceFillMl > cap || !next.sourceFillMl)
+              ? 35
+              : Math.min(cap, next.sourceFillMl || 35);
         } else if (patch.sourceKind === 'jar') {
           if (!jarDeckPlates.some((p) => p.plateId === next.sourcePlate)) {
             next.sourcePlate = defaultJarPlate;
             next.sourcePos = 0;
           }
-          next.sourceFillMl = Math.max(50, Math.min(100, next.sourceFillMl || 85));
+          const cap = containerCapacityMl('jar');
+          next.sourceFillMl =
+            st.sourceKind !== 'jar'
+              ? Math.max(50, Math.min(cap, next.sourceFillMl || 85))
+              : Math.min(cap, next.sourceFillMl || 85);
         }
         // Keep factor <-> volume synchronized when switching modes
         if (patch.inputMode && patch.inputMode !== st.inputMode) {
-          const solved = resolveStageVolumes(st);
+          const stageIdx = prev.findIndex((s) => s.id === st.id);
+          const solved = plan.stages[stageIdx] ?? resolveStageVolumes(st, stageIdx === 0 ? crudeVolumeUl : undefined);
           if (patch.inputMode === 'volume') {
             next.aliquotUl = solved.aliquotUl;
             next.solventUl = solved.solventUl;
           } else {
-            const fac = solved.aliquotUl > 0 ? solved.finalVialUl / solved.aliquotUl : 20;
+            const fac =
+              'stageFactor' in solved && typeof solved.stageFactor === 'number'
+                ? solved.stageFactor
+                : solved.aliquotUl > 0
+                ? solved.finalVialUl / solved.aliquotUl
+                : 20;
             next.targetFactor = Number(Math.max(1.1, fac).toFixed(2));
-            next.finalVolumeUl = Math.max(100, Math.round(solved.finalVialUl));
+            next.finalVolumeUl = Math.max(100, Math.round(solved.finalVialUl || st.finalVolumeUl || 1000));
           }
         }
         return next;
       })
+    );
+    if (patch.preDiluteSourceUl !== undefined && stages[0]?.id === id) {
+      setQuickPreDiluteUl(Math.max(0, Number(patch.preDiluteSourceUl) || 0));
+    }
+  };
+
+  const handleQuickPreDiluteChange = (v: number) => {
+    const safeVal = Math.max(0, Number(v) || 0);
+    setQuickPreDiluteUl(safeVal);
+    setStages((prev) =>
+      prev.map((st, idx) => (idx === 0 ? { ...st, preDiluteSourceUl: safeVal } : st))
     );
   };
 
@@ -282,25 +344,53 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
     const target = Math.max(1.1, Number(factorOverride ?? quickTargetFactor) || 20);
     if (factorOverride !== undefined) setQuickTargetFactor(target);
     const finalV = Math.max(100, Math.min(2000, Number(quickFinalUl) || 1000));
-    const splits = suggestAutoSplitFactors(target, finalV, 15, 2);
+    const preDiluteUl = Math.max(0, Number(quickPreDiluteUl) || 0);
+    const inSourceFactor = crudeVolumeUl > 0 && preDiluteUl > 0 ? (crudeVolumeUl + preDiluteUl) / crudeVolumeUl : 1;
+    const remainingTotalFactor = target / inSourceFactor;
     const baseSolvent = stages[0]?.solvent || initialSolvent;
 
-    const newStages: NativeDilutionStageConfig[] = splits.map((fac, idx) => {
+    if (preDiluteUl > 0 && remainingTotalFactor <= 1.001) {
+      setStages([
+        makeStage({
+          id: `stage_${Date.now()}_0`,
+          label: `Stage 1 (${Number(inSourceFactor.toFixed(2))}× in-source)`,
+          inputMode: 'factor',
+          targetFactor: target,
+          finalVolumeUl: finalV,
+          preDiluteSourceUl: preDiluteUl,
+          srcPlate: 0,
+          dstPlate: 1,
+          solvent: baseSolvent,
+          sourceKind: jarDeckPlates.length > 0 ? 'jar' : 'bottle',
+          sourcePlate: jarDeckPlates.length > 0 ? defaultJarPlate : defaultBottlePlate,
+          sourcePos: 0,
+          sourceFillMl: jarDeckPlates.length > 0 ? 85 : 35,
+        }),
+      ]);
+      return;
+    }
+
+    const splits = suggestAutoSplitFactors(remainingTotalFactor, finalV, 15, 2);
+
+    const newStages: NativeDilutionStageConfig[] = splits.map((xferFac, idx) => {
       const srcPlate = (idx === 0 ? 0 : 1) as 0 | 1 | 2;
       const dstPlate = (idx === 0 ? 1 : 2) as 0 | 1 | 2;
+      const stagePreDilute = idx === 0 ? preDiluteUl : 0;
+      const stageTotalFac = idx === 0 ? Number((inSourceFactor * xferFac).toFixed(2)) : xferFac;
       return makeStage({
         id: `stage_${Date.now()}_${idx}`,
-        label: splits.length === 1 ? `Stage 1 (${fac}×)` : `Stage ${idx + 1} (${fac}×)`,
+        label: splits.length === 1 ? `Stage 1 (${stageTotalFac}×)` : `Stage ${idx + 1} (${stageTotalFac}×)`,
         inputMode: 'factor',
-        targetFactor: fac,
+        targetFactor: stageTotalFac,
         finalVolumeUl: finalV,
+        preDiluteSourceUl: stagePreDilute,
         srcPlate,
         dstPlate,
         solvent: baseSolvent,
         sourceKind: jarDeckPlates.length > 0 ? 'jar' : 'bottle',
         sourcePlate: jarDeckPlates.length > 0 ? defaultJarPlate : defaultBottlePlate,
         sourcePos: idx === 0 ? 0 : 1,
-        sourceFillMl: jarDeckPlates.length > 0 ? 85 : 18,
+        sourceFillMl: jarDeckPlates.length > 0 ? 85 : 35,
       });
     });
     setStages(newStages);
@@ -333,13 +423,126 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
         sourceKind: last.sourceKind,
         sourcePlate: last.sourceKind === 'jar' ? defaultJarPlate : defaultBottlePlate,
         sourcePos: last.sourceKind === 'jar' ? (last.sourcePos === 0 ? 1 : 0) : Math.min(7, last.sourcePos + 1),
-        sourceFillMl: last.sourceKind === 'jar' ? 85 : 18,
+        sourceFillMl: last.sourceKind === 'jar' ? 85 : 35,
       }),
     ]);
   };
 
   const removeStage = (id: string) => {
     setStages((prev) => (prev.length <= 1 ? prev : prev.filter((s) => s.id !== id)));
+  };
+
+  const getOccupiedSlots = (excludeStageId?: string): Set<string> => {
+    const used = new Set<string>();
+    stages.forEach((s) => {
+      if (excludeStageId && s.id === excludeStageId) return;
+      getStageSolventSources(s).forEach((src) => {
+        used.add(`${src.sourcePlate}:${src.sourcePos}`);
+      });
+    });
+    return used;
+  };
+
+  const handleAutoSplitSolvent = (stageId: string, maxFillOverride?: number) => {
+    const stageIdx = stages.findIndex((s) => s.id === stageId);
+    if (stageIdx < 0) return;
+    const st = stages[stageIdx];
+    const solved = plan.stages[stageIdx];
+    const neededMl = Math.max(0.1, solved?.solventNeededMl ?? 0);
+    const availablePlates = st.sourceKind === 'jar' ? jarDeckPlates : bottleDeckPlates;
+    if (availablePlates.length === 0) return;
+    const split = suggestSolventSplit({
+      neededMl,
+      sourceKind: st.sourceKind,
+      availablePlates,
+      preferredPlate: st.sourcePlate,
+      preferredPos: st.sourcePos,
+      maxFillPerContainerMl: maxFillOverride ?? (st.sourceKind === 'jar' ? 90 : 35),
+      occupiedSlots: getOccupiedSlots(stageId),
+    });
+    if (split.length === 0) return;
+    const [primary, ...extras] = split;
+    updateStage(stageId, {
+      sourceKind: primary.sourceKind,
+      sourcePlate: primary.sourcePlate,
+      sourcePos: primary.sourcePos,
+      sourceFillMl: primary.sourceFillMl,
+      extraSolventSources: extras.length > 0 ? extras : undefined,
+    });
+  };
+
+  const handleAddExtraSource = (stageId: string) => {
+    const st = stages.find((s) => s.id === stageId);
+    if (!st) return;
+    const currentExtras = st.extraSolventSources || [];
+    if (currentExtras.length >= 5) return;
+
+    const occupied = getOccupiedSlots();
+    const pool = st.sourceKind === 'jar' ? jarDeckPlates : bottleDeckPlates;
+    let chosenPlate = st.sourcePlate;
+    let chosenPos = st.sourcePos;
+    let found = false;
+
+    const orderedPlates = [...pool].sort((a, b) =>
+      a.plateId === st.sourcePlate ? -1 : b.plateId === st.sourcePlate ? 1 : a.plateId - b.plateId
+    );
+    for (const pl of orderedPlates) {
+      for (let pos = 0; pos < pl.slotCount; pos += 1) {
+        if (!occupied.has(`${pl.plateId}:${pos}`)) {
+          chosenPlate = pl.plateId as 3 | 4 | 5 | 6 | 7;
+          chosenPos = pos;
+          found = true;
+          break;
+        }
+      }
+      if (found) break;
+    }
+    if (!found && orderedPlates.length > 0) {
+      const pl = orderedPlates[0];
+      chosenPlate = pl.plateId as 3 | 4 | 5 | 6 | 7;
+      chosenPos = Math.min(pl.slotCount - 1, (st.sourcePos + currentExtras.length + 1) % Math.max(1, pl.slotCount));
+    }
+
+    const nextSlot: SolventSourceSlot = {
+      sourceKind: st.sourceKind,
+      sourcePlate: chosenPlate,
+      sourcePos: chosenPos,
+      sourceFillMl: st.sourceKind === 'jar' ? 85 : 35,
+    };
+    updateStage(stageId, {
+      extraSolventSources: [...currentExtras, nextSlot],
+    });
+  };
+
+  const handleUpdateExtraSource = (stageId: string, extraIdx: number, patch: Partial<SolventSourceSlot>) => {
+    setStages((prev) =>
+      prev.map((st) => {
+        if (st.id !== stageId) return st;
+        const extras = [...(st.extraSolventSources || [])];
+        const cur = extras[extraIdx];
+        if (!cur) return st;
+        const next: SolventSourceSlot = { ...cur, ...patch };
+        if (patch.sourceKind && patch.sourceKind !== cur.sourceKind) {
+          const cap = containerCapacityMl(patch.sourceKind);
+          next.sourceFillMl =
+            patch.sourceKind === 'jar'
+              ? Math.max(50, Math.min(cap, next.sourceFillMl || 85))
+              : Math.min(cap, next.sourceFillMl > cap || !next.sourceFillMl ? 35 : next.sourceFillMl);
+        }
+        extras[extraIdx] = next;
+        return { ...st, extraSolventSources: extras };
+      })
+    );
+  };
+
+  const handleRemoveExtraSource = (stageId: string, extraIdx: number) => {
+    setStages((prev) =>
+      prev.map((st) => {
+        if (st.id !== stageId) return st;
+        const extras = (st.extraSolventSources || []).filter((_, i) => i !== extraIdx);
+        return { ...st, extraSolventSources: extras.length > 0 ? extras : undefined };
+      })
+    );
   };
 
   const toggleWell = (idx: number) => {
@@ -373,7 +576,8 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
 
   const buildCommandPayload = (resumeFrom?: { stage_index: number; phase: string; well_offset: number }) => {
     const payloadStages = stages.map((st, idx) => {
-      const solved = resolveStageVolumes(st);
+      const solved = plan.stages[idx] ?? resolveStageVolumes(st, idx === 0 ? crudeVolumeUl : undefined);
+      const stageSources = getStageSolventSources(st);
       return {
         label: st.label || `Stage ${idx + 1}`,
         src_plate: st.srcPlate,
@@ -389,6 +593,12 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
         source_plate: st.sourcePlate,
         source_pos: st.sourcePos,
         source_fill_ml: st.sourceFillMl,
+        solvent_sources: stageSources.map((src) => ({
+          source_kind: src.sourceKind,
+          source_plate: src.sourcePlate,
+          source_pos: src.sourcePos,
+          source_fill_ml: src.sourceFillMl,
+        })),
         dispense_order: st.dispenseOrder,
         prewet: st.prewet,
         mix_after: st.mixAfter,
@@ -521,6 +731,36 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
                 padding: '6px 8px',
                 borderRadius: '6px',
                 border: '1px solid var(--line)',
+                background: 'var(--panel)',
+                color: 'var(--fg)',
+                fontSize: '12.5px',
+              }}
+            />
+          </label>
+
+          <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '11.5px', color: 'var(--fg2)' }}>
+            <span>
+              Dilute in source (µL)
+              {quickPreDiluteUl > 0 && crudeVolumeUl > 0 && (
+                <strong className="mono" style={{ marginLeft: '5px', color: 'var(--acc)' }}>
+                  {Number(((crudeVolumeUl + quickPreDiluteUl) / crudeVolumeUl).toFixed(2))}×
+                </strong>
+              )}
+            </span>
+            <NumericInput
+              min={0}
+              max={Math.max(0, 2000 - crudeVolumeUl)}
+              step={50}
+              integer={false}
+              value={quickPreDiluteUl}
+              disabled={jobRunning}
+              onChange={handleQuickPreDiluteChange}
+              className="mono"
+              style={{
+                width: '116px',
+                padding: '6px 8px',
+                borderRadius: '6px',
+                border: `1px solid ${quickPreDiluteUl > 0 ? 'var(--acc)' : 'var(--line)'}`,
                 background: 'var(--panel)',
                 color: 'var(--fg)',
                 fontSize: '12.5px',
@@ -737,7 +977,7 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
                   </div>
                 </div>
 
-                {/* Row 1: Factor OR Exact Volume inputs + Realized Recipe Readout */}
+                {/* Row 1: In-Source Pre-Dilution (First-Line) + Remaining Factor/Volume + Realized Recipe Readout */}
                 <div
                   style={{
                     display: 'grid',
@@ -746,10 +986,40 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
                     marginBottom: '12px',
                   }}
                 >
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '11.5px', color: 'var(--fg2)' }}>
+                    <span>
+                      Dilute in plate{st.srcPlate} (µL)
+                      {solved && solved.sourcePreDiluteFactor > 1 && (
+                        <strong className="mono" style={{ marginLeft: '4px', color: 'var(--acc)' }}>
+                          {solved.sourcePreDiluteFactor}×
+                        </strong>
+                      )}
+                    </span>
+                    <NumericInput
+                      min={0}
+                      max={1900}
+                      step={50}
+                      integer={false}
+                      value={st.preDiluteSourceUl}
+                      disabled={jobRunning}
+                      onChange={(v) => updateStage(st.id, { preDiluteSourceUl: v })}
+                      className="mono"
+                      style={{
+                        padding: '6px 8px',
+                        borderRadius: '6px',
+                        border: `1px solid ${st.preDiluteSourceUl > 0 ? 'var(--acc)' : 'var(--line)'}`,
+                        background: 'var(--soft)',
+                        color: 'var(--fg)',
+                        fontSize: '13px',
+                        fontWeight: 600,
+                      }}
+                    />
+                  </label>
+
                   {st.inputMode === 'factor' ? (
                     <>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '11.5px', color: 'var(--fg2)' }}>
-                        <span>Dilution factor (×)</span>
+                        <span>Total stage factor (×)</span>
                         <NumericInput
                           min={1.05}
                           max={200}
@@ -798,7 +1068,7 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
                       <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '11.5px', color: 'var(--fg2)' }}>
                         <span>Sample aliquot (µL)</span>
                         <NumericInput
-                          min={1}
+                          min={st.preDiluteSourceUl > 0 ? 0 : 1}
                           max={1900}
                           step={5}
                           integer={false}
@@ -855,12 +1125,27 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
                       fontSize: '11.5px',
                     }}
                   >
-                    <span style={{ color: 'var(--mut)', marginBottom: '2px' }}>Pipetted per vial</span>
+                    <span style={{ color: 'var(--mut)', marginBottom: '2px' }}>
+                      {solved && solved.preDiluteSourceUl > 0
+                        ? solved.aliquotUl === 0
+                          ? `In-source only (plate${st.srcPlate})`
+                          : `In-source + remaining transfer`
+                        : 'Pipetted per vial'}
+                    </span>
                     <span className="mono" style={{ fontWeight: 700, color: 'var(--fg)', fontVariantNumeric: 'tabular-nums' }}>
-                      {solved?.aliquotUl ?? 0} µL + {solved?.solventUl ?? 0} µL = {solved?.finalVialUl ?? 0} µL
+                      {solved && solved.preDiluteSourceUl > 0
+                        ? solved.aliquotUl === 0
+                          ? `+${solved.preDiluteSourceUl} µL in plate${st.srcPlate}`
+                          : `+${solved.preDiluteSourceUl} src → ${solved.aliquotUl} + ${solved.solventUl} = ${solved.finalVialUl} µL`
+                        : `${solved?.aliquotUl ?? 0} µL + ${solved?.solventUl ?? 0} µL = ${solved?.finalVialUl ?? 0} µL`}
                     </span>
                     <span className="mono" style={{ fontSize: '11px', color: 'var(--fg2)', fontVariantNumeric: 'tabular-nums' }}>
-                      Realized {solved?.stageFactor ?? 1}× · {solved?.sampleTip || '—'} sample / {solved?.solventTip || '—'} solv
+                      Realized {solved?.stageFactor ?? 1}×
+                      {solved && solved.sourcePreDiluteFactor > 1 && solved.aliquotUl > 0
+                        ? ` (${solved.sourcePreDiluteFactor}× src × ${solved.transferStageFactor}× xfer)`
+                        : ''}
+                      {' · '}
+                      {solved?.sampleTip || '—'} sample / {solved?.solventTip || solved?.preDiluteTip || '—'} solv
                     </span>
                   </div>
                 </div>
@@ -973,7 +1258,7 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
                         </optgroup>
                       )}
                       {bottleDeckPlates.length > 0 && (
-                        <optgroup label={`20 mL Bottles (${bottleDeckPlates.map((p) => `plate${p.plateId}`).join(' / ')})`}>
+                        <optgroup label={`20 / 40 mL Bottles (${bottleDeckPlates.map((p) => `plate${p.plateId}`).join(' / ')})`}>
                           {bottleDeckPlates.flatMap((pl) =>
                             Array.from({ length: pl.slotCount }, (_, pos) => (
                               <option key={`b-${pl.plateId}-${pos}`} value={`bottle:${pl.plateId}:${pos}`}>
@@ -990,7 +1275,7 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
                     <span>Filled (mL)</span>
                     <NumericInput
                       min={1}
-                      max={st.sourceKind === 'jar' ? 100 : 20}
+                      max={containerCapacityMl(st.sourceKind)}
                       step={st.sourceKind === 'jar' ? 5 : 1}
                       integer={false}
                       value={st.sourceFillMl}
@@ -1008,6 +1293,218 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
                     />
                   </label>
                 </div>
+
+                {/* Extra Backup Solvent Containers (when splitting > 35 mL across multiple 40 mL bottles or jars) */}
+                {st.extraSolventSources && st.extraSolventSources.length > 0 && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '6px',
+                      marginBottom: '10px',
+                      padding: '8px 10px',
+                      borderRadius: '6px',
+                      background: 'var(--soft)',
+                      border: '1px solid var(--line2)',
+                    }}
+                  >
+                    {st.extraSolventSources.map((extra, extraIdx) => {
+                      const alloc = solved?.solventAllocations[extraIdx + 1]?.allocatedMl ?? 0;
+                      return (
+                        <div
+                          key={`${st.id}-extra-${extraIdx}`}
+                          style={{
+                            display: 'grid',
+                            gridTemplateColumns: 'auto 1fr 96px auto',
+                            gap: '8px',
+                            alignItems: 'center',
+                          }}
+                        >
+                          <span
+                            className="mono"
+                            style={{
+                              fontSize: '11px',
+                              fontWeight: 600,
+                              color: 'var(--fg2)',
+                              whiteSpace: 'nowrap',
+                              fontVariantNumeric: 'tabular-nums',
+                            }}
+                          >
+                            #{extraIdx + 2} ({alloc.toFixed(1)} mL)
+                          </span>
+                          <select
+                            value={`${extra.sourceKind}:${extra.sourcePlate}:${extra.sourcePos}`}
+                            disabled={jobRunning}
+                            onChange={(e) => {
+                              const [kind, pl, pos] = e.target.value.split(':');
+                              handleUpdateExtraSource(st.id, extraIdx, {
+                                sourceKind: kind as DilutionContainerKind,
+                                sourcePlate: Number(pl) as 3 | 4 | 5 | 6 | 7,
+                                sourcePos: Number(pos),
+                              });
+                            }}
+                            style={{
+                              padding: '5px 8px',
+                              borderRadius: '6px',
+                              border: '1px solid var(--line)',
+                              background: 'var(--panel)',
+                              color: 'var(--fg)',
+                              fontSize: '12px',
+                            }}
+                          >
+                            {jarDeckPlates.length > 0 && (
+                              <optgroup label={`100 mL Jars (${jarDeckPlates.map((p) => `plate${p.plateId}`).join(' / ')})`}>
+                                {jarDeckPlates.flatMap((pl) =>
+                                  Array.from({ length: pl.slotCount }, (_, pos) => (
+                                    <option key={`ej-${pl.plateId}-${pos}`} value={`jar:${pl.plateId}:${pos}`}>
+                                      Jar plate{pl.plateId} · pos {pos}
+                                    </option>
+                                  ))
+                                )}
+                              </optgroup>
+                            )}
+                            {bottleDeckPlates.length > 0 && (
+                              <optgroup label={`20 / 40 mL Bottles (${bottleDeckPlates.map((p) => `plate${p.plateId}`).join(' / ')})`}>
+                                {bottleDeckPlates.flatMap((pl) =>
+                                  Array.from({ length: pl.slotCount }, (_, pos) => (
+                                    <option key={`eb-${pl.plateId}-${pos}`} value={`bottle:${pl.plateId}:${pos}`}>
+                                      Bottle plate{pl.plateId} · pos {pos}
+                                    </option>
+                                  ))
+                                )}
+                              </optgroup>
+                            )}
+                          </select>
+                          <NumericInput
+                            min={1}
+                            max={containerCapacityMl(extra.sourceKind)}
+                            step={extra.sourceKind === 'jar' ? 5 : 1}
+                            integer={false}
+                            value={extra.sourceFillMl}
+                            disabled={jobRunning}
+                            onChange={(v) => handleUpdateExtraSource(st.id, extraIdx, { sourceFillMl: v })}
+                            className="mono"
+                            style={{
+                              padding: '5px 8px',
+                              borderRadius: '6px',
+                              border: '1px solid var(--line)',
+                              background: 'var(--panel)',
+                              color: 'var(--fg)',
+                              fontSize: '12px',
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn sm"
+                            disabled={jobRunning}
+                            onClick={() => handleRemoveExtraSource(st.id, extraIdx)}
+                            title="Remove backup solvent container"
+                            style={{ padding: '5px 7px', color: 'var(--bad)' }}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Solvent Split Helper Bar */}
+                {solved && solved.solventNeededMl > 0 && (() => {
+                  const defaultMaxFill = st.sourceKind === 'jar' ? 90 : 35;
+                  const availablePlates = st.sourceKind === 'jar' ? jarDeckPlates : bottleDeckPlates;
+                  const recommended = availablePlates.length > 0
+                    ? suggestSolventSplit({
+                        neededMl: solved.solventNeededMl,
+                        sourceKind: st.sourceKind,
+                        availablePlates,
+                        preferredPlate: st.sourcePlate,
+                        preferredPos: st.sourcePos,
+                        maxFillPerContainerMl: defaultMaxFill,
+                        occupiedSlots: getOccupiedSlots(st.id),
+                      })
+                    : [];
+                  const totalSources = 1 + (st.extraSolventSources?.length || 0);
+                  const stageSourceKeys = new Set(
+                    getStageSolventSources(st).map((s) => `${s.sourceKind}:${s.sourcePlate}:${s.sourcePos}`)
+                  );
+                  const hasContainerIssue = plan.containers.some(
+                    (c) => stageSourceKeys.has(`${c.sourceKind}:${c.sourcePlate}:${c.sourcePos}`) && !c.ok
+                  );
+                  const needsMultiContainer = recommended.length > 1;
+                  const showHighlight = hasContainerIssue || (needsMultiContainer && totalSources < recommended.length);
+
+                  return (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '8px',
+                        flexWrap: 'wrap',
+                        marginBottom: '10px',
+                        padding: '6px 9px',
+                        borderRadius: '6px',
+                        background: showHighlight ? 'rgba(217, 119, 6, 0.08)' : 'var(--soft)',
+                        border: `1px solid ${showHighlight ? 'var(--warn, #d97706)' : 'var(--line2)'}`,
+                        fontSize: '11.5px',
+                      }}
+                    >
+                      <span className="mono" style={{ color: 'var(--fg2)', fontVariantNumeric: 'tabular-nums' }}>
+                        Solvent needed: <strong>{solved.solventNeededMl} mL</strong>
+                        {totalSources > 1
+                          ? ` across ${totalSources} containers`
+                          : st.sourceKind === 'bottle'
+                          ? ` (40 mL max · 2.0 mL dead)`
+                          : ` (100 mL max · 7.4 mL dead)`}
+                      </span>
+
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                        {needsMultiContainer && (
+                          <button
+                            type="button"
+                            className="btn sm"
+                            disabled={jobRunning}
+                            onClick={() => handleAutoSplitSolvent(st.id, defaultMaxFill)}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              padding: '3px 8px',
+                              fontSize: '11px',
+                              fontWeight: 600,
+                              borderColor: showHighlight ? 'var(--acc)' : 'var(--line)',
+                              color: showHighlight ? 'var(--acc)' : 'var(--fg)',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            <GitBranch size={11} />
+                            <span>
+                              Auto-split ({recommended.length} × ≤{defaultMaxFill} mL {st.sourceKind === 'jar' ? 'jars' : 'bottles'})
+                            </span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={jobRunning || (st.extraSolventSources?.length || 0) >= 5}
+                          onClick={() => handleAddExtraSource(st.id)}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                            padding: '3px 8px',
+                            fontSize: '11px',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          <Plus size={11} />
+                          <span>Add backup {st.sourceKind === 'jar' ? 'jar' : 'bottle'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Row 3: Dispense Technique + Advanced Toggle */}
                 <div
@@ -1068,7 +1565,7 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
                       padding: 0,
                     }}
                   >
-                    {advOpen ? 'Hide options' : 'More options (order / pre-dilute / custom plate)'}
+                    {advOpen ? 'Hide options' : 'More options (order / mix / custom plate)'}
                   </button>
                 </div>
 
@@ -1101,28 +1598,6 @@ export const NativeDiluterPanel: React.FC<NativeDiluterPanelProps> = ({
                         <option value="solvent_first">Solvent first → Sample (recommended)</option>
                         <option value="sample_first">Sample first → Solvent</option>
                       </select>
-                    </label>
-
-                    <label style={{ display: 'flex', flexDirection: 'column', gap: '3px', fontSize: '11.5px', color: 'var(--fg2)' }}>
-                      <span>Pre-dilute source plate (µL)</span>
-                      <NumericInput
-                        min={0}
-                        max={1800}
-                        step={50}
-                        integer={false}
-                        value={st.preDiluteSourceUl}
-                        disabled={jobRunning}
-                        onChange={(v) => updateStage(st.id, { preDiluteSourceUl: v })}
-                        className="mono"
-                        style={{
-                          padding: '5px 7px',
-                          borderRadius: '6px',
-                          border: '1px solid var(--line)',
-                          background: 'var(--panel)',
-                          color: 'var(--fg)',
-                          fontSize: '12px',
-                        }}
-                      />
                     </label>
 
                     <label style={{ display: 'flex', flexDirection: 'column', gap: '3px', fontSize: '11.5px', color: 'var(--fg2)' }}>

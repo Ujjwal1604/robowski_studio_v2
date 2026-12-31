@@ -1373,6 +1373,61 @@ with open({str(out_json)!r}, 'w') as f:
         self.assertEqual(nd_final["stages"][1]["cumulativeFactor"], 625.0)
         self.assertEqual(agent.hw["currentTip"], "")
 
+        # 3) Validate 40 mL bottle fill & multi-bottle solvent_sources switching in dry-run worker
+        split_bottle_params = {
+            "crude_volume_ul": 500,
+            "wells": [0, 1, 2, 3],
+            "stages": [
+                {
+                    "label": "Split 40 mL Bottles",
+                    "src_plate": 0,
+                    "dst_plate": 1,
+                    "aliquot_ul": 50,
+                    "solvent_ul": 950,
+                    "pre_dilute_source_ul": 0,
+                    "solvent": "ethanol",
+                    "source_kind": "bottle",
+                    "source_plate": 3,
+                    "source_pos": 0,
+                    "source_fill_ml": 3.9,  # 1.9 mL usable above 2.0 mL dead -> covers wells 0 & 1 (1.9 mL), then switches to pos 1
+                    "solvent_sources": [
+                        {"source_kind": "bottle", "source_plate": 3, "source_pos": 0, "source_fill_ml": 3.9},
+                        {"source_kind": "bottle", "source_plate": 3, "source_pos": 1, "source_fill_ml": 40.0},
+                    ],
+                    "dispense_order": "solvent_first",
+                    "prewet": False,
+                    "mix_after": False,
+                    "mix_cycles": 0,
+                    "fresh_tip_per_vial": True,
+                }
+            ],
+            "drop_tip_at_end": True,
+        }
+        clean_split = robot_safety.validate_robot_command_params("native_dilute_start", split_bottle_params)
+        self.assertEqual(len(clean_split["stages"][0]["solvent_sources"]), 2)
+        self.assertEqual(clean_split["stages"][0]["solvent_sources"][1]["source_fill_ml"], 40.0)
+
+        # Reject bottle fill > 42 mL
+        bad_bottle_fill = copy.deepcopy(split_bottle_params)
+        bad_bottle_fill["stages"][0]["solvent_sources"][1]["source_fill_ml"] = 45.0
+        with self.assertRaises(ValueError):
+            robot_safety.validate_robot_command_params("native_dilute_start", bad_bottle_fill)
+
+        split_res = agent.execute_command("run-nd-split", "native_dilute_start", split_bottle_params, supplied_pin="123456")
+        self.assertTrue(split_res["ok"], split_res)
+        for _ in range(80):
+            nd_state = agent.hw.get("nativeDilution")
+            if isinstance(nd_state, dict) and not nd_state.get("active"):
+                break
+            time.sleep(0.05)
+        nd_split_final = agent.hw.get("nativeDilution")
+        self.assertIsNotNone(nd_split_final)
+        self.assertEqual(nd_split_final["state"], "completed", nd_split_final)
+        self.assertTrue(
+            any("Switching solvent source to bottle plate3[1]" in line for line in nd_split_final.get("logTail", [])),
+            nd_split_final.get("logTail"),
+        )
+
     def test_dynamic_deck_layout_introspection_and_validation(self) -> None:
         # Roboski#1 (left hood) offline layout: plate0-2 vials, plate3 removed, plate4 jars, plate5-6 bottles
         brb1 = robot_pc_agent._SimBreadboard("Roboski#1")

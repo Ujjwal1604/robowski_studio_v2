@@ -1329,8 +1329,8 @@ def validate_robot_command_params(
                 if not math.isfinite(val):
                     raise ValueError(f"Stage {s_idx + 1}: {field_name} must be finite.")
 
-            if not (1.0 <= aliquot_ul <= 1900.0):
-                raise ValueError(f"Stage {s_idx + 1}: aliquot_ul must be between 1 and 1900 µL.")
+            if not ((aliquot_ul == 0.0 and pre_dilute_ul >= 0.5) or (1.0 <= aliquot_ul <= 1900.0)):
+                raise ValueError(f"Stage {s_idx + 1}: aliquot_ul must be between 1 and 1900 µL (or 0 for in-source-only dilution).")
             if not (0.0 <= solvent_ul <= 1950.0):
                 raise ValueError(f"Stage {s_idx + 1}: solvent_ul must be between 0 and 1950 µL.")
             if not (0.0 <= pre_dilute_ul <= 1900.0):
@@ -1344,30 +1344,61 @@ def validate_robot_command_params(
             raw_sample_solv = str(raw_s.get("sample_solvent", "") or "").strip()
             sample_solvent = validate_solvent(raw_sample_solv) if raw_sample_solv else solvent
 
-            source_kind = str(raw_s.get("source_kind", "jar")).strip().lower()
-            if source_kind not in {"jar", "bottle"}:
-                raise ValueError(f"Stage {s_idx + 1}: source_kind must be 'jar' or 'bottle'.")
-            source_plate_info = _deck_plate_info(source_plate, deck_layout)
-            if source_kind == "jar":
-                if source_plate_info is not None:
-                    if source_plate_info.get("kind") != "jar" or not (0 <= source_pos <= int(source_plate_info.get("maxSlot", 1))):
-                        raise ValueError(
-                            f"Stage {s_idx + 1}: 100 mL jar must be on a jar plate within its valid slots (plate{source_plate} is {source_plate_info.get('label')})."
-                        )
-                elif source_plate not in {6, 7} or not (0 <= source_pos <= 1):
-                    raise ValueError(f"Stage {s_idx + 1}: 100 mL jar must be on plate6/plate7 pos 0–1.")
-                if not (5.0 <= source_fill_ml <= 105.0):
-                    raise ValueError(f"Stage {s_idx + 1}: Jar fill volume must be between 5 and 105 mL.")
+            def _validate_solvent_source(raw_entry: Dict[str, Any], label_suffix: str = "") -> Dict[str, Any]:
+                try:
+                    entry_plate = int(raw_entry.get("source_plate", source_plate))
+                    entry_pos = int(raw_entry.get("source_pos", source_pos))
+                    entry_fill_ml = float(raw_entry.get("source_fill_ml", source_fill_ml))
+                except Exception as exc:
+                    raise ValueError(f"Stage {s_idx + 1}{label_suffix}: invalid numeric solvent source parameters.") from exc
+                if not math.isfinite(entry_fill_ml):
+                    raise ValueError(f"Stage {s_idx + 1}{label_suffix}: source_fill_ml must be finite.")
+                entry_kind = str(raw_entry.get("source_kind", raw_s.get("source_kind", "jar"))).strip().lower()
+                if entry_kind not in {"jar", "bottle"}:
+                    raise ValueError(f"Stage {s_idx + 1}{label_suffix}: source_kind must be 'jar' or 'bottle'.")
+                entry_plate_info = _deck_plate_info(entry_plate, deck_layout)
+                if entry_kind == "jar":
+                    if entry_plate_info is not None:
+                        if entry_plate_info.get("kind") != "jar" or not (0 <= entry_pos <= int(entry_plate_info.get("maxSlot", 1))):
+                            raise ValueError(
+                                f"Stage {s_idx + 1}{label_suffix}: 100 mL jar must be on a jar plate within its valid slots (plate{entry_plate} is {entry_plate_info.get('label')})."
+                            )
+                    elif entry_plate not in {6, 7} or not (0 <= entry_pos <= 1):
+                        raise ValueError(f"Stage {s_idx + 1}{label_suffix}: 100 mL jar must be on plate6/plate7 pos 0–1.")
+                    if not (5.0 <= entry_fill_ml <= 105.0):
+                        raise ValueError(f"Stage {s_idx + 1}{label_suffix}: Jar fill volume must be between 5 and 105 mL.")
+                else:
+                    if entry_plate_info is not None:
+                        if entry_plate_info.get("kind") != "bottle" or not (0 <= entry_pos <= int(entry_plate_info.get("maxSlot", 7))):
+                            raise ValueError(
+                                f"Stage {s_idx + 1}{label_suffix}: 20/40 mL bottle must be on a bottle plate within its valid slots (plate{entry_plate} is {entry_plate_info.get('label')})."
+                            )
+                    elif entry_plate not in {3, 4, 5} or not (0 <= entry_pos <= 7):
+                        raise ValueError(f"Stage {s_idx + 1}{label_suffix}: 20/40 mL bottle must be on plate3–5 pos 0–7.")
+                    if not (1.0 <= entry_fill_ml <= 42.0):
+                        raise ValueError(f"Stage {s_idx + 1}{label_suffix}: Bottle fill volume must be between 1 and 42 mL.")
+                return {
+                    "source_kind": entry_kind,
+                    "source_plate": entry_plate,
+                    "source_pos": entry_pos,
+                    "source_fill_ml": round(entry_fill_ml, 2),
+                }
+
+            raw_sources_list = raw_s.get("solvent_sources")
+            cleaned_sources: List[Dict[str, Any]] = []
+            if raw_sources_list is not None:
+                if not isinstance(raw_sources_list, list) or not (1 <= len(raw_sources_list) <= 6):
+                    raise ValueError(f"Stage {s_idx + 1}: solvent_sources must be a list of 1 to 6 containers.")
+                for src_i, raw_entry in enumerate(raw_sources_list):
+                    if not isinstance(raw_entry, dict):
+                        raise ValueError(f"Stage {s_idx + 1} source #{src_i + 1}: must be an object.")
+                    cleaned_sources.append(
+                        _validate_solvent_source(raw_entry, f" source #{src_i + 1}" if src_i > 0 else "")
+                    )
             else:
-                if source_plate_info is not None:
-                    if source_plate_info.get("kind") != "bottle" or not (0 <= source_pos <= int(source_plate_info.get("maxSlot", 7))):
-                        raise ValueError(
-                            f"Stage {s_idx + 1}: 20 mL bottle must be on a bottle plate within its valid slots (plate{source_plate} is {source_plate_info.get('label')})."
-                        )
-                elif source_plate not in {3, 4, 5} or not (0 <= source_pos <= 7):
-                    raise ValueError(f"Stage {s_idx + 1}: 20 mL bottle must be on plate3–5 pos 0–7.")
-                if not (1.0 <= source_fill_ml <= 22.0):
-                    raise ValueError(f"Stage {s_idx + 1}: Bottle fill volume must be between 1 and 22 mL.")
+                cleaned_sources.append(_validate_solvent_source(raw_s))
+
+            primary_source = cleaned_sources[0]
 
             dispense_order = str(raw_s.get("dispense_order", "solvent_first")).strip().lower()
             if dispense_order not in {"solvent_first", "sample_first"}:
@@ -1387,10 +1418,11 @@ def validate_robot_command_params(
                     "pre_dilute_source_ul": round(pre_dilute_ul, 2),
                     "solvent": solvent,
                     "sample_solvent": sample_solvent,
-                    "source_kind": source_kind,
-                    "source_plate": source_plate,
-                    "source_pos": source_pos,
-                    "source_fill_ml": round(source_fill_ml, 2),
+                    "source_kind": primary_source["source_kind"],
+                    "source_plate": primary_source["source_plate"],
+                    "source_pos": primary_source["source_pos"],
+                    "source_fill_ml": primary_source["source_fill_ml"],
+                    "solvent_sources": cleaned_sources,
                     "dispense_order": dispense_order,
                     "prewet": bool(raw_s.get("prewet", True)),
                     "mix_after": bool(raw_s.get("mix_after", True)),

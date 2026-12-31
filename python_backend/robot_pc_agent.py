@@ -113,7 +113,7 @@ DEFAULT_BACKEND_URL = _normalize_server_url(
 )
 
 _VIAL_BOTTOM_Z = 2190.0
-_VIAL_AREA_MM2 = (11.0 ** 2) * 3.14 / 4.0  # 95.033 mm^2 (breadboard.py)
+_VIAL_AREA_MM2 = 75.0  # 75.0 mm^2 (breadboard.py vial_2ml: OD 11.58mm, wall 0.93mm)
 _BOTTLE_BOTTOM_Z = 2180.0
 _BOTTLE_AREA_MM2 = (24.6 ** 2) * 3.14 / 4.0  # 475.0506 mm^2 (breadboard.py)
 _JAR_BOTTOM_Z = 2120.0
@@ -336,6 +336,7 @@ class _SimPipetter:
         self.zm = zeus
         self.gt = gantry
         self.balance = object()
+        self.transfer_log: List[Dict[str, Any]] = []
 
     def pick_tip(self, tip_type: str) -> None:
         if self.zm.tip_on_zeus:
@@ -377,16 +378,32 @@ class _SimPipetter:
     def transfer_liquid(self, transfer_event: Any, purpose: str = "reaction", use_calibration: bool = False) -> None:
         src = transfer_event.source_container
         dst = transfer_event.destination_container
-        if int(getattr(src, "liquid_surface_height", 1900)) > int(getattr(src, "bottom_z", 2190)):
+        src_z = int(getattr(src, "liquid_surface_height", 1900))
+        dst_z = int(getattr(dst, "liquid_surface_height", 2100))
+        if src_z > int(getattr(src, "bottom_z", 2190)):
             raise RuntimeError("[SIM] Source Z exceeds container bottom floor.")
-        if int(getattr(dst, "liquid_surface_height", 2100)) > int(getattr(dst, "bottom_z", 2190)):
+        if dst_z > int(getattr(dst, "bottom_z", 2190)):
             raise RuntimeError("[SIM] Destination Z exceeds container bottom floor.")
         self.gt.move_xy(src.xy, ensure_traverse_height=True)
-        self.zm.moveZDrive(int(getattr(src, "liquid_surface_height", 1900)))
+        self.zm.moveZDrive(src_z)
         self.zm.move_zeus_to_traverse_height()
         self.gt.move_xy(dst.xy, ensure_traverse_height=True)
-        self.zm.moveZDrive(int(getattr(dst, "liquid_surface_height", 2100)))
+        self.zm.moveZDrive(dst_z)
         self.zm.move_zeus_to_traverse_height()
+        self.transfer_log.append(
+            {
+                "purpose": str(purpose),
+                "volume_ul": float(getattr(transfer_event, "transfer_volume", 0.0)),
+                "same_container": bool(src is dst),
+                "src_z": src_z,
+                "dst_z": dst_z,
+                "disp_mixCycles": int(getattr(transfer_event, "disp_mixCycles", 0)),
+                "disp_mixVolume": int(getattr(transfer_event, "disp_mixVolume", 0)),
+                "tip_type": str(getattr(transfer_event, "tip_type", "")),
+            }
+        )
+        if len(self.transfer_log) > 500:
+            del self.transfer_log[:-500]
 
 
 class _SimNanoDrop:
@@ -3565,16 +3582,140 @@ class RobotPcAgent:
             wb.close()
 
     @staticmethod
-    def _calc_surface_z(kind: str, vol_ul: float) -> int:
+    def _calc_surface_z(kind: str, vol_ul: float, container: Any = None) -> int:
         if kind == "jar":
             bottom, area = _JAR_BOTTOM_Z, _JAR_AREA_MM2
         elif kind == "bottle":
             bottom, area = _BOTTLE_BOTTOM_Z, _BOTTLE_AREA_MM2
         else:
             bottom, area = _VIAL_BOTTOM_Z, _VIAL_AREA_MM2
+        if container is not None:
+            c_bot = getattr(container, "bottomPosition", None)
+            if c_bot is None:
+                c_bot = getattr(container, "bottom_z", None)
+            try:
+                if c_bot is not None and float(c_bot) >= 1000.0:
+                    bottom = float(c_bot)
+            except Exception:
+                pass
+            c_area = getattr(container, "area", None)
+            try:
+                if c_area is not None and float(c_area) > 0.0:
+                    area = float(c_area)
+            except Exception:
+                pass
         clamped = max(0.0, float(vol_ul))
         h = int(round(bottom - (10.0 * clamped) / area))
         return max(880, min(int(bottom) - 20, h))
+
+    def _mix_in_container(
+        self,
+        zm: Any,
+        pt: Any,
+        dst_c: Any,
+        mix_vol_ul: float,
+        mix_cycles_cnt: int,
+        solv_name: str,
+        tip_type: str,
+        deck_idx: int,
+        lc_idx: int,
+        *,
+        liquid_vol_ul: Optional[float] = None,
+        fallback_surface_z: Optional[int] = None,
+    ) -> int:
+        """
+        Perform real in-liquid aspirate-and-dispense mix cycles inside `dst_c`.
+
+        Hamilton Zeus liquid classes in robowski use `dispensingMode = 0` (Jet Empty),
+        which executes `disp_mixCycles` at `liquidSurface - jetHeight` (10–13 mm ABOVE
+        the liquid surface) in mid-air without immersing the tip. Running explicit
+        `dst_c -> dst_c` `pt.transfer_liquid(..., purpose="mixing")` cycles uses
+        `zeus.aspiration()` (`GA`, `aspirationMode = 0`), which submerges the tip
+        `immersionDepth` (2.0 mm) into the liquid, tracks downward during draw, and
+        jets the full volume back down into the vial.
+        """
+        cycles = int(mix_cycles_cnt or 0)
+        if cycles <= 0:
+            return 0
+        max_tip_vol = int(tip_type[:-2]) if isinstance(tip_type, str) and tip_type.endswith("ul") else 300
+        vol = min(float(mix_vol_ul), float(max_tip_vol) * 0.8)
+        if liquid_vol_ul is not None and math.isfinite(float(liquid_vol_ul)):
+            vol = min(vol, max(0.0, float(liquid_vol_ul)) * 0.65)
+        vol = round(vol, 2)
+        if vol < 5.0:
+            return 0
+
+        bottom = _VIAL_BOTTOM_Z
+        c_bot = getattr(dst_c, "bottomPosition", None)
+        if c_bot is None:
+            c_bot = getattr(dst_c, "bottom_z", None)
+        try:
+            if c_bot is not None and float(c_bot) >= 1000.0:
+                bottom = float(c_bot)
+        except Exception:
+            pass
+        area = _VIAL_AREA_MM2
+        c_area = getattr(dst_c, "area", None)
+        try:
+            if c_area is not None and float(c_area) > 0.0:
+                area = float(c_area)
+        except Exception:
+            pass
+
+        if liquid_vol_ul is not None and math.isfinite(float(liquid_vol_ul)) and float(liquid_vol_ul) > 0.0:
+            surf_z = self._calc_surface_z("vial", float(liquid_vol_ul), container=dst_c)
+            # GA submerges immersionDepth (~20 = 2.0 mm) below liquidSurface and tracks
+            # downward by ~10*vol/area during draw. Add up to +15 (1.5 mm) extra immersion
+            # when there is safe clearance above the vial bottom.
+            tracking_delta = int(round((10.0 * vol) / max(1.0, area)))
+            headroom = int(bottom) - 15 - (surf_z + 20 + tracking_delta)
+            extra_dip = min(15, max(0, headroom))
+            mix_z = max(880, min(int(bottom) - 25, surf_z + extra_dip))
+        else:
+            base_z = (
+                int(fallback_surface_z)
+                if fallback_surface_z is not None
+                else int(getattr(dst_c, "liquid_surface_height", 2100))
+            )
+            mix_z = max(880, min(int(bottom) - 25, base_z))
+
+        prev_z = getattr(dst_c, "liquid_surface_height", mix_z)
+        geom_idx = getattr(dst_c, "containerGeometryTableIndex", 0)
+        mix_ev = SimpleNamespace(
+            source_container=dst_c,
+            destination_container=dst_c,
+            transfer_volume=vol,
+            aspirationVolume=vol,
+            tip_type=tip_type,
+            solvent=solv_name,
+            substance=solv_name,
+            liquidClassTableIndex=lc_idx,
+            asp_containerGeometryTableIndex=geom_idx,
+            asp_deckGeometryTableIndex=deck_idx,
+            asp_lld=0,
+            asp_mixVolume=0,
+            asp_mixFlowRate=0,
+            asp_mixCycles=0,
+            disp_containerGeometryTableIndex=geom_idx,
+            disp_deckGeometryTableIndex=deck_idx,
+            disp_lld=0,
+            searchBottomMode=0,
+            disp_mixVolume=0,
+            disp_mixCycles=0,
+        )
+
+        done = 0
+        try:
+            dst_c.liquid_surface_height = int(mix_z)
+            for _ in range(cycles):
+                if self._emergency_stop_flag.is_set():
+                    break
+                pt.transfer_liquid(transfer_event=mix_ev, purpose="mixing", use_calibration=False)
+                done += 1
+            zm.move_zeus_to_traverse_height()
+        finally:
+            dst_c.liquid_surface_height = prev_z
+        return done
 
     @staticmethod
     def _split_volume_passes(total_ul: float, max_pass_ul: float = 1000.0) -> List[float]:
@@ -4938,7 +5079,7 @@ class RobotPcAgent:
                     deck_idx = {"50ul": 3, "300ul": 0, "1000ul": 1}[tip_type]
                     lc_idx = self._resolve_liquid_class_index(solvent, tip_type)
                     max_tip_vol = int(tip_type[:-2])
-                    mix_vol_01 = min(int(round(vol_ul)), max_tip_vol) * 10 if mix_after else 0
+                    mix_vol_ul = min(float(vol_ul), float(max_tip_vol) * 0.8) if mix_after else 0.0
 
                     ev = SimpleNamespace(
                         source_container=src_c,
@@ -4959,8 +5100,8 @@ class RobotPcAgent:
                         disp_deckGeometryTableIndex=deck_idx,
                         disp_lld=0,
                         searchBottomMode=0,
-                        disp_mixVolume=mix_vol_01,
-                        disp_mixCycles=3 if mix_after else 0,
+                        disp_mixVolume=0,
+                        disp_mixCycles=0,
                     )
 
                     if self._emergency_stop_flag.is_set():
@@ -4972,6 +5113,19 @@ class RobotPcAgent:
                         raise RuntimeError("Aborted by Software Stop.")
                     pt.transfer_liquid(transfer_event=ev, purpose="reaction", use_calibration=False)
                     zm.move_zeus_to_traverse_height()
+                    if mix_after and not self._emergency_stop_flag.is_set():
+                        self._mix_in_container(
+                            zm,
+                            pt,
+                            dst_c,
+                            mix_vol_ul,
+                            3,
+                            solvent,
+                            tip_type,
+                            deck_idx,
+                            lc_idx,
+                            fallback_surface_z=dst_z,
+                        )
 
                     if drop_tip and not self._emergency_stop_flag.is_set():
                         pt.discard_tip()
@@ -5120,7 +5274,7 @@ class RobotPcAgent:
                         deck_idx = {"50ul": 3, "300ul": 0, "1000ul": 1}[tip_type]
                         lc_idx = self._resolve_liquid_class_index(solvent, tip_type)
                         max_tip_vol = int(tip_type[:-2])
-                        mix_vol_01 = min(int(round(vol_ul)), max_tip_vol) * 10 if mix_after else 0
+                        mix_vol_ul = min(float(vol_ul), float(max_tip_vol) * 0.8) if mix_after else 0.0
 
                         def _tip_remaining(tt: str) -> int:
                             if self.simulate:
@@ -5266,8 +5420,8 @@ class RobotPcAgent:
                                     disp_deckGeometryTableIndex=deck_idx,
                                     disp_lld=0,
                                     searchBottomMode=0,
-                                    disp_mixVolume=mix_vol_01,
-                                    disp_mixCycles=3 if mix_after else 0,
+                                    disp_mixVolume=0,
+                                    disp_mixCycles=0,
                                 )
 
                                 if prewet and hasattr(pt, "prewet_new_tip") and (change_tip_each or idx_i == 0):
@@ -5281,6 +5435,19 @@ class RobotPcAgent:
 
                                 pt.transfer_liquid(transfer_event=ev, purpose="reaction", use_calibration=False)
                                 zm.move_zeus_to_traverse_height()
+                                if mix_after and not self._emergency_stop_flag.is_set() and not self._plate_transfer_stop.is_set():
+                                    self._mix_in_container(
+                                        zm,
+                                        pt,
+                                        dst_c,
+                                        mix_vol_ul,
+                                        3,
+                                        solvent,
+                                        tip_type,
+                                        deck_idx,
+                                        lc_idx,
+                                        fallback_surface_z=dst_z,
+                                    )
 
                                 job_state["completedList"].append(src_w)
                                 job_state["completedPairs"].append([src_w, dst_w])
@@ -5528,13 +5695,11 @@ class RobotPcAgent:
                         prewet_flag: bool,
                         mix_cycles_cnt: int,
                         max_mix_vol_ul: float,
+                        dst_liquid_vol_ul: Optional[float] = None,
                     ) -> str:
                         _v, _ts, tip_type = resolve_and_validate_tip_and_volume(pass_vol, "auto")
                         deck_idx = {"50ul": 3, "300ul": 0, "1000ul": 1}[tip_type]
                         lc_idx = self._resolve_liquid_class_index(solv_name, tip_type)
-                        max_tip_vol = int(tip_type[:-2])
-                        mix_vol_ul = min(max_mix_vol_ul, float(max_tip_vol) * 0.8) if mix_cycles_cnt > 0 else 0.0
-                        mix_vol_01 = int(round(mix_vol_ul)) * 10 if mix_cycles_cnt > 0 else 0
                         src_c.liquid_surface_height = int(src_z)
                         dst_c.liquid_surface_height = int(dst_z)
                         ev = SimpleNamespace(
@@ -5556,13 +5721,27 @@ class RobotPcAgent:
                             disp_deckGeometryTableIndex=deck_idx,
                             disp_lld=0,
                             searchBottomMode=0,
-                            disp_mixVolume=mix_vol_01,
-                            disp_mixCycles=mix_cycles_cnt,
+                            disp_mixVolume=0,
+                            disp_mixCycles=0,
                         )
                         if prewet_flag and hasattr(pt, "prewet_new_tip"):
                             pt.prewet_new_tip(zm=zm, pt=pt, pipetting_event=ev, use_calibration=False)
                         pt.transfer_liquid(transfer_event=ev, purpose="reaction", use_calibration=False)
                         zm.move_zeus_to_traverse_height()
+                        if mix_cycles_cnt > 0 and not self._emergency_stop_flag.is_set():
+                            self._mix_in_container(
+                                zm,
+                                pt,
+                                dst_c,
+                                max_mix_vol_ul,
+                                mix_cycles_cnt,
+                                solv_name,
+                                tip_type,
+                                deck_idx,
+                                lc_idx,
+                                liquid_vol_ul=dst_liquid_vol_ul,
+                                fallback_surface_z=dst_z,
+                            )
                         return tip_type
 
                     def _native_dilution_worker() -> None:
@@ -5781,9 +5960,9 @@ class RobotPcAgent:
                                                 last_used_source_key = active_key
                                                 src_jar_c = brb.plate_list[active_p].containers[active_pos]
                                                 cur_vial_ul = vial_vols_ul.get((dst_plate_for_phase, w), 0.0)
-                                                src_z = self._calc_surface_z(active_kind, cur_jar_ul)
+                                                src_z = self._calc_surface_z(active_kind, cur_jar_ul, container=src_jar_c)
                                                 # Dispense cleanly slightly above liquid surface when adding solvent to empty/filled vials
-                                                dst_z = max(880, self._calc_surface_z("vial", cur_vial_ul + pass_vol) - 20)
+                                                dst_z = max(880, self._calc_surface_z("vial", cur_vial_ul + pass_vol, container=dst_c) - 20)
                                                 _do_pass(
                                                     src_jar_c,
                                                     dst_c,
@@ -5866,8 +6045,8 @@ class RobotPcAgent:
                                                     break
                                                 cur_src_ul = vial_vols_ul.get((sp, w), crude_ul)
                                                 cur_dst_ul = vial_vols_ul.get((dp, w), 0.0)
-                                                src_z = self._calc_surface_z("vial", cur_src_ul)
-                                                dst_z = self._calc_surface_z("vial", cur_dst_ul + pass_vol)
+                                                src_z = self._calc_surface_z("vial", cur_src_ul, container=src_c)
+                                                dst_z = self._calc_surface_z("vial", cur_dst_ul + pass_vol, container=dst_c)
                                                 is_last_pass = p_k == len(passes) - 1
                                                 final_dst_ul = cur_dst_ul + pass_vol
                                                 mix_here = mix_cycles if (is_last_pass and mix_cycles > 0 and final_dst_ul >= 40.0) else 0
@@ -5882,6 +6061,7 @@ class RobotPcAgent:
                                                     prewet_flag=(prewet and p_k == 0 and (fresh_tip or w_off == start_offset)),
                                                     mix_cycles_cnt=mix_here,
                                                     max_mix_vol_ul=max_mix_ul,
+                                                    dst_liquid_vol_ul=final_dst_ul,
                                                 )
                                                 vial_vols_ul[(sp, w)] = max(0.0, cur_src_ul - pass_vol)
                                                 vial_vols_ul[(dp, w)] = final_dst_ul

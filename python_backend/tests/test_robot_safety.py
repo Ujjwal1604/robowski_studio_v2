@@ -1881,6 +1881,108 @@ with open({str(out_json)!r}, 'w') as f:
                 self.assertTrue(agent._is_robowski_run_xlsx_cached(fp))
                 self.assertEqual(spy.call_count, 1)
 
+    def test_in_liquid_mixing_cycles_and_vial_area(self) -> None:
+        # 1. Vial area must match breadboard.py (75.0 mm^2), giving 13.3 mm liquid column for 1000 uL
+        self.assertEqual(robot_pc_agent._VIAL_AREA_MM2, 75.0)
+        self.assertEqual(robot_pc_agent.RobotPcAgent._calc_surface_z("vial", 1000.0), 2057)
+
+        # 2. single_transfer with mix_after=True must NOT rely on Zeus Jet-mode disp_mixCycles,
+        #    and MUST run 3 real dst->dst submerged mixing cycles via purpose="mixing".
+        agent = robot_pc_agent.RobotPcAgent(
+            server_url="http://127.0.0.1:8787",
+            relay_token="tok",
+            simulate=True,
+        )
+        agent.execute_command("init-mix", "init_hardware", {}, verified_relay=True)
+        pt = agent.hw["pt"]
+        pt.transfer_log.clear()
+
+        res = agent.execute_command(
+            "st-mix",
+            "single_transfer",
+            {
+                "src_plate": 3,
+                "src_slot": 0,
+                "dst_plate": 0,
+                "dst_slot": 0,
+                "volume_ul": 200.0,
+                "solvent": "ethanol",
+                "tip_type": "300ul",
+                "src_z": 1950,
+                "dst_z": 2100,
+                "pick_tip": True,
+                "prewet": False,
+                "mix_after": True,
+                "drop_tip": True,
+            },
+            verified_relay=True,
+        )
+        self.assertTrue(res["ok"], res)
+        reaction_ops = [e for e in pt.transfer_log if e["purpose"] == "reaction"]
+        mix_ops = [e for e in pt.transfer_log if e["purpose"] == "mixing"]
+        self.assertEqual(len(reaction_ops), 1)
+        self.assertEqual(reaction_ops[0]["disp_mixCycles"], 0)
+        self.assertEqual(len(mix_ops), 3)
+        for m in mix_ops:
+            self.assertTrue(m["same_container"])
+            self.assertEqual(m["disp_mixCycles"], 0)
+            self.assertEqual(m["volume_ul"], 200.0)
+            self.assertLessEqual(m["src_z"], 2190 - 25)
+            self.assertGreaterEqual(m["src_z"], 2100)
+
+        # 3. native_dilute_start with mix_cycles=3 must perform 3 real submerged dst->dst mix
+        #    cycles per well at >= true liquid surface height (with safe bottom clearance).
+        pt.transfer_log.clear()
+        nd_res = agent.execute_command(
+            "nd-mix",
+            "native_dilute_start",
+            {
+                "wells": [0, 1],
+                "crude_volume_ul": 500.0,
+                "mix_cycles": 3,
+                "prewet": False,
+                "drop_tip_at_end": True,
+                "stages": [
+                    {
+                        "src_plate": 0,
+                        "dst_plate": 1,
+                        "aliquot_ul": 200.0,
+                        "solvent_ul": 800.0,
+                        "pre_dilute_ul": 0.0,
+                        "solvent": "ethanol",
+                        "sample_solvent": "ethanol",
+                        "source_kind": "bottle",
+                        "source_plate": 3,
+                        "source_pos": 0,
+                        "source_fill_ml": 20.0,
+                        "fresh_tip_per_vial": True,
+                    }
+                ],
+            },
+            verified_relay=True,
+        )
+        self.assertTrue(nd_res["ok"], nd_res)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            st = agent.hw.get("nativeDilution") or {}
+            if not st.get("active"):
+                break
+            time.sleep(0.05)
+        st = agent.hw.get("nativeDilution") or {}
+        self.assertEqual(st.get("state"), "completed", st)
+
+        # 2 wells × 3 mix cycles = 6 real in-liquid mixing transfers; zero disp_mixCycles anywhere
+        nd_mix_ops = [e for e in pt.transfer_log if e["purpose"] == "mixing"]
+        self.assertEqual(len(nd_mix_ops), 6)
+        self.assertTrue(all(e["disp_mixCycles"] == 0 for e in pt.transfer_log))
+        expected_surf = robot_pc_agent.RobotPcAgent._calc_surface_z("vial", 1000.0)
+        for m in nd_mix_ops:
+            self.assertTrue(m["same_container"])
+            # 200 uL aliquot uses 300ul tip -> max mix vol is 300 * 0.8 = 240 uL
+            self.assertEqual(m["volume_ul"], 240.0)
+            self.assertGreaterEqual(m["src_z"], expected_surf)
+            self.assertLessEqual(m["src_z"], 2190 - 25)
+
 
 if __name__ == "__main__":
     unittest.main()

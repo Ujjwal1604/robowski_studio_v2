@@ -10,6 +10,8 @@ import {
   getEpsilonLibraryRevision,
 } from './epsilonLibrary';
 import { MediumMode, WellPredictionResult } from './types';
+import { parseDilutionFactorFromName } from './uvConditions';
+import { DEFAULT_TARGET_MAX_AU, DEFAULT_TARGET_MIN_AU } from './uvTargets';
 
 export type { UvBand };
 
@@ -442,8 +444,8 @@ export function predictWellUv(
   // 0.3-0.7 AU brackets 0.434, where a transmittance-noise-limited reading is most accurate, and
   // keeps roughly 3x of room under the 1.5 AU point past which readings are not worth trusting.
   // The margin is there because these molar absorptivities are class averages, not measurements.
-  const targetMinAu = options?.targetMinAu ?? 0.3;
-  const targetMaxAu = options?.targetMaxAu ?? 0.7;
+  const targetMinAu = options?.targetMinAu ?? DEFAULT_TARGET_MIN_AU;
+  const targetMaxAu = options?.targetMaxAu ?? DEFAULT_TARGET_MAX_AU;
   const targetMidAu = 0.5 * (targetMinAu + targetMaxAu);
   const convFrac = Math.max(0, Math.min(1, options?.conversionFraction ?? 0.5));
   const dilutionBasis: DilutionSizingBasis = options?.dilutionBasis ?? 'diagnostic';
@@ -918,8 +920,8 @@ export function predictPlateUv(
   }
 
   // Same window as predictWellUv above, for the same reason.
-  const targetMinAu = options?.targetMinAu ?? 0.3;
-  const targetMaxAu = options?.targetMaxAu ?? 0.7;
+  const targetMinAu = options?.targetMinAu ?? DEFAULT_TARGET_MIN_AU;
+  const targetMaxAu = options?.targetMaxAu ?? DEFAULT_TARGET_MAX_AU;
   const peaks = active.map((w) => w.sizingRefAu).filter((v) => v > 0);
   let uniformDilutionFactor = 1;
   if (peaks.length > 0) {
@@ -1064,10 +1066,23 @@ export interface WellSpectralMatchResult {
   nRmsePct: number;
   /** Optimal least-squares scale factor (measured ≈ optimalScale * predicted_neat) */
   optimalScale: number;
+  /** Dilution the measured spectrum was read at; the curve is multiplied back up by it. */
+  measuredDilution: number;
+  /**
+   * Measured magnitude over predicted magnitude, once the dilution is undone. 1.00 means the
+   * forecast got the absorbance right, not merely the shape. Everything else on this record is
+   * scale-free, so without this a sample read at the wrong dilution, in the wrong cell, or at ten
+   * times the intended concentration still scores a perfect match.
+   */
+  magnitudeRatio: number;
+  /** 'on-scale' within a factor of two either way, otherwise which way it is off. */
+  magnitudeVerdict: 'on-scale' | 'weaker' | 'stronger';
   /** Peak wavelength of experimental spectrum within usable window (nm) */
   measuredPeakWlNm: number | null;
-  /** Peak absorbance of experimental spectrum within usable window (AU) */
+  /** Peak absorbance of the experimental spectrum in the usable window, scaled back to neat (AU) */
   measuredPeakAu: number;
+  /** The same peak as the instrument actually read it, before the dilution was undone (AU) */
+  measuredPeakRawAu: number;
   /** Peak wavelength of predicted mixture at current conversion within usable window (nm) */
   predictedPeakWlNm: number | null;
   /** Measured peak minus predicted peak (nm); positive = experimental red-shifted */
@@ -1108,6 +1123,12 @@ export interface CompareMeasuredOptions {
   /** Optional spectrum identifier / display name metadata */
   spectrumId?: string;
   spectrumName?: string;
+  /**
+   * How far the sample was diluted before it was read (1 = neat). The measured curve is scaled
+   * back up by this before anything is compared, so measured and predicted are both talking
+   * about the concentration in the vial.
+   */
+  measuredDilution?: number;
 }
 
 function interpolateOnPredGrid(measuredWls: number[], measuredVals: number[]): Array<number | null> {
@@ -1201,6 +1222,9 @@ export function compareMeasuredToPredictedWell(
   }
 
   const conv = Math.max(0, Math.min(1, options.conversionFraction));
+  // Back to what was in the vial. The prediction is for the neat well, so a diluted reading has
+  // to be scaled up to meet it or the two are simply different samples.
+  const dilution = Math.max(1e-6, Number(options.measuredDilution) || 1);
   const safeMin = Math.max(well.solvent.cutoffNm + 10, options.minWlNm ?? well.solvent.cutoffNm + 10);
   const safeMax = Math.min(UV_PRED_WAVELENGTHS[UV_PRED_WAVELENGTHS.length - 1], options.maxWlNm ?? 700);
   const interp = interpolateOnPredGrid(measuredWavelengths, measuredValues);
@@ -1213,8 +1237,9 @@ export function compareMeasuredToPredictedWell(
   for (let i = 0; i < UV_PRED_WAVELENGTHS.length; i++) {
     const wl = UV_PRED_WAVELENGTHS[i];
     if (wl < safeMin || wl > safeMax) continue;
-    const mv = interp[i];
-    if (mv == null) continue;
+    const raw = interp[i];
+    if (raw == null) continue;
+    const mv = raw * dilution;
     activeIndices.push(i);
     measVec.push(mv);
     if (mv > measuredPeakAu) {
@@ -1224,6 +1249,9 @@ export function compareMeasuredToPredictedWell(
   }
 
   if (activeIndices.length < 5) return null;
+  // Whether a reading is worth trusting is about what the detector saw, not about the number it
+  // becomes after being multiplied up: 0.001 AU read at 100x dilution is noise, not 0.1 AU.
+  const measuredPeakRawAu = measuredPeakAu / dilution;
 
   const mixAtConv = (c: number): number[] =>
     activeIndices.map((idx) => well.reactantAbs[idx] * (1 - c) + well.productMixAbs[idx] * c);
@@ -1287,11 +1315,23 @@ export function compareMeasuredToPredictedWell(
 
   // Residual trace at current conversion across full grid (using optimal scale)
   const residuals: Array<number | null> = UV_PRED_WAVELENGTHS.map((wl, i) => {
-    const mv = interp[i];
-    if (mv == null || wl < safeMin || wl > safeMax) return null;
+    const raw = interp[i];
+    if (raw == null || wl < safeMin || wl > safeMax) return null;
+    const mv = raw * dilution;
     const pv = (well.reactantAbs[i] * (1 - conv) + well.productMixAbs[i] * conv) * curMetrics.optimalScale;
     return Math.round((mv - pv) * 10000) / 10000;
   });
+
+  // Shape is only half the claim. optimalScale is how far the predicted curve had to be stretched
+  // to sit on top of the measured one, so with the dilution undone it is exactly the magnitude
+  // error - the part every other number here is built to ignore.
+  const magnitudeRatio = Math.round(curMetrics.optimalScale * 1000) / 1000;
+  const magnitudeVerdict: 'on-scale' | 'weaker' | 'stronger' =
+    magnitudeRatio >= 0.5 && magnitudeRatio <= 2
+      ? 'on-scale'
+      : magnitudeRatio < 0.5
+      ? 'weaker'
+      : 'stronger';
 
   // Plain-English verdict tailored for bench chemists
   let verdict: SpectralMatchVerdict = 'divergent';
@@ -1301,7 +1341,7 @@ export function compareMeasuredToPredictedWell(
 
   const predDistinguishable = Math.abs(productCosinePct - reactantCosinePct) >= 3 || well.diagnosticCue === 'red-shift' || well.diagnosticCue === 'new-peak' || well.diagnosticCue === 'loss';
 
-  if (measuredPeakAu < 0.02 || predictedPeakAu < 0.01) {
+  if (measuredPeakRawAu < 0.02 || predictedPeakAu < 0.01) {
     verdict = 'weak-signal';
     verdictLabel = 'Weak Signal';
     verdictExplanation =
@@ -1330,6 +1370,14 @@ export function compareMeasuredToPredictedWell(
     verdictExplanation = `Moderate shape overlap (${bestFitCosinePct.toFixed(0)}% cosine${deltaLambdaNm != null ? `, Δλ ${deltaLambdaNm >= 0 ? '+' : ''}${deltaLambdaNm} nm` : ''})—check for minor side products or ~10–20 nm empirical λ_max offset.`;
   }
 
+  if (verdict !== 'weak-signal' && magnitudeVerdict !== 'on-scale') {
+    const times = magnitudeRatio >= 1 ? magnitudeRatio : 1 / magnitudeRatio;
+    verdictExplanation +=
+      ` The shape is one question and the size is another: read at ${
+        dilution === 1 ? 'no dilution' : `${dilution}x dilution`
+      }, this well is ${times.toFixed(1)}x ${magnitudeVerdict} than predicted. Check the dilution, the pathlength and the concentration before reading the match as agreement.`;
+  }
+
   return {
     wellIndex: well.wellIndex,
     wellLabel: well.wellLabel,
@@ -1343,8 +1391,12 @@ export function compareMeasuredToPredictedWell(
     rSquared: Math.round(curMetrics.rSquared * 1000) / 1000,
     nRmsePct: Math.round(curMetrics.nRmsePct * 10) / 10,
     optimalScale: Math.round(curMetrics.optimalScale * 10000) / 10000,
+    measuredDilution: dilution,
+    magnitudeRatio,
+    magnitudeVerdict,
     measuredPeakWlNm,
     measuredPeakAu: Math.round(measuredPeakAu * 1000) / 1000,
+    measuredPeakRawAu: Math.round(measuredPeakRawAu * 1000) / 1000,
     predictedPeakWlNm,
     deltaLambdaNm,
     bestFitConversionPct,
@@ -1366,6 +1418,10 @@ export type SpectralMatchMappingMode = 'auto' | 'order';
 export interface PlateSpectralMatchSummary {
   byContainerId: Record<number, WellSpectralMatchResult>;
   assignedSpectrumIdByContainerId: Record<number, string>;
+  /** Dilution used for each well: the caller's override, else the one written in the sample name. */
+  dilutionByContainerId: Record<number, number>;
+  /** Wells whose absorbance is off by more than a factor of two, however well the shape fits. */
+  magnitudeOffCount: number;
   matchedCount: number;
   productMatchCount: number;
   partialCount: number;
@@ -1589,13 +1645,22 @@ export function matchMeasuredDatasetToPlate(
     blankId?: string | null;
     zeroBaseline?: boolean;
     manualByContainerId?: Record<number, string>;
+    /**
+     * Dilution per well, overriding whatever the sample name says. The plate forecast recommends
+     * a different factor for each well, so one number for the whole plate was never going to be
+     * right.
+     */
+    dilutionByContainerId?: Record<number, number>;
   }
 ): PlateSpectralMatchSummary {
   const byContainerId: Record<number, WellSpectralMatchResult> = {};
+  const dilutionByContainerId: Record<number, number> = {};
   if (!measuredWavelengths.length || !measuredSpectra.length) {
     return {
       byContainerId,
       assignedSpectrumIdByContainerId: {},
+      dilutionByContainerId,
+      magnitudeOffCount: 0,
       matchedCount: 0,
       productMatchCount: 0,
       partialCount: 0,
@@ -1621,6 +1686,7 @@ export function matchMeasuredDatasetToPlate(
   let partialCount = 0;
   let reactantMatchCount = 0;
   let divergentCount = 0;
+  let magnitudeOffCount = 0;
 
   for (const w of plateUv.wells) {
     if (w.excluded) continue;
@@ -1632,15 +1698,24 @@ export function matchMeasuredDatasetToPlate(
       blankValues: blankSpec?.values || null,
       zeroBaseline: options.zeroBaseline,
     });
+    // The dilution is part of the measurement, and it is nearly always written in the name the
+    // instrument exported. Reading it beats asking for one number and applying it to 54 wells.
+    const dilution =
+      options.dilutionByContainerId?.[w.containerId] ??
+      parseDilutionFactorFromName(spec.originalName || spec.name) ??
+      1;
+    dilutionByContainerId[w.containerId] = dilution;
     const res = compareMeasuredToPredictedWell(w, measuredWavelengths, procVals, {
       conversionFraction: options.conversionFraction,
       minWlNm: options.minWlNm,
       maxWlNm: options.maxWlNm,
       spectrumId: spec.id,
       spectrumName: spec.name,
+      measuredDilution: dilution,
     });
     if (!res) continue;
     byContainerId[w.containerId] = res;
+    if (res.magnitudeVerdict !== 'on-scale' && res.verdict !== 'weak-signal') magnitudeOffCount++;
     matchedCount++;
     sumCos += res.bestFitCosinePct;
     if (res.verdict === 'product-match') productMatchCount++;
@@ -1652,6 +1727,8 @@ export function matchMeasuredDatasetToPlate(
   return {
     byContainerId,
     assignedSpectrumIdByContainerId,
+    dilutionByContainerId,
+    magnitudeOffCount,
     matchedCount,
     productMatchCount,
     partialCount,

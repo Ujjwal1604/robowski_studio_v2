@@ -26,7 +26,14 @@ import {
   DEFAULT_TARGET_MAX_AU,
   DEFAULT_TARGET_MIN_AU,
   OPTIMAL_ABSORBANCE_AU,
+  TRUSTWORTHY_MAX_AU,
 } from '../../engine/predictor/uvTargets';
+import {
+  DEFAULT_UV_CONDITIONS,
+  type UvMeasurementConditions,
+} from '../../engine/predictor/uvConditions';
+import { getSolventUvCutoff } from '../../engine/predictor/uvPredictor';
+import { PathlengthPicker } from './PathlengthPicker';
 import { UvTermHelp, UvGlossaryCard } from './UvGlossary';
 import {
   buildCleanNanoDropCsv,
@@ -86,6 +93,15 @@ interface NanoDropPanelProps {
   onOpenViewerTab?: () => void;
   onDatasetChange?: (dataset: ParsedNanoDropDataset | null) => void;
   externalDataset?: ParsedNanoDropDataset | null;
+  /**
+   * How the loaded dataset was measured, owned by whoever holds the dataset so that this tab and
+   * the plate forecast cannot disagree about the cell or the blank. Left out, the panel keeps its
+   * own copy, which is right when it is the only UV tab on screen.
+   */
+  conditions?: UvMeasurementConditions;
+  onConditionsChange?: (next: UvMeasurementConditions) => void;
+  /** The solvent the samples are in, so peaks can be kept out of its absorbing region. */
+  solventName?: string;
 }
 
 interface RefSlot {
@@ -202,7 +218,35 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
   onOpenViewerTab,
   onDatasetChange,
   externalDataset,
+  conditions: conditionsProp,
+  onConditionsChange,
+  solventName,
 }) => {
+  // The cell, the blank and the baseline belong to the measurement, not to this tab. When a
+  // caller owns them they are shared with the plate forecast; when nobody does, a local copy
+  // keeps this panel working on its own.
+  const [localConditions, setLocalConditions] = useState<UvMeasurementConditions>(DEFAULT_UV_CONDITIONS);
+  const conditions = conditionsProp ?? localConditions;
+  const patchConditions = (patch: Partial<UvMeasurementConditions>) => {
+    const next = { ...conditions, ...patch };
+    if (onConditionsChange) onConditionsChange(next);
+    else setLocalConditions(next);
+  };
+  const blankId = conditions.blankSpectrumId;
+  const setBlankId = (next: string | ((prev: string) => string)) =>
+    patchConditions({
+      blankSpectrumId: typeof next === 'function' ? next(conditions.blankSpectrumId) : next,
+    });
+  const pathlengthCm = conditions.pathlengthCm;
+
+  /**
+   * Where the solvent stops being transparent. Below this a "peak" is the solvent, so sizing a
+   * dilution on it, or calling it a λmax, is measuring the bottle. The plate forecast has always
+   * refused to look below it; this tab used to start at 220 nm whatever was in the cuvette.
+   */
+  const solventCutoff = useMemo(() => getSolventUvCutoff(solventName), [solventName]);
+  const usableFloorNm = solventName ? solventCutoff.cutoffNm + 10 : 220;
+
   const [subTab, setSubTab] = useState<'controls' | 'viewer'>(section === 'viewer' ? 'viewer' : 'controls');
   const activeSubTab: 'controls' | 'viewer' =
     section === 'controls' ? 'controls' : section === 'viewer' ? 'viewer' : subTab;
@@ -227,7 +271,6 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
   }, [dataset, onDatasetChange]);
   const [parseError, setParseError] = useState<string>('');
   const [skipRemove, setSkipRemove] = useState<boolean>(true);
-  const [blankId, setBlankId] = useState<string>('');
   const [baselineMode, setBaselineMode] = useState<BaselineMode>('none');
   const [baselineRefNm, setBaselineRefNm] = useState<number>(700);
   const [smoothWindow, setSmoothWindow] = useState<0 | 5 | 9>(0);
@@ -250,7 +293,6 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
   const [probeWl1, setProbeWl1] = useState<number | null>(null);
   const [probeWl2, setProbeWl2] = useState<number | null>(null);
   const [activeProbe, setActiveProbe] = useState<'wl1' | 'wl2' | 'none'>('wl1');
-  const [pathlengthCm, setPathlengthCm] = useState<string>('1.0');
   const [extinctionM, setExtinctionM] = useState<string>('');
   const [sortBy, setSortBy] = useState<'order' | 'peak' | 'wl1' | 'ratio'>('order');
 
@@ -288,7 +330,10 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
     const wlMin = next.wavelengths[0] ?? 220;
     const wlMax = next.wavelengths[next.wavelengths.length - 1] ?? 750;
     if (mode === 'replace') {
-      const lo = Math.max(wlMin, 220);
+      // Start above the solvent's own absorption, not at a fixed 220 nm: in DMSO or acetone the
+      // tallest thing below the cutoff is the solvent, and everything downstream - auto-peaks,
+      // lambda-max, the dilution sizing - would be measuring the bottle.
+      const lo = Math.max(wlMin, usableFloorNm);
       const hi = Math.min(wlMax, 750);
       const rangeLo = lo < hi ? lo : wlMin;
       const rangeHi = lo < hi ? hi : wlMax;
@@ -745,7 +790,7 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
   // Probe wavelengths & Beer-Lambert table across all kept samples
   const probeRows = useMemo(() => {
     if (!dataset) return [];
-    const lCm = Number(pathlengthCm);
+    const lCm = pathlengthCm;
     const eps = Number(extinctionM);
     const canBeer = Number.isFinite(lCm) && lCm > 0 && Number.isFinite(eps) && eps > 0;
 
@@ -1872,6 +1917,22 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
                     borderTop: '1px solid var(--line2)',
                   }}
                 >
+                  {solventName && (
+                    <span
+                      title={`${solventCutoff.note} Anything below ${solventCutoff.cutoffNm} nm is mostly the solvent absorbing, not your compound, so a peak there is not worth sizing a dilution on.`}
+                      style={{
+                        fontSize: '11.5px',
+                        padding: '2px 8px',
+                        borderRadius: '5px',
+                        background: 'var(--soft)',
+                        color: minNm < usableFloorNm ? 'var(--warn)' : 'var(--mut)',
+                        fontWeight: minNm < usableFloorNm ? 700 : 400,
+                      }}
+                    >
+                      {solventCutoff.solvent} is opaque below {solventCutoff.cutoffNm} nm
+                      {minNm < usableFloorNm ? ` — you are looking at ${minNm} nm` : ''}
+                    </span>
+                  )}
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
                     <span style={{ fontSize: '12px', color: 'var(--mut)' }}>Range (nm):</span>
                     <NumericInput
@@ -3145,27 +3206,10 @@ export const NanoDropPanel: React.FC<NanoDropPanelProps> = ({
                           }}
                         />
                       </label>
-                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                        <span style={{ color: 'var(--mut)' }}>Path l (cm):</span>
-                        <input
-                          type="number"
-                          min={0.01}
-                          step="0.1"
-                          value={pathlengthCm}
-                          onChange={(e) => setPathlengthCm(e.target.value)}
-                          className="mono"
-                          style={{
-                            width: '60px',
-                            height: '28px',
-                            padding: '0 6px',
-                            borderRadius: '6px',
-                            border: '1px solid var(--line)',
-                            background: 'var(--panel)',
-                            color: 'var(--fg)',
-                            fontSize: '12px',
-                          }}
-                        />
-                      </label>
+                      <PathlengthPicker
+                        value={pathlengthCm}
+                        onChange={(cm) => patchConditions({ pathlengthCm: cm })}
+                      />
                       <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', marginLeft: 'auto' }}>
                         <span style={{ color: 'var(--mut)' }}>Sort:</span>
                         <select

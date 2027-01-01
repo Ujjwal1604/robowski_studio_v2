@@ -27,3 +27,15 @@ export const TARGET_WINDOW_EXPLANATION =
   `The instrument is most accurate near ${OPTIMAL_ABSORBANCE_AU} AU. Much below this the reading ` +
   `is mostly noise; much above it, light leaking inside the instrument inflates the number ` +
   `without looking wrong.`;
+
+/**
+ * Where a reading stops being worth trusting, whatever the instrument claims it can measure.
+ *
+ * A NanoDrop pedestal is specified to 300 AU on the 10 mm-equivalent scale, and that number is
+ * about the hardware, not about the chemistry: above roughly 1.5 AU stray light inside any
+ * spectrophotometer adds absorbance that is not in the sample, and Beer's law quietly stops being
+ * a straight line. The viewer used to call a 5 AU peak healthy because it was under the pedestal's
+ * ceiling, while the forecast was sizing dilutions to land under 0.7 - the same sample, called
+ * fine by one tab and ten times too strong by the other.
+ */
+export const TRUSTWORTHY_MAX_AU = 1.5;

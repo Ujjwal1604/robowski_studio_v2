@@ -5,6 +5,12 @@
 // and exact multi-component non-negative least-squares (NNLS) spectral deconvolution
 // (matching robowski/zeus-pipetter/misc/UV-Vis_deconvolute.py).
 
+import {
+  DEFAULT_TARGET_MAX_AU,
+  DEFAULT_TARGET_MIN_AU,
+  TRUSTWORTHY_MAX_AU,
+} from '../engine/predictor/uvTargets';
+
 export interface ParsedSpectrum {
   id: string;
   name: string;
@@ -48,7 +54,7 @@ export interface SpectrumProcessOptions {
 export type QcSeverity = 'ok' | 'warn' | 'bad';
 
 export interface SpectrumQcFlag {
-  code: 'saturated' | 'bubble_drop' | 'scatter_drift' | 'low_signal';
+  code: 'saturated' | 'above_linear_window' | 'bubble_drop' | 'scatter_drift' | 'low_signal';
   severity: 'warn' | 'bad';
   label: string;
   detail: string;
@@ -744,6 +750,7 @@ export function findLocalPeaks(
 }
 
 export interface DiagnoseSpectrumOptions {
+  /** Instrument ceiling in AU. Separate from TRUSTWORTHY_MAX_AU, which is about Beer's law. */
   /** Saturation / linearity ceiling in AU (null disables saturation check). Default 2.8 when omitted. */
   saturationLimitAu?: number | null;
 }
@@ -784,6 +791,19 @@ export function diagnoseSpectrum(
 
   const satLimit = options && 'saturationLimitAu' in options ? options.saturationLimitAu : 2.8;
   const flags: SpectrumQcFlag[] = [];
+  // Two different ceilings, and they are not the same question. The instrument limit is what the
+  // hardware can register - 300 AU on a NanoDrop pedestal. TRUSTWORTHY_MAX_AU is where the
+  // chemistry stops being linear, which is far lower and does not move with the instrument. A
+  // 5 AU peak is comfortably inside a pedestal's range and still not a number to quantify from,
+  // which is why the forecast tab was asking for a dilution the viewer saw no need for.
+  if (maxAbs >= TRUSTWORTHY_MAX_AU && !(typeof satLimit === 'number' && satLimit > 0 && maxAbs >= satLimit)) {
+    flags.push({
+      code: 'above_linear_window',
+      severity: 'warn',
+      label: 'Above Linear Range',
+      detail: `Peak ${maxAbs.toFixed(2)} AU is above ${TRUSTWORTHY_MAX_AU} AU, where stray light starts adding absorbance that is not in the sample. The instrument will still report a number; dilute before quantifying.`,
+    });
+  }
   if (typeof satLimit === 'number' && Number.isFinite(satLimit) && satLimit > 0 && maxAbs >= satLimit) {
     flags.push({
       code: 'saturated',
@@ -1204,9 +1224,9 @@ export interface UniformDilutionSummary {
 }
 
 export interface DilutionPlanOptions {
-  /** Strict lower absorbance bound (default 0.5 AU) */
+  /** Strict lower absorbance bound (defaults to the window the whole UV section shares) */
   targetMinAu?: number;
-  /** Strict upper absorbance bound (default 1.0 AU) */
+  /** Strict upper absorbance bound (defaults to the window the whole UV section shares) */
   targetMaxAu?: number;
   /** Target final diluted volume per well in µL (default 300 µL) */
   finalVolumeUl?: number;
@@ -1316,14 +1336,14 @@ function buildSerialRecipe(
 
 /**
  * Computes per-sample and single-uniform-plate dilution factors to bring UV-Vis absorbances
- * strictly into [targetMinAu, targetMaxAu] (default 0.50–1.00 AU), complete with pipetting volumes.
+ * strictly into [targetMinAu, targetMaxAu], complete with pipetting volumes.
  */
 export function computeDilutionPlan(
   samples: DilutionSampleInput[],
   options?: DilutionPlanOptions
 ): DilutionPlanResult {
-  const rawMin = options?.targetMinAu ?? 0.5;
-  const rawMax = options?.targetMaxAu ?? 1.0;
+  const rawMin = options?.targetMinAu ?? DEFAULT_TARGET_MIN_AU;
+  const rawMax = options?.targetMaxAu ?? DEFAULT_TARGET_MAX_AU;
   const targetMinAu = Math.max(0.05, Math.min(rawMin, rawMax - 0.05));
   const targetMaxAu = Math.max(targetMinAu + 0.05, rawMax);
   const targetMidAu = (targetMinAu + targetMaxAu) / 2;

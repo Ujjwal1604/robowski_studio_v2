@@ -5,13 +5,24 @@ import { NanoDropPanel } from '../robot/NanoDropPanel';
 import { PlateUvPredictorPanel } from '../robot/PlateUvPredictorPanel';
 import { SampleListDilutionPanel } from '../robot/SampleListDilutionPanel';
 import type { ParsedNanoDropDataset } from '../../utils/nanodropParser';
+import {
+  DEFAULT_UV_CONDITIONS,
+  type UvMeasurementConditions,
+} from '../../engine/predictor/uvConditions';
 
 const noopCommand = async () => undefined;
 
 export const UvVisView: React.FC = () => {
-  const { toast } = useApp();
+  const { toast, state } = useApp();
   const [uvMode, setUvMode] = useState<'viewer' | 'predict' | 'samples'>('viewer');
   const [measuredDataset, setMeasuredDataset] = useState<ParsedNanoDropDataset | null>(null);
+  /**
+   * The cell, the blank and the baseline, owned here because the dataset is owned here. Both
+   * tabs read the same file, so letting each keep its own idea of how it was measured meant a
+   * 1 mm reading on one tab could be a 1 cm reading on the other, and the blank you picked in
+   * the viewer was not the blank the forecast subtracted.
+   */
+  const [uvConditions, setUvConditions] = useState<UvMeasurementConditions>(DEFAULT_UV_CONDITIONS);
 
   return (
     <div className="wrap">
@@ -86,6 +97,9 @@ export const UvVisView: React.FC = () => {
           onToast={toast}
           onDatasetChange={setMeasuredDataset}
           externalDataset={measuredDataset}
+          conditions={uvConditions}
+          onConditionsChange={setUvConditions}
+          solventName={state.reactionSolvent}
         />
       </div>
 
@@ -93,6 +107,8 @@ export const UvVisView: React.FC = () => {
         <PlateUvPredictorPanel
           measuredDataset={measuredDataset}
           onMeasuredDatasetChange={setMeasuredDataset}
+          conditions={uvConditions}
+          onConditionsChange={setUvConditions}
         />
       </div>
 
@@ -100,6 +116,8 @@ export const UvVisView: React.FC = () => {
         <SampleListDilutionPanel
           measuredDataset={measuredDataset}
           onMeasuredDatasetChange={setMeasuredDataset}
+          conditions={uvConditions}
+          onConditionsChange={setUvConditions}
         />
       </div>
     </div>

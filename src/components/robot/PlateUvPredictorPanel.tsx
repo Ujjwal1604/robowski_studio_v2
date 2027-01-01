@@ -46,6 +46,10 @@ import {
   type WellUvPrediction,
 } from '../../engine/predictor';
 import { PathlengthPicker } from './PathlengthPicker';
+import {
+  DEFAULT_UV_CONDITIONS,
+  type UvMeasurementConditions,
+} from '../../engine/predictor/uvConditions';
 import { MeasuredEpsilonModal, type EpsilonCandidate } from './MeasuredEpsilonModal';
 import { UvTermHelp, UvGlossaryCard } from './UvGlossary';
 import type { RunResult, RunState } from '../../types';
@@ -53,6 +57,13 @@ import type { RunResult, RunState } from '../../types';
 interface PlateUvPredictorPanelProps {
   measuredDataset: ParsedNanoDropDataset | null;
   onMeasuredDatasetChange?: (dataset: ParsedNanoDropDataset | null) => void;
+  /**
+   * How the measured dataset was read: the cell, the blank, the baseline. Shared with the
+   * spectrum viewer so the two tabs cannot be looking at the same file under different
+   * assumptions. Left out, this panel keeps its own copy.
+   */
+  conditions?: UvMeasurementConditions;
+  onConditionsChange?: (next: UvMeasurementConditions) => void;
   /**
    * A stand-in plate to predict instead of the run the user is building, used by the sample-list
    * tab. Everything downstream - the heatmap, the well cards, the spectra, the dilution column,
@@ -160,6 +171,8 @@ function formatAu(v: number): string {
 export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
   measuredDataset,
   onMeasuredDatasetChange,
+  conditions: conditionsProp,
+  onConditionsChange,
   stateOverride,
   runOverride,
   header,
@@ -193,7 +206,20 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
   const [selectedWellPos, setSelectedWellPos] = useState<number>(0);
 
   // Instrument & Beer-Lambert parameters
-  const [pathlengthCm, setPathlengthCm] = useState<number>(1.0);
+  // Cell, blank and baseline come from the measurement, not from this tab.
+  const [localConditions, setLocalConditions] = useState<UvMeasurementConditions>(DEFAULT_UV_CONDITIONS);
+  const conditions = conditionsProp ?? localConditions;
+  const patchConditions = (patch: Partial<UvMeasurementConditions>) => {
+    const next = { ...conditions, ...patch };
+    if (onConditionsChange) onConditionsChange(next);
+    else setLocalConditions(next);
+  };
+  const pathlengthCm = conditions.pathlengthCm;
+  const setPathlengthCm = (cm: number) => patchConditions({ pathlengthCm: cm });
+  const matchBlankId = conditions.blankSpectrumId;
+  const setMatchBlankId = (id: string) => patchConditions({ blankSpectrumId: id });
+  const zeroExpBaseline = conditions.zeroBaseline;
+  const setZeroExpBaseline = (on: boolean) => patchConditions({ zeroBaseline: on });
   // 0.3-0.7 AU brackets 0.434, the absorbance at which a transmittance-noise-limited reading is
   // most accurate, while leaving about 3x of room under the 1.5 AU point where readings stop being
   // trustworthy. That margin matters because molar absorptivities here are class averages, not
@@ -218,7 +244,7 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
    * library lives outside React, so nothing else would tell the memo below that it moved.
    */
   const [measuredEpsRev, setMeasuredEpsRev] = useState(0);
-  const [measuredOverlayDilution, setMeasuredOverlayDilution] = useState<number>(10);
+
   const [heatmapMetric, setHeatmapMetric] = useState<HeatmapMetric>('diagnostic');
 
   // Spectrum display options
@@ -227,8 +253,15 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
   const [showProductOnly, setShowProductOnly] = useState<boolean>(false);
   const [overlayEnabled, setOverlayEnabled] = useState<boolean>(true);
   const [matchMappingMode, setMatchMappingMode] = useState<SpectralMatchMappingMode>('auto');
-  const [matchBlankId, setMatchBlankId] = useState<string>('');
-  const [zeroExpBaseline, setZeroExpBaseline] = useState<boolean>(true);
+  /**
+   * Dilution typed in by hand for a well, overriding whatever its sample name says.
+   *
+   * This used to be a single number for the whole plate, starting at 10. A forecast that
+   * recommends a different dilution per well cannot be checked against one number, and a default
+   * of 10 meant that calibrating epsilon off a neat sample silently scaled the whole library
+   * tenfold, with nothing on screen saying where the 10 came from.
+   */
+  const [manualDilutionByWell, setManualDilutionByWell] = useState<Record<number, number>>({});
   const [manualWellSpecs, setManualWellSpecs] = useState<Record<number, string>>({});
   const [normalizeOverlay, setNormalizeOverlay] = useState<boolean>(true);
   const [showResidualPlot, setShowResidualPlot] = useState<boolean>(true);
@@ -460,6 +493,12 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
     runPlateReactionPrediction(false);
   }, [skipReactionPrediction, plateChemSignature, reagentsWithSmilesCount, runPlateReactionPrediction]);
 
+  /** The blank chosen for this dataset, as values, or null when reading raw. */
+  const refBlankValues = useMemo<number[] | null>(() => {
+    if (!measuredDataset || !conditions.blankSpectrumId) return null;
+    return measuredDataset.spectra.find((s) => s.id === conditions.blankSpectrumId)?.values || null;
+  }, [measuredDataset, conditions.blankSpectrumId]);
+
   // Build measuredRefs map from user bindings + loaded measuredDataset
   const measuredRefs = useMemo<Record<string, MeasuredReferenceSpec>>(() => {
     if (!measuredDataset) return {};
@@ -468,17 +507,24 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
       if (!binding?.spectrumId || !(binding.refConcMm > 0)) continue;
       const spec = measuredDataset.spectra.find((s) => s.id === binding.spectrumId);
       if (!spec) continue;
+      // The same blank and baseline the overlay uses. Turning a raw trace into an epsilon counts
+      // the solvent's own absorbance as the compound's, worst at short wavelengths where most
+      // organics have their strongest band - and the conversion clamps negatives to zero, so the
+      // error cannot even show itself as a dip below the axis.
       out[code] = {
         spectrumId: spec.id,
         sampleName: spec.name,
         wavelengths: measuredDataset.wavelengths,
-        values: spec.values,
+        values: preprocessMeasuredForMatch(measuredDataset.wavelengths, spec.values, {
+          blankValues: refBlankValues,
+          zeroBaseline: conditions.zeroBaseline,
+        }),
         refConcMm: binding.refConcMm,
         pathlengthCm,
       };
     }
     return out;
-  }, [measuredDataset, reagentRefBindings, pathlengthCm]);
+  }, [measuredDataset, reagentRefBindings, pathlengthCm, refBlankValues, conditions.zeroBaseline]);
 
   // Compute complete 54-well UV-Vis forecast
   const plateUv = useMemo<PlateUvSummary | null>(() => {
@@ -600,6 +646,8 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
       return {
         byContainerId: {},
         assignedSpectrumIdByContainerId: {},
+        dilutionByContainerId: {},
+        magnitudeOffCount: 0,
         matchedCount: 0,
         productMatchCount: 0,
         partialCount: 0,
@@ -615,6 +663,7 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
       blankId: matchBlankId || null,
       zeroBaseline: zeroExpBaseline,
       manualByContainerId: manualWellSpecs,
+      dilutionByContainerId: manualDilutionByWell,
     });
   }, [
     plateUv,
@@ -624,7 +673,15 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
     matchBlankId,
     zeroExpBaseline,
     manualWellSpecs,
+    manualDilutionByWell,
   ]);
+
+  /**
+   * The dilution this well was read at: what was typed for it, else what its sample name says,
+   * else neat. The same number the comparison used, so the box and the verdict cannot disagree.
+   */
+  const selectedWellDilution =
+    (selectedWell ? plateMatch.dilutionByContainerId[selectedWell.containerId] : undefined) ?? 1;
 
   // Auto-jump off SKIP or unmatched well when a new experimental dataset loads or mapping mode switches
   useEffect(() => {
@@ -1014,6 +1071,9 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
         ? [
             'Matched Exp Spectrum',
             'Exp Match Verdict',
+            'Measured Dilution (x)',
+            'Measured / Predicted',
+            'Size Verdict',
             'Shape Match Cosine (%)',
             'Fit R²',
             'nRMSE (%)',
@@ -1054,6 +1114,9 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
             ? [
                 m?.spectrumName ?? '',
                 m?.verdictLabel ?? '',
+                m ? m.measuredDilution : '',
+                m ? m.magnitudeRatio.toFixed(3) : '',
+                m?.magnitudeVerdict ?? '',
                 m ? m.bestFitCosinePct.toFixed(1) : '',
                 m ? m.bestFitRSquared.toFixed(3) : '',
                 m ? m.nRmsePct.toFixed(1) : '',
@@ -1091,7 +1154,7 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
       measuredDataset.wavelengths,
       chartSeries.measuredPreprocessedValues,
       {
-        measuredDilution: measuredOverlayDilution,
+        measuredDilution: selectedWellDilution,
         conversionFraction: conversionPct / 100,
         currentEpsilonScale: epsilonScale,
       }
@@ -1102,7 +1165,7 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
     }
     setEpsilonScale(cal.scale);
     setCalibrationNote(
-      `Well ${selectedWell.wellLabel} (${spec.name} @ ${measuredOverlayDilution}×, ${cal.anchorWlNm} nm)`
+      `Well ${selectedWell.wellLabel} (${spec.name} @ ${selectedWellDilution}×, ${cal.anchorWlNm} nm)`
     );
     toast(
       `Calibrated plate ε scale to ${cal.scale.toFixed(2)}× from ${selectedWell.wellLabel} at ${cal.anchorWlNm} nm`
@@ -2312,11 +2375,12 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                                 type="number"
                                 min="1"
                                 step="1"
-                                value={measuredOverlayDilution}
-                                onChange={(e) =>
-                                  setMeasuredOverlayDilution(Math.max(1, Number(e.target.value) || 1))
-                                }
-                                title="Dilution factor used when measuring this NanoDrop sample"
+                                value={selectedWellDilution}
+                                onChange={(e) => {
+                                  const v = Math.max(1, Number(e.target.value) || 1);
+                                  setManualDilutionByWell((prev) => ({ ...prev, [selectedWellPos]: v }));
+                                }}
+                                title="How far this well was diluted before it was read. Filled in from the sample name when it says so (A1x10, A1dil10, 1:50); type over it to correct it. The measured curve is scaled back up by this before it is compared with the forecast, so the two are talking about the same vial."
                                 className="font-mono tabular-nums"
                                 style={{
                                   width: 44,
@@ -2974,6 +3038,35 @@ export const PlateUvPredictorPanel: React.FC<PlateUvPredictorPanelProps> = ({
                         >
                           <CheckCircle2 size={12} />
                           {activeMatch.verdictLabel}
+                        </span>
+                        {/* Shape and size, side by side. Every other number on this card is
+                            scale-free, so on its own a strong match says the curve is the right
+                            shape and nothing at all about the concentration. */}
+                        <span
+                          title={`Measured absorbance over predicted, at ${activeMatch.measuredDilution}x dilution and ${pathlengthCm} cm. 1.00 means the forecast got the size right, not just the shape.`}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            padding: '2px 8px',
+                            borderRadius: 5,
+                            background:
+                              activeMatch.magnitudeVerdict === 'on-scale'
+                                ? 'color-mix(in srgb, var(--ok) 16%, transparent)'
+                                : 'color-mix(in srgb, var(--warn) 20%, transparent)',
+                            color:
+                              activeMatch.magnitudeVerdict === 'on-scale' ? 'var(--ok)' : 'var(--warn)',
+                            fontWeight: 700,
+                            fontSize: 11.5,
+                          }}
+                        >
+                          {activeMatch.magnitudeVerdict === 'on-scale'
+                            ? `Size on scale (${activeMatch.magnitudeRatio.toFixed(2)}x)`
+                            : `${
+                                activeMatch.magnitudeRatio >= 1
+                                  ? activeMatch.magnitudeRatio.toFixed(1)
+                                  : (1 / activeMatch.magnitudeRatio).toFixed(1)
+                              }x ${activeMatch.magnitudeVerdict} than predicted`}
                         </span>
                         <span style={{ fontSize: 11.5, color: 'var(--fg2)' }}>
                           {activeMatch.verdictExplanation}

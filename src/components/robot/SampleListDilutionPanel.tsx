@@ -12,6 +12,7 @@ import {
 import { resolveChemicalNameToSmiles } from '../ui/ChemicalStructure';
 import { PlateUvPredictorPanel } from './PlateUvPredictorPanel';
 import type { ParsedNanoDropDataset } from '../../utils/nanodropParser';
+import type { UvMeasurementConditions } from '../../engine/predictor/uvConditions';
 
 const SOLVENT_CHOICES = [
   'DMSO',
@@ -45,6 +46,9 @@ const SOURCE_LABEL: Record<StructureSource, { text: string; color: string }> = {
 interface SampleListDilutionPanelProps {
   measuredDataset: ParsedNanoDropDataset | null;
   onMeasuredDatasetChange?: (dataset: ParsedNanoDropDataset | null) => void;
+  /** Passed straight through: a sample list is read in the same cell, against the same blank. */
+  conditions?: UvMeasurementConditions;
+  onConditionsChange?: (next: UvMeasurementConditions) => void;
 }
 
 /**
@@ -57,6 +61,8 @@ interface SampleListDilutionPanelProps {
 export const SampleListDilutionPanel: React.FC<SampleListDilutionPanelProps> = ({
   measuredDataset,
   onMeasuredDatasetChange,
+  conditions,
+  onConditionsChange,
 }) => {
   const { lib, toast } = useApp();
 
@@ -359,6 +365,8 @@ export const SampleListDilutionPanel: React.FC<SampleListDilutionPanelProps> = (
 
   return (
     <PlateUvPredictorPanel
+      conditions={conditions}
+      onConditionsChange={onConditionsChange}
       measuredDataset={measuredDataset}
       onMeasuredDatasetChange={onMeasuredDatasetChange}
       stateOverride={plate?.state ?? null}

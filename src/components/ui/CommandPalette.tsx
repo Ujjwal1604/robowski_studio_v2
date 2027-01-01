@@ -221,7 +221,7 @@ export const CommandPalette: React.FC = () => {
       id: 'nav-uv',
       category: 'Navigation',
       title: 'Go to 6. UV-Vis Spectral Viewer',
-      subtitle: 'NanoDrop XML/CSV viewer, auto-peaks, 0.5–1.0 AU dilution planner & NNLS',
+      subtitle: 'NanoDrop XML/CSV viewer, auto-peaks, dilution planner & NNLS deconvolution',
       badge: 'Step 6',
       icon: '📈',
       action: () => {

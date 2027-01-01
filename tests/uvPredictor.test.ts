@@ -5,6 +5,7 @@ import {
   getSolventUvCutoff,
   isLikelyBlankSpectrumName,
   matchMeasuredDatasetToPlate,
+  parseDilutionFactorFromName,
   parseWellContainerIdFromName,
   predictMoleculeUvProfile,
   predictWellReactions,
@@ -339,6 +340,160 @@ describe('RDKit Chromophore & Beer-Lambert Plate UV-Vis Predictor', () => {
     // 5. A real 75% spectrum resolves conversion; the sweep has to actually move to claim that.
     expect(match75!.conversionResolvable).toBe(true);
     expect(match75!.conversionSpreadPct).toBeGreaterThanOrEqual(2);
+  });
+
+  it('reads the dilution out of a sample name, and only when it is really there', () => {
+    expect(parseDilutionFactorFromName('A1x10')).toBe(10);
+    expect(parseDilutionFactorFromName('Well_B3dil25')).toBe(25);
+    expect(parseDilutionFactorFromName('Rxn_10x')).toBe(10);
+    expect(parseDilutionFactorFromName('C4 1:50')).toBe(50);
+    expect(parseDilutionFactorFromName('D2_20-fold')).toBe(20);
+    // Things that are not dilutions. A well label carries digits of its own, and 'x' inside a
+    // word is a letter, not a multiplier.
+    expect(parseDilutionFactorFromName('A1')).toBeNull();
+    expect(parseDilutionFactorFromName('A10')).toBeNull();
+    expect(parseDilutionFactorFromName('max20')).toBeNull();
+    expect(parseDilutionFactorFromName('Sample_280nm')).toBeNull();
+    expect(parseDilutionFactorFromName('')).toBeNull();
+  });
+
+  it('scores the size of a spectrum as well as its shape, and undoes the dilution first', () => {
+    // A shape-only match cannot tell a correctly predicted well from one read ten times too
+    // dilute: the fit stretches the predicted curve to fit whatever it is given. The magnitude
+    // ratio is that stretch, reported instead of swallowed.
+    const base = exampleState();
+    const state: RunState = {
+      ...base,
+      reactionSolvent: 'Ethanol',
+      reagents: [
+        { ...base.reagents[0], code: 'A', name: 'Benzaldehyde', smiles: 'O=Cc1ccccc1' },
+        { ...base.reagents[1], code: 'B', name: 'Aniline', smiles: 'Nc1ccccc1' },
+      ],
+    };
+    const row: RunRow = {
+      global_index: 0,
+      plate_number: 0,
+      container_id: 0,
+      solvent_volume: 500,
+      total_volume: 700,
+      recipe: [
+        { code: 'A', name: 'Benzaldehyde', target_concentration: 50, transfer_volume: 100, equivalence: 1 },
+        { code: 'B', name: 'Aniline', target_concentration: 50, transfer_volume: 100, equivalence: 1 },
+      ],
+    };
+    const ext = extractWellForPrediction(state, row);
+    const rxnPred = predictWellReactions(rdkit, ext.substrates, ext.condition);
+    const well = predictWellUv(rdkit, state, row, 0, rxnPred, { pathlengthCm: 0.1 });
+
+    const neat = UV_PRED_WAVELENGTHS.map(
+      (_, i) => 0.25 * well.reactantAbs[i] + 0.75 * well.productMixAbs[i]
+    );
+    const readAt10x = neat.map((v) => v / 10);
+
+    const told = compareMeasuredToPredictedWell(well, UV_PRED_WAVELENGTHS, readAt10x, {
+      conversionFraction: 0.75,
+      measuredDilution: 10,
+      spectrumName: 'A1',
+    })!;
+    const notTold = compareMeasuredToPredictedWell(well, UV_PRED_WAVELENGTHS, readAt10x, {
+      conversionFraction: 0.75,
+      spectrumName: 'A1',
+    })!;
+
+    // Told the dilution, the forecast is right about the size too.
+    expect(told.measuredDilution).toBe(10);
+    expect(told.magnitudeRatio).toBeCloseTo(1, 2);
+    expect(told.magnitudeVerdict).toBe('on-scale');
+
+    // Not told, the same curve is a tenth of what was predicted - and says so.
+    expect(notTold.magnitudeRatio).toBeCloseTo(0.1, 2);
+    expect(notTold.magnitudeVerdict).toBe('weaker');
+    expect(notTold.verdictExplanation).toContain('10.0x weaker');
+
+    // The shape score is the same either way, which is exactly why it cannot be the whole answer.
+    expect(notTold.cosinePct).toBeCloseTo(told.cosinePct, 3);
+    expect(notTold.verdict).toBe(told.verdict);
+
+    // Three times too concentrated reads the other way.
+    const tooStrong = compareMeasuredToPredictedWell(
+      well,
+      UV_PRED_WAVELENGTHS,
+      neat.map((v) => v * 3),
+      { conversionFraction: 0.75, spectrumName: 'A1' }
+    )!;
+    expect(tooStrong.magnitudeRatio).toBeCloseTo(3, 1);
+    expect(tooStrong.magnitudeVerdict).toBe('stronger');
+
+    // Weak signal is judged on what the detector saw, not on the number after scaling up.
+    const noise = compareMeasuredToPredictedWell(
+      well,
+      UV_PRED_WAVELENGTHS,
+      neat.map((v) => v / 5000),
+      { conversionFraction: 0.75, measuredDilution: 5000, spectrumName: 'A1' }
+    )!;
+    expect(noise.verdict).toBe('weak-signal');
+  });
+
+  it('gives each well the dilution written in its own name, and lets one be overridden', () => {
+    const base = exampleState();
+    const state: RunState = {
+      ...base,
+      reactionSolvent: 'Ethanol',
+      reagents: [
+        { ...base.reagents[0], code: 'A', name: 'Benzaldehyde', smiles: 'O=Cc1ccccc1' },
+        { ...base.reagents[1], code: 'B', name: 'Aniline', smiles: 'Nc1ccccc1' },
+      ],
+    };
+    const row: RunRow = {
+      global_index: 0,
+      plate_number: 0,
+      container_id: 0,
+      solvent_volume: 500,
+      total_volume: 700,
+      recipe: [
+        { code: 'A', name: 'Benzaldehyde', target_concentration: 50, transfer_volume: 100, equivalence: 1 },
+        { code: 'B', name: 'Aniline', target_concentration: 50, transfer_volume: 100, equivalence: 1 },
+      ],
+    };
+    const ext = extractWellForPrediction(state, row);
+    const rxnPred = predictWellReactions(rdkit, ext.substrates, ext.condition);
+    const mockRun = { rows: [row], plates: 1, totalConditions: 1 } as unknown as RunResult;
+    const plateUv = predictPlateUv(rdkit, state, mockRun, 0, { 0: rxnPred }, { pathlengthCm: 0.1 });
+    const well = plateUv.wells[0];
+    const readAt10x = UV_PRED_WAVELENGTHS.map(
+      (_, i) => (0.25 * well.reactantAbs[i] + 0.75 * well.productMixAbs[i]) / 10
+    );
+
+    const named = matchMeasuredDatasetToPlate(
+      plateUv,
+      UV_PRED_WAVELENGTHS,
+      [{ id: 's1', name: 'A1x10', values: readAt10x }],
+      { conversionFraction: 0.75 }
+    );
+    expect(named.dilutionByContainerId[0]).toBe(10);
+    expect(named.byContainerId[0].magnitudeVerdict).toBe('on-scale');
+    expect(named.magnitudeOffCount).toBe(0);
+
+    // The same file with the dilution left out of the name is ten times too weak, and is counted.
+    const unnamed = matchMeasuredDatasetToPlate(
+      plateUv,
+      UV_PRED_WAVELENGTHS,
+      [{ id: 's1', name: 'A1', values: readAt10x }],
+      { conversionFraction: 0.75 }
+    );
+    expect(unnamed.dilutionByContainerId[0]).toBe(1);
+    expect(unnamed.byContainerId[0].magnitudeVerdict).toBe('weaker');
+    expect(unnamed.magnitudeOffCount).toBe(1);
+
+    // Typed in by hand, it lands back on scale without renaming the file.
+    const overridden = matchMeasuredDatasetToPlate(
+      plateUv,
+      UV_PRED_WAVELENGTHS,
+      [{ id: 's1', name: 'A1', values: readAt10x }],
+      { conversionFraction: 0.75, dilutionByContainerId: { 0: 10 } }
+    );
+    expect(overridden.dilutionByContainerId[0]).toBe(10);
+    expect(overridden.byContainerId[0].magnitudeVerdict).toBe('on-scale');
   });
 
   it('refuses to name a conversion when reactants and product absorb alike', () => {

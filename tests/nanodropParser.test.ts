@@ -194,6 +194,29 @@ describe('nanodropParser UV-Vis analysis engine', () => {
     expect(disabledQc.flags.some((f) => f.code === 'saturated')).toBe(false);
   });
 
+  it('warns above the linear range even when the instrument could read far higher', () => {
+    // A NanoDrop pedestal is specified to 300 AU, but Beer's law gives out long before that. The
+    // viewer used to call a 2 AU peak healthy because it was inside the hardware's range, while
+    // the forecast tab was sizing dilutions to land under 0.7 - the same sample, judged twice.
+    const wls = [220, 260, 300, 340, 700];
+    const peakAt = (au: number) => [0.05, au, au * 0.6, 0.1, 0.0];
+
+    const strong = diagnoseSpectrum(wls, peakAt(2.0), 220, 700, { saturationLimitAu: 300 });
+    const overRange = strong.flags.find((f) => f.code === 'above_linear_window');
+    expect(overRange).toBeDefined();
+    expect(overRange!.severity).toBe('warn');
+    expect(strong.flags.some((f) => f.code === 'saturated')).toBe(false);
+
+    // Inside the window, nothing to say.
+    const fine = diagnoseSpectrum(wls, peakAt(0.5), 220, 700, { saturationLimitAu: 300 });
+    expect(fine.flags.some((f) => f.code === 'above_linear_window')).toBe(false);
+
+    // Past the instrument's own ceiling it is saturated, and saying both would be noise.
+    const pegged = diagnoseSpectrum(wls, peakAt(350), 220, 700, { saturationLimitAu: 300 });
+    expect(pegged.flags.some((f) => f.code === 'saturated')).toBe(true);
+    expect(pegged.flags.some((f) => f.code === 'above_linear_window')).toBe(false);
+  });
+
   it('accurately deconvolves 2-component reaction mixtures with baseline offset & returns component curves', () => {
     const demo = buildSampleUvVisDataset();
     const blank = demo.spectra[0];
